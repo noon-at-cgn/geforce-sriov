@@ -25,8 +25,10 @@ const (
 
 // Flags holds all parsed options for `geforce-sriov setup`.
 type Flags struct {
-	VGPUBundle  string
-	NVKMSSource string
+	VGPUBundle   string
+	NVKMSSource  string
+	BooterSource string
+	Proxy        string
 
 	Devices     []devices.BDF
 	DevicesSet  bool
@@ -62,20 +64,24 @@ type Flags struct {
 	OpenCScheduler    bool
 	OpenCSchedulerSet bool
 
-	HostDisplay   *config.HostDisplayMode
-	HostCUDA      *bool
-	P2P           *string
-	P2PSet        bool
-	GuestTools    *bool
-	Storage       string
-	Download      *bool
-	Yes           bool
-	DryRun        bool
-	Force         bool
-	AcceptLicense bool
-	SkipDriver    bool
-	StopDM        bool
-	Help          bool
+	HostDisplay        *config.HostDisplayMode
+	HostDisplayGPU     []devices.BDF
+	HostDisplayGPUSet  bool
+	HostDisplayGPUAuto bool
+	HostFBDev          *config.HostFBDevMode
+	HostCUDA           *bool
+	P2P                *string
+	P2PSet             bool
+	GuestTools         *bool
+	Storage            string
+	Download           *bool
+	Yes                bool
+	DryRun             bool
+	Force              bool
+	AcceptLicense      bool
+	SkipDriver         bool
+	StopDM             bool
+	Help               bool
 }
 
 func newFlags() Flags {
@@ -166,6 +172,24 @@ func ParseFlags(h sys.Host, args []string) (Flags, error) {
 				return f, fmt.Errorf("--nvkms-source: %w", err)
 			}
 			f.NVKMSSource = resolved
+
+		case "--booter-source":
+			v, err := nextVal(name)
+			if err != nil {
+				return f, err
+			}
+			resolved, err := bundle.ResolvePath(h, v)
+			if err != nil {
+				return f, fmt.Errorf("--booter-source: %w", err)
+			}
+			f.BooterSource = resolved
+
+		case "--proxy":
+			v, err := nextVal(name)
+			if err != nil {
+				return f, err
+			}
+			f.Proxy = v
 
 		case "--gpu":
 			v, err := nextVal(name)
@@ -364,6 +388,48 @@ func ParseFlags(h sys.Host, args []string) (Flags, error) {
 				return f, fmt.Errorf("--host-display must be off, console, or desktop (got %q)", v)
 			}
 			f.HostDisplay = &mode
+
+		case "--host-display-gpu":
+			v, err := nextVal(name)
+			if err != nil {
+				return f, err
+			}
+			f.HostDisplayGPUSet = true
+			if strings.EqualFold(strings.TrimSpace(v), config.HostDisplayGPUAuto) {
+				f.HostDisplayGPUAuto = true
+				f.HostDisplayGPU = nil
+				continue
+			}
+			f.HostDisplayGPUAuto = false
+			seenDisp := make(map[devices.BDF]bool, len(f.HostDisplayGPU))
+			for _, existing := range f.HostDisplayGPU {
+				seenDisp[existing] = true
+			}
+			for _, part := range strings.Split(v, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					return f, fmt.Errorf("--host-display-gpu: empty PCI address in %q", v)
+				}
+				bdf, err := devices.ParsePF(part)
+				if err != nil {
+					return f, fmt.Errorf("--host-display-gpu %q: %w", part, err)
+				}
+				if !seenDisp[bdf] {
+					seenDisp[bdf] = true
+					f.HostDisplayGPU = append(f.HostDisplayGPU, bdf)
+				}
+			}
+
+		case "--host-fbdev":
+			v, err := nextVal(name)
+			if err != nil {
+				return f, err
+			}
+			mode, err := config.NormalizeHostFBDev(v)
+			if err != nil {
+				return f, fmt.Errorf("--host-fbdev: %w", err)
+			}
+			f.HostFBDev = &mode
 
 		case "--host-cuda":
 			v, err := nextVal(name)
@@ -591,10 +657,12 @@ func parseSchedulerFlag(s string) (config.SchedulerPolicy, error) {
 
 func parseFRLFlag(s string) (config.FRLMode, error) {
 	switch config.FRLMode(strings.ToLower(s)) {
-	case config.FRLDefault, config.FRLOff:
-		return config.FRLMode(strings.ToLower(s)), nil
+	case config.FRLDefault, config.FRLOn:
+		return config.FRLDefault, nil
+	case config.FRLOff:
+		return config.FRLOff, nil
 	default:
-		return "", fmt.Errorf("frame-rate cap must be default or off (got %q)", s)
+		return "", fmt.Errorf("frame-rate cap must be default, on, or off (got %q)", s)
 	}
 }
 
@@ -628,13 +696,17 @@ Options:
   --fps-cap default|off|ADDR=default|off
                               Frame-rate cap for best-effort GPUs (bare value applies to all selected GPUs)
   --host-display MODE         off (default), console (TTY/KMS on boot GPU), or desktop (console + X11/Wayland/Vulkan libs)
-  --host-cuda on|off          Install host CUDA/NVENC/NVDEC libraries and nvidia-uvm (default: off; orthogonal to --host-display)
+  --host-display-gpu ADDR[,ADDR...]|auto
+                              Explicit NVIDIA display GPU PCI address(es) for hybrid iGPU+dGPU or multi-GPU hosts (default: auto)
+  --host-fbdev auto|on|off    nvidia_drm fbdev parameter when host display is enabled (default: auto; console=on, desktop=off)
+  --host-cuda on|off          Install host CUDA/NVENC/NVDEC libraries and nvidia-uvm (default: on when --host-display=desktop, off otherwise)
   --ari on|off                PCIe ARI 8-bit function routing for >4 VFs (default: on)
   --vf-bar1 MODE|ADDR=MODE    VF Resizable BAR1 sizing: auto (default), off, or power-of-two 64m..32g (ADDR=default clears)
   --live-migration on|off     vGPU live migration support (default: on)
-  --p2p off|on|cross          Host Type 2 BAR1 P2P (on default on R620+; off=stock; cross=cross-gen + libcuda patch)
-  --dc-unlocks on|off         Bare-metal datacenter unlocks: NVENC, RDMA, Green Contexts, MPS, Quadro brand (default: on)
-  --tensor-fp32 on|off        Unlock 2x FP32-accumulate Tensor Core rate on Ampere/Ada (default: on)
+  --p2p off|on|cross          Host Type 2 BAR1 P2P on multi-GPU R580+/R620+ hosts (default: on; off=stock; cross=cross-gen + libcuda)
+                              Explicit CUDA P2P (cuMemcpyPeer) and UVM Managed Memory BAR1 P2P work on both R580 and R620+
+  --dc-unlocks on|off         Bare-metal datacenter features: NVENC, RDMA, Green Contexts, MPS, Quadro brand (default: on)
+  --tensor-fp32 on|off        Enable 2x FP32-accumulate Tensor Core rate on Ampere/Ada (default: on)
   --mig on|off                Blackwell Universal MIG mode (R620+ Blackwell only; default: on)
   --guest-tools on|off        Build and place the combined guest-tools ISO (default: on)
   --storage NAME              Proxmox ISO storage name for guest-tools ISO (default: local)
@@ -643,7 +715,9 @@ Options:
 
 Advanced:
   --nvkms-source PATH         Path to NVIDIA open-gpu-kernel-modules tarball or folder
-  --download on|off           Allow downloading matching open-gpu-kernel-modules source (default: on)
+  --booter-source PATH        Path to pinned 610.43.03 booter source tarball or folder for Ampere/Ada ARI firmware
+  --proxy URL                 HTTP/HTTPS proxy URL for source and booter downloads (default: environment proxy)
+  --download on|off           Allow downloading matching open-gpu-kernel-modules and booter firmware sources (default: on)
   --accept-nvidia-license     Accept NVIDIA's driver software license non-interactively
   --skip-driver               Update config, units, and activation without rebuilding the host driver
   --stop-display-manager      Stop the host display manager during driver load/activation
@@ -663,10 +737,17 @@ func FormatReproducibleCommand(plan *SetupPlan) string {
 		args = append(args, "--gpu", bdf.String())
 	}
 
+	selectedBDF := func(bdf devices.BDF) bool {
+		return len(plan.Config.BDFs) == 0 || plan.Config.HasCard(bdf)
+	}
+
 	if plan.Config.VFs > 0 && plan.Config.VFs != devices.DefaultVFs {
 		args = append(args, "--vfs", strconv.Itoa(plan.Config.VFs))
 	}
 	for _, bdf := range sortedBDFKeys(plan.Config.VFsPerCard) {
+		if !selectedBDF(bdf) {
+			continue
+		}
 		v := plan.Config.VFsPerCard[bdf]
 		if v > 0 {
 			args = append(args, "--vfs", fmt.Sprintf("%s=%d", bdf, v))
@@ -677,12 +758,18 @@ func FormatReproducibleCommand(plan *SetupPlan) string {
 		args = append(args, "--type", strconv.Itoa(plan.Config.Type))
 	}
 	for _, bdf := range sortedBDFKeys(plan.Config.TypePerCard) {
+		if !selectedBDF(bdf) {
+			continue
+		}
 		if id := plan.Config.TypePerCard[bdf]; id > 0 {
 			args = append(args, "--type", fmt.Sprintf("%s=%d", bdf, id))
 		}
 	}
 
 	for _, bdf := range sortedBDFKeys(plan.Config.VFTypesPerCard) {
+		if !selectedBDF(bdf) {
+			continue
+		}
 		ids := plan.Config.VFTypesPerCard[bdf]
 		if len(ids) == 0 {
 			continue
@@ -698,21 +785,36 @@ func FormatReproducibleCommand(plan *SetupPlan) string {
 		args = append(args, "--scheduler", string(plan.Config.Scheduler))
 	}
 	for _, bdf := range sortedBDFKeys(plan.Config.SchedulerPerCard) {
+		if !selectedBDF(bdf) {
+			continue
+		}
 		if s := plan.Config.SchedulerPerCard[bdf]; s != "" {
 			args = append(args, "--scheduler", fmt.Sprintf("%s=%s", bdf, s))
 		}
 	}
 
-	if plan.Config.FRL == config.FRLOff {
+	switch plan.Config.FRL {
+	case config.FRLOff:
 		args = append(args, "--fps-cap", "off")
+	case config.FRLDefault, config.FRLOn:
+		args = append(args, "--fps-cap", "default")
 	}
 	for _, bdf := range sortedBDFKeys(plan.Config.FRLPerCard) {
+		if !selectedBDF(bdf) {
+			continue
+		}
 		if m := plan.Config.FRLPerCard[bdf]; m != "" {
+			if m == config.FRLOn {
+				m = config.FRLDefault
+			}
 			args = append(args, "--fps-cap", fmt.Sprintf("%s=%s", bdf, m))
 		}
 	}
 
 	for _, bdf := range sortedBDFKeys(plan.Config.ForcePerCard) {
+		if !selectedBDF(bdf) {
+			continue
+		}
 		if m := plan.Config.ForcePerCard[bdf]; m != 0 {
 			args = append(args, "--mechanisms", fmt.Sprintf("%s=%s", bdf, m.String()))
 		}
@@ -721,8 +823,20 @@ func FormatReproducibleCommand(plan *SetupPlan) string {
 	if plan.Config.HostDisplay != "" && plan.Config.HostDisplay != config.HostDisplayOff {
 		args = append(args, "--host-display", string(plan.Config.HostDisplay))
 	}
+	if len(plan.Config.HostDisplayGPU) > 0 {
+		parts := make([]string, len(plan.Config.HostDisplayGPU))
+		for i, bdf := range plan.Config.HostDisplayGPU {
+			parts[i] = bdf.String()
+		}
+		args = append(args, "--host-display-gpu", strings.Join(parts, ","))
+	}
+	if plan.Config.HostFBDev != "" && plan.Config.HostFBDev != config.HostFBDevAuto {
+		args = append(args, "--host-fbdev", string(plan.Config.HostFBDev))
+	}
 	if plan.Config.HostCUDA {
 		args = append(args, "--host-cuda", "on")
+	} else if plan.Config.HostDisplay == config.HostDisplayDesktop {
+		args = append(args, "--host-cuda", "off")
 	}
 	if !plan.Config.ARI {
 		args = append(args, "--ari", "off")
@@ -736,6 +850,9 @@ func FormatReproducibleCommand(plan *SetupPlan) string {
 		}
 	}
 	for _, bdf := range sortedBDFKeys(plan.Config.VFBAR1PerCard) {
+		if !selectedBDF(bdf) {
+			continue
+		}
 		if vb := strings.TrimSpace(plan.Config.VFBAR1PerCard[bdf]); vb != "" {
 			if norm, _, err := config.NormalizeVFBAR1(vb); err == nil {
 				vb = norm
@@ -770,11 +887,18 @@ func FormatReproducibleCommand(plan *SetupPlan) string {
 
 	if plan.SkipDriver {
 		args = append(args, "--skip-driver")
-	} else if plan.BundlePath != "" {
+	}
+	if plan.BundlePath != "" {
 		args = append(args, "--bundle", shellQuote(plan.BundlePath))
 	}
 	if plan.NVKMSSource != "" {
 		args = append(args, "--nvkms-source", shellQuote(plan.NVKMSSource))
+	}
+	if plan.BooterSource != "" {
+		args = append(args, "--booter-source", shellQuote(plan.BooterSource))
+	}
+	if plan.Proxy != "" {
+		args = append(args, "--proxy", shellQuote(plan.Proxy))
 	}
 	if !plan.Download {
 		args = append(args, "--download", "off")

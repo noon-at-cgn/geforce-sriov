@@ -21,13 +21,11 @@ Licensing of this repository
 The kernel module and its MSI-X unhide step are adapted from earlier
 unpublished code by the same copyright holder, who offers the adapted code here
 under GPL-2.0-only OR MIT.
-No Linux kernel source files are vendored. The module's replacement functions
-are written for this project on top of exported Linux kernel interfaces. Its
-replacements for pci_read_config_word(), pci_read_config_dword(), and
-pci_write_config_word() repeat the few lines of the kernel functions they replace (a disconnect check and the
-bus-level config access), as the livepatch mechanism requires. Its structure
-follows the kernel's samples/livepatch/livepatch-sample.c. This notice states
-the authors' licensing intent; it is not legal advice.
+No Linux kernel source files are vendored. The module's PCI configuration
+accessors are written for this project on top of exported Linux kernel
+interfaces (pci_bus_set_ops() and standard pci_bus_ops callbacks, without
+CONFIG_LIVEPATCH). This notice states the authors' licensing intent; it is
+not legal advice.
 
 No NVIDIA software is included
 ------------------------------
@@ -38,7 +36,7 @@ vGPU-KVM host driver package, guest drivers and any NVIDIA license under
 NVIDIA's own terms. NVIDIA, GeForce, RTX and related marks are trademarks of
 NVIDIA Corporation. This project is not affiliated with or endorsed by NVIDIA.
 
-The driver patcher (driver/) modifies a copy of the user's own
+The driver patcher (internal/driver/ and internal/elfpatch/) modifies a copy of the user's own
 nv-kernel.o_binary on the user's machine; the patched file is never part of this
 repository.
 

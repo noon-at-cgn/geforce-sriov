@@ -3,6 +3,7 @@ package activate
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
+	"github.com/noon-at-cgn/geforce-sriov/internal/driver"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
 
@@ -28,7 +30,7 @@ const (
 // (type=<id> or vf_types.<bdf>=...) when Proxmox resets a VF to type 0 on VM stop,
 // skipping any VF held by a running VM or reserved in pci-id-reservations. On
 // type=auto cards, idle type-0 VFs are never pre-typed from stopped Proxmox VM
-// configs; per-PF default vgpu_params are injected directly by nvidia-vgpu-vfio.ko
+// configs; per-PF default vgpu_params are applied directly by nvidia-vgpu-vfio.ko
 // at VF creation, with a defensive writeVFParams fallback on already-typed VFs.
 func RunRetype(ctx context.Context, host sys.Host, cfg config.Config, vfFilter string, out io.Writer) error {
 	opts := Options{Out: out, ErrOut: out}.withDefaults()
@@ -36,6 +38,18 @@ func RunRetype(ctx context.Context, host sys.Host, cfg config.Config, vfFilter s
 	if hasKernelSkip(host) {
 		return nil
 	}
+	release, err := sys.RunLock(host)
+	if err != nil {
+		if errors.Is(err, sys.ErrBusy) {
+			if vfFilter == "" {
+				return nil
+			}
+			return &ExitError{Code: ExitBusy, Msg: "another geforce-sriov process is running", Err: err}
+		}
+		return &ExitError{Code: ExitFail, Msg: "failed to acquire lock", Err: err}
+	}
+	defer release()
+
 	if vfFilter != "" {
 		return repairSingleVF(ctx, host, cfg, vfFilter, opts)
 	}
@@ -65,8 +79,8 @@ func repairSingleVF(ctx context.Context, host sys.Host, cfg config.Config, vfFil
 		return exitErr(ExitRefused, "refused: %s; stop the VM before retyping", reason)
 	}
 
-	if active, _ := host.IsUnitActive(ctx, "nvidia-vgpu-mgr.service"); !active {
-		return exitErr(ExitRefused, "nvidia-vgpu-mgr.service is not active; start it before retyping %s", vf)
+	if !IsVGPUMgrActive(ctx, host) {
+		return exitErr(ExitRefused, "nvidia-vgpu-mgr is not active; start it before retyping %s", vf)
 	}
 
 	vfs := ListVFs(host, pf)
@@ -103,6 +117,15 @@ func repairSingleVF(ctx context.Context, host sys.Host, cfg config.Config, vfFil
 		return exitErr(ExitRefused, "%s/nvidia/current_vgpu_type is missing (is nvidia bound to the VF?)", vf)
 	}
 
+	var mixedFit *driver.MixedFitResult
+	if vfTypes := cfg.VFTypesFor(pf); len(vfTypes) > 0 && vfIdx < len(vfTypes) {
+		card := InspectCard(host, pf)
+		mixedFit, err = solveMixedPlacementForCard(ctx, host, card, len(vfs), vfTypes, opts.DryRun)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Force a clean 0 -> wantType cycle to clear stuck VF state.
 	if cur := readVFCurrentType(host, vf); cur != 0 {
 		opts.logf("%s: resetting current_vgpu_type %d -> 0", vf, cur)
@@ -113,6 +136,11 @@ func repairSingleVF(ctx context.Context, host sys.Host, cfg config.Config, vfFil
 
 	if err := assignVFType(host, cfg, pf, vf, wantType, opts); err != nil {
 		return err
+	}
+	if mixedFit != nil && vfIdx < len(mixedFit.PlacementIDStrings) {
+		if err := writeVFPlacementID(host, vf, mixedFit.PlacementIDStrings[vfIdx], opts); err != nil {
+			return err
+		}
 	}
 	if err := powerOnVF(host, vf, opts); err != nil {
 		return err
@@ -131,12 +159,13 @@ func runCapkeeper(ctx context.Context, host sys.Host, cfg config.Config, opts Op
 	if _, err := host.Stat(rootRel(host, config.PrepareAttemptPath)); err == nil {
 		return nil
 	}
-	if active, _ := host.IsUnitActive(ctx, "nvidia-vgpu-mgr.service"); !active {
+	if !IsVGPUMgrActive(ctx, host) {
 		return nil
 	}
 
 	for _, pf := range cfg.BDFs {
-		params := vfParamsForCard(cfg, pf)
+		pfMIG := cfg.MultiGPUP2PEnabled() && driver.IsPFMIGEnabled(ctx, host, pf)
+		params := cfg.VFParamsForCardWithMIG(pf, pfMIG)
 		hasExplicitType := cfg.TypeFor(pf) > 0 || len(cfg.VFTypesFor(pf)) > 0
 		if !hasExplicitType && len(params) == 0 {
 			continue
@@ -146,6 +175,14 @@ func runCapkeeper(ctx context.Context, host sys.Host, cfg config.Config, opts Op
 			continue
 		}
 		vfs := ListVFs(host, pf)
+		var mixedFit *driver.MixedFitResult
+		if vfTypes := cfg.VFTypesFor(pf); len(vfTypes) > 0 {
+			if fit, ferr := solveMixedPlacementForCard(ctx, host, card, len(vfs), vfTypes, opts.DryRun); ferr != nil {
+				opts.warnf("%s: mixed-size placement solver failed: %v", pf, ferr)
+			} else {
+				mixedFit = fit
+			}
+		}
 
 		for idx, vf := range vfs {
 			if active, _ := IsVFActiveInVM(host, vf); active {
@@ -163,32 +200,50 @@ func runCapkeeper(ctx context.Context, host sys.Host, cfg config.Config, opts Op
 				// default_vgpu_params automatically at VF creation. Only ensure
 				// vgpu_params on already-typed (cur > 0) VFs as a harmless defensive
 				// fallback when stock unpatched nvidia-vgpu-vfio.ko is running.
-				if cur > 0 && len(params) > 0 {
-					if err := writeVFParams(host, vf, params, opts); err != nil {
-						opts.warnf("%s: failed to apply vgpu_params: %v", vf, err)
+				if cur > 0 {
+					vfParams := cfg.VFParamsForCardWithMIG(pf, pfMIG || driver.IsVFTypeMIG(host, pf, vf, cur))
+					if len(vfParams) > 0 {
+						if err := writeVFParams(host, vf, vfParams, opts); err != nil {
+							opts.warnf("%s: failed to apply vgpu_params: %v", vf, err)
+						}
 					}
 				}
 				continue
 			}
 
+			vfParams := cfg.VFParamsForCardWithMIG(pf, pfMIG || driver.IsVFTypeMIG(host, pf, vf, cfgType))
 			if cur == 0 {
-				if payload := formatVFParams(params); payload != "" {
-					opts.logf("%s: type 0 on card %s; restoring configured type %d and %s", vf, pf, cfgType, payload)
+				if paramsText := formatVFParams(vfParams); paramsText != "" {
+					opts.logf("%s: type 0 on card %s; restoring configured type %d and %s", vf, pf, cfgType, paramsText)
 				} else {
 					opts.logf("%s: type 0 on card %s; restoring configured type %d", vf, pf, cfgType)
 				}
-				if err := assignVFType(host, cfg, pf, vf, cfgType, opts); err != nil {
+				if err := assignVFTypeWithMIG(host, cfg, pf, vf, cfgType, pfMIG, opts); err != nil {
 					opts.warnf("%s: failed to restore vGPU type %d: %v", vf, cfgType, err)
 					continue
+				}
+				if mixedFit != nil && idx < len(mixedFit.PlacementIDStrings) {
+					if err := writeVFPlacementID(host, vf, mixedFit.PlacementIDStrings[idx], opts); err != nil {
+						opts.warnf("%s: failed to restore placement_id: %v", vf, err)
+						continue
+					}
 				}
 				if err := powerOnVF(host, vf, opts); err != nil {
 					opts.warnf("%s: failed to power on VF: %v", vf, err)
 					continue
 				}
-			} else if cur == cfgType && len(params) > 0 {
-				if err := writeVFParams(host, vf, params, opts); err != nil {
-					opts.warnf("%s: failed to apply vgpu_params: %v", vf, err)
-					continue
+			} else if cur == cfgType {
+				if mixedFit != nil && idx < len(mixedFit.PlacementIDStrings) {
+					if err := writeVFPlacementID(host, vf, mixedFit.PlacementIDStrings[idx], opts); err != nil {
+						opts.warnf("%s: failed to sync placement_id: %v", vf, err)
+						continue
+					}
+				}
+				if len(vfParams) > 0 {
+					if err := writeVFParams(host, vf, vfParams, opts); err != nil {
+						opts.warnf("%s: failed to apply vgpu_params: %v", vf, err)
+						continue
+					}
 				}
 			}
 		}

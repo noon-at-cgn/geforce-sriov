@@ -12,6 +12,37 @@ import (
 	"syscall"
 )
 
+// msdosSuperMagic is Linux's MSDOS_SUPER_MAGIC (uapi/linux/magic.h) for FAT/VFAT filesystems.
+const msdosSuperMagic uint64 = 0x4d44
+
+// Package-level hooks for unit tests.
+var (
+	statfsType = realStatfsType
+	chmodFile  = func(f *os.File, perm fs.FileMode) error { return f.Chmod(perm) }
+)
+
+func realStatfsType(dir string) (uint64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return uint64(st.Type), nil
+}
+
+// shouldIgnoreChmodErr reports whether err from fchmod/chmod on a file in dir
+// should be ignored because dir resides on a VFAT/FAT32 filesystem (for example,
+// Unraid's /boot mounted with fmask=0177,dmask=0077 without quiet).
+func shouldIgnoreChmodErr(dir string, err error) bool {
+	if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.ENOTSUP) && !errors.Is(err, syscall.EOPNOTSUPP) {
+		return false
+	}
+	fsType, serr := statfsType(dir)
+	if serr != nil {
+		return false
+	}
+	return fsType == msdosSuperMagic
+}
+
 // AtomicWriteFile writes data to a temporary file in the same directory as path,
 // fsyncs it, sets perm, and atomically renames it into place.
 func AtomicWriteFile(path string, data []byte, perm fs.FileMode) error {
@@ -36,9 +67,11 @@ func AtomicWriteFile(path string, data []byte, perm fs.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
+	if err := chmodFile(tmp, perm); err != nil {
+		if !shouldIgnoreChmodErr(dir, err) {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -47,6 +80,10 @@ func AtomicWriteFile(path string, data []byte, perm fs.FileMode) error {
 		return err
 	}
 	cleanup = false
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
 	return nil
 }
 

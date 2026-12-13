@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 
+	"github.com/noon-at-cgn/geforce-sriov/internal/booter"
 	"github.com/noon-at-cgn/geforce-sriov/internal/bundle"
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
@@ -262,7 +264,11 @@ func stageCompanionModules(
 
 	if needDisplay {
 		if res.NVKMSSourcePath != "" {
-			builtVer, err := buildOpenNVKMS(ctx, h, res.NVKMSSourcePath, res.NVKMSVersion, scratchDir, targetKernel)
+			sysSrc := opts.KDir
+			if sysSrc == "" {
+				sysSrc = h.RootPath("lib", "modules", targetKernel, "build")
+			}
+			builtVer, err := buildOpenNVKMS(ctx, h, res.NVKMSSourcePath, res.NVKMSVersion, scratchDir, targetKernel, sysSrc)
 			if err != nil {
 				return res, err
 			}
@@ -283,6 +289,10 @@ func stageCompanionModules(
 					return res, err
 				}
 			}
+		}
+
+		if err := ApplyCompanionDRMPatches(h, scratchDir, opts.SourcePatchReader); err != nil {
+			return res, err
 		}
 	}
 
@@ -368,16 +378,14 @@ func mergeCommonDir(h sys.Host, srcCommon, dstCommon string) error {
 	return nil
 }
 
-// mergeConftestAndHeaders brings in newer header-presence-tests.mk entries and
-// conftest.sh compile checks from guestKernelDir when the guest point release is
-// newer than the host driver, while preserving host build flags (VGX_KVM_BUILD=1)
-// and stripping guest-only GRID_BUILD=1.
+// mergeConftestAndHeaders merges missing header-presence-tests.mk entries and
+// conftest.sh compile checks from guestKernelDir into the host scratch tree
+// while preserving host build flags (VGX_KVM_BUILD=1) and stripping guest-only
+// GRID_BUILD=1. Missing DRM/UVM headers and conftest functions are merged
+// additively even when guestVer <= hostVer because the vGPU-KVM host package
+// does not ship nvidia-drm or nvidia-uvm.
 func mergeConftestAndHeaders(h sys.Host, scratchDir, guestKernelDir, hostVer, guestVer string) error {
-	if guestVer == "" || bundle.CompareVersions(guestVer, hostVer) <= 0 {
-		return nil
-	}
-
-	// 1. header-presence-tests.mk: add any header names present in guest but absent in host.
+	// 1. header-presence-tests.mk: always additively merge any header names present in guest but absent in host.
 	hostHdrPath := filepath.Join(scratchDir, "header-presence-tests.mk")
 	guestHdrPath := filepath.Join(guestKernelDir, "header-presence-tests.mk")
 	if hostHdr, err := h.ReadFile(hostHdrPath); err == nil {
@@ -391,19 +399,132 @@ func mergeConftestAndHeaders(h sys.Host, scratchDir, guestKernelDir, hostVer, gu
 		}
 	}
 
-	// 2. conftest.sh: use newer guest conftest.sh with host build flags preserved.
+	// 2. conftest.sh: when guestVer > hostVer use newer guest conftest.sh with host build flags preserved;
+	// when guestVer <= hostVer additively merge any missing compile-test case blocks from guest conftest.sh.
 	hostCTPath := filepath.Join(scratchDir, "conftest.sh")
 	guestCTPath := filepath.Join(guestKernelDir, "conftest.sh")
 	if hostCT, err := h.ReadFile(hostCTPath); err == nil {
 		if guestCT, err := h.ReadFile(guestCTPath); err == nil {
-			merged := mergeConftestScript(hostCT, guestCT)
-			if err := h.AtomicWriteFile(hostCTPath, merged, 0o755); err != nil {
-				return err
+			var merged []byte
+			if guestVer != "" && bundle.CompareVersions(guestVer, hostVer) > 0 {
+				merged = mergeConftestScript(hostCT, guestCT)
+			} else {
+				merged = mergeMissingConftestCases(hostCT, guestCT)
+			}
+			if !bytes.Equal(merged, hostCT) {
+				if err := h.AtomicWriteFile(hostCTPath, merged, 0o755); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
 	return nil
+}
+
+// mergeMissingConftestCases parses top-level `name)` ... `;;` cases inside
+// compile_test() from guestCT and inserts any case names missing from hostCT
+// right before hostCT's closing `esac` in compile_test(). Existing host tests
+// are never overwritten.
+func mergeMissingConftestCases(hostCT, guestCT []byte) []byte {
+	hostCases := extractConftestCaseNames(string(hostCT))
+	guestBlocks := extractConftestCaseBlocks(string(guestCT))
+	var missing []string
+	for _, blk := range guestBlocks {
+		if blk.name == "*" || hostCases[blk.name] {
+			continue
+		}
+		missing = append(missing, blk.body)
+	}
+	if len(missing) == 0 {
+		return hostCT
+	}
+	hostStr := string(hostCT)
+	// Locate the compile_test() function's `case "$1" in` ... `esac`.
+	ctIdx := strings.Index(hostStr, "compile_test()")
+	if ctIdx < 0 {
+		return hostCT
+	}
+	// Find the closing `esac` of compile_test() (or default `*)` branch inside it).
+	sub := hostStr[ctIdx:]
+	insertRel := strings.Index(sub, "\n        *)")
+	if insertRel < 0 {
+		insertRel = strings.Index(sub, "\n    esac")
+	}
+	if insertRel < 0 {
+		insertRel = strings.Index(sub, "\nesac")
+	}
+	if insertRel < 0 {
+		return hostCT
+	}
+	insertAt := ctIdx + insertRel
+	var b strings.Builder
+	b.WriteString(hostStr[:insertAt])
+	b.WriteString("\n# Companion conftest cases merged by geforce-sriov\n")
+	for _, body := range missing {
+		b.WriteString(body)
+		if !strings.HasSuffix(body, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString(hostStr[insertAt:])
+	return []byte(b.String())
+}
+
+type conftestCaseBlock struct {
+	name string
+	body string
+}
+
+var conftestCaseLabelRe = regexp.MustCompile(`^[ \t]{4,12}([A-Za-z0-9_.-]+)\)[ \t]*$`)
+
+func extractConftestCaseNames(script string) map[string]bool {
+	names := make(map[string]bool)
+	for _, blk := range extractConftestCaseBlocks(script) {
+		names[blk.name] = true
+	}
+	return names
+}
+
+func extractConftestCaseBlocks(script string) []conftestCaseBlock {
+	ctIdx := strings.Index(script, "compile_test()")
+	if ctIdx < 0 {
+		return nil
+	}
+	lines := strings.Split(script[ctIdx:], "\n")
+	var blocks []conftestCaseBlock
+	inCase := false
+	var curName string
+	var curLines []string
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if !inCase {
+			if strings.HasPrefix(trim, "case ") && strings.HasSuffix(trim, " in") {
+				inCase = true
+			}
+			continue
+		}
+		if curName == "" {
+			if trim == "esac" {
+				break
+			}
+			if m := conftestCaseLabelRe.FindStringSubmatch(line); len(m) == 2 {
+				curName = m[1]
+				curLines = []string{line}
+			}
+			continue
+		}
+		curLines = append(curLines, line)
+		if trim == ";;" {
+			blocks = append(blocks, conftestCaseBlock{
+				name: curName,
+				body: strings.Join(curLines, "\n"),
+			})
+			curName = ""
+			curLines = nil
+		}
+	}
+	return blocks
 }
 
 func mergeHeaderPresenceTests(hostData, guestData []byte) []byte {
@@ -462,18 +583,18 @@ func mergeConftestScript(hostCT, guestCT []byte) []byte {
 	}
 
 	var out []string
-	injected := false
+	inserted := false
 	for _, line := range strings.Split(string(guestCT), "\n") {
 		if isBuildFlagLine(line) {
-			if !injected {
+			if !inserted {
 				out = append(out, hostFlags...)
-				injected = true
+				inserted = true
 			}
 			continue
 		}
 		out = append(out, line)
 	}
-	if !injected && len(hostFlags) > 0 {
+	if !inserted && len(hostFlags) > 0 {
 		// Insert after shebang line if guest script had no build-flag line.
 		if len(out) > 0 && strings.HasPrefix(out[0], "#!") {
 			merged := make([]string, 0, len(out)+len(hostFlags))
@@ -488,7 +609,7 @@ func mergeConftestScript(hostCT, guestCT []byte) []byte {
 	return []byte(strings.Join(out, "\n"))
 }
 
-func buildOpenNVKMS(ctx context.Context, h sys.Host, nvkmsSource, wantVersion, scratchDir, targetKernel string) (string, error) {
+func buildOpenNVKMS(ctx context.Context, h sys.Host, nvkmsSource, wantVersion, scratchDir, targetKernel, sysSrc string) (string, error) {
 	fi, err := h.Stat(nvkmsSource)
 	if err != nil {
 		return "", fmt.Errorf("read NVKMS source %s: %w", nvkmsSource, err)
@@ -526,6 +647,9 @@ func buildOpenNVKMS(ctx context.Context, h sys.Host, nvkmsSource, wantVersion, s
 	}
 	gotVer := strings.TrimSpace(matches[0][1])
 	if wantVersion != "" && gotVer != wantVersion {
+		if gotVer == booter.PinnedSourceVersion {
+			return "", fmt.Errorf("NVKMS source version %s does not match expected %s (pass %s via --booter-source for ARI booter firmware, not --nvkms-source)", gotVer, wantVersion, booter.PinnedSourceVersion)
+		}
 		return "", fmt.Errorf("NVKMS source version %s does not match expected %s", gotVer, wantVersion)
 	}
 
@@ -543,7 +667,12 @@ func buildOpenNVKMS(ctx context.Context, h sys.Host, nvkmsSource, wantVersion, s
 	if jobs < 1 {
 		jobs = 1
 	}
-	mkRes, err := h.RunWithEnv(ctx, nil, nvkmsMakeDir, "make", fmt.Sprintf("-j%d", jobs))
+	makeArgs := []string{fmt.Sprintf("-j%d", jobs)}
+	if sysSrc != "" {
+		tc := DetectKernelToolchain(h, sysSrc)
+		makeArgs = append(makeArgs, tc.MakeArgs()...)
+	}
+	mkRes, err := h.RunWithEnv(ctx, nil, nvkmsMakeDir, "make", makeArgs...)
 	if err != nil || mkRes.ExitCode != 0 {
 		return "", fmt.Errorf("NVKMS core build failed: %v (%s)", err, strings.TrimSpace(mkRes.Stderr))
 	}
@@ -562,6 +691,12 @@ func buildOpenNVKMS(ctx context.Context, h sys.Host, nvkmsSource, wantVersion, s
 	return gotVer, nil
 }
 
+const (
+	maxNVKMSMemberBytes int64 = 64 << 20  // 64 MiB per archive member
+	maxNVKMSTotalBytes  int64 = 512 << 20 // 512 MiB total decompressed
+	maxNVKMSEntries           = 32768
+)
+
 func extractNVKMSTarball(ctx context.Context, h sys.Host, archivePath, dstDir string) error {
 	raw, err := h.ReadFile(archivePath)
 	if err != nil {
@@ -569,32 +704,95 @@ func extractNVKMSTarball(ctx context.Context, h sys.Host, archivePath, dstDir st
 	}
 
 	var reader io.Reader = bytes.NewReader(raw)
-	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+	var cleanup func(earlyAbort bool) error
+
+	switch {
+	case len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b:
 		gz, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return fmt.Errorf("open gzip NVKMS archive %s: %w", archivePath, err)
 		}
 		defer gz.Close()
 		reader = gz
+	case len(raw) >= 6 && bytes.Equal(raw[:6], xzStreamMagic):
+		// Stream .tar.xz through xz -dc into the Go tar validator (never unvalidated tar -xf).
+		if _, isFake := h.(*sys.FakeHost); !isFake {
+			cmd := exec.CommandContext(ctx, "xz", "-dc", "--", archivePath)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				return fmt.Errorf("pipe xz for NVKMS archive %s: %w", archivePath, err)
+			}
+			if err := cmd.Start(); err != nil {
+				return fmt.Errorf("start xz for NVKMS archive %s: %w", archivePath, err)
+			}
+			reader = stdout
+			cleanup = func(earlyAbort bool) error {
+				if earlyAbort {
+					_ = stdout.Close()
+					if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+					}
+					_ = cmd.Wait()
+					return nil
+				}
+				_, _ = io.Copy(io.Discard, stdout)
+				_ = stdout.Close()
+				if err := cmd.Wait(); err != nil {
+					return fmt.Errorf("xz decompress NVKMS archive %s: %v (%s)", archivePath, err, strings.TrimSpace(stderr.String()))
+				}
+				return nil
+			}
+		} else {
+			tmpDir, err := makeModCodecTempDir(h)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = h.RemoveAll(tmpDir) }()
+			inPath := filepath.Join(tmpDir, "nvkms.tar.xz")
+			if err := h.WriteFile(inPath, raw, 0o600); err != nil {
+				return err
+			}
+			xRes, xErr := h.Run(ctx, "xz", "-d", "-f", inPath)
+			if xErr != nil || xRes.ExitCode != 0 {
+				return fmt.Errorf("xz decompress NVKMS archive %s: %v (%s)", archivePath, xErr, strings.TrimSpace(xRes.Stderr))
+			}
+			tarBytes, err := h.ReadFile(filepath.Join(tmpDir, "nvkms.tar"))
+			if err != nil {
+				return fmt.Errorf("read decompressed NVKMS tar: %w", err)
+			}
+			reader = bytes.NewReader(tarBytes)
+		}
 	}
 
+	extractErr := extractValidatedTarStream(h, reader, archivePath, dstDir)
+	if cleanup != nil {
+		waitErr := cleanup(extractErr != nil)
+		if extractErr != nil {
+			return extractErr
+		}
+		return waitErr
+	}
+	return extractErr
+}
+
+func extractValidatedTarStream(h sys.Host, reader io.Reader, archivePath, dstDir string) error {
 	tr := tar.NewReader(reader)
 	extractedAny := false
+	var totalBytes int64
+	entries := 0
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			if !extractedAny {
-				// Non-tar/gzip archive (for example .tar.xz): fall back to system tar.
-				tRes, tErr := h.Run(ctx, "tar", "-xf", archivePath, "-C", dstDir)
-				if tErr != nil || tRes.ExitCode != 0 {
-					return fmt.Errorf("extract NVKMS archive %s: %v (%s)", archivePath, tErr, strings.TrimSpace(tRes.Stderr))
-				}
-				return nil
-			}
 			return fmt.Errorf("read NVKMS tar archive %s: %w", archivePath, err)
+		}
+		entries++
+		if entries > maxNVKMSEntries {
+			return fmt.Errorf("NVKMS archive %s exceeds max entry limit (%d)", archivePath, maxNVKMSEntries)
 		}
 		extractedAny = true
 		clean := filepath.ToSlash(filepath.Clean(hdr.Name))
@@ -611,12 +809,22 @@ func extractNVKMSTarball(ctx context.Context, h sys.Host, archivePath, dstDir st
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
+			if hdr.Size < 0 || hdr.Size > maxNVKMSMemberBytes {
+				return fmt.Errorf("NVKMS archive member %q exceeds max file size (%d bytes)", hdr.Name, maxNVKMSMemberBytes)
+			}
 			if err := h.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 				return err
 			}
-			data, err := io.ReadAll(tr)
+			data, err := io.ReadAll(io.LimitReader(tr, maxNVKMSMemberBytes+1))
 			if err != nil {
 				return fmt.Errorf("read NVKMS archive entry %s: %w", hdr.Name, err)
+			}
+			if int64(len(data)) > maxNVKMSMemberBytes {
+				return fmt.Errorf("NVKMS archive member %q exceeds max file size (%d bytes)", hdr.Name, maxNVKMSMemberBytes)
+			}
+			totalBytes += int64(len(data))
+			if totalBytes > maxNVKMSTotalBytes {
+				return fmt.Errorf("NVKMS archive %s exceeds max total size (%d bytes)", archivePath, maxNVKMSTotalBytes)
 			}
 			perm := fs.FileMode(hdr.Mode).Perm() &^ 0o022
 			if perm == 0 {

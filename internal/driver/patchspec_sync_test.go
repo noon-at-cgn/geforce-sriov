@@ -19,10 +19,7 @@ func TestComputePatchSpecHash_MatchesElfpatchPlanRows(t *testing.T) {
 
 	seen := make(map[string]string)
 	for _, major := range majors {
-		p2pModes := []string{config.P2POff}
-		if major >= 620 {
-			p2pModes = []string{config.P2POff, config.P2POn, config.P2PCross}
-		}
+		p2pModes := []string{config.P2POff, config.P2POn, config.P2PCross}
 		for _, skipBinSched := range bools {
 			for _, vfCfg := range bools {
 				for _, needVF := range bools {

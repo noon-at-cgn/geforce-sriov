@@ -6,6 +6,7 @@ package status
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"text/tabwriter"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
 	"github.com/noon-at-cgn/geforce-sriov/internal/driver"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
+	"github.com/noon-at-cgn/geforce-sriov/internal/unraid"
 	"github.com/noon-at-cgn/geforce-sriov/internal/vm"
 )
 
@@ -49,11 +52,13 @@ const tensorFP32StatePath = activate.TensorFP32StatePath
 
 // StatusOptions configures RunStatus.
 type StatusOptions struct {
-	Verbose    bool
-	WindowsVM  string
-	GPU        string
-	ConfigPath string
-	Version    string
+	Verbose          bool
+	WindowsVM        string
+	WindowsVMLabel   string // optional anonymized display label for report output (defaults to "VM " + WindowsVM)
+	GPU              string
+	ConfigPath       string
+	Version          string
+	onCheckEvaluated func(CheckResult)
 }
 
 // RunStatusArgs parses CLI flags for `geforce-sriov status` and executes RunStatus.
@@ -64,7 +69,7 @@ func RunStatusArgs(ctx context.Context, h sys.Host, version string, args []strin
 	opts.Version = version
 	fs.BoolVar(&opts.Verbose, "verbose", false, "show patch details, per-GPU mechanisms, and full host checks")
 	fs.BoolVar(&opts.Verbose, "v", false, "shorthand for --verbose")
-	fs.StringVar(&opts.WindowsVM, "windows-vm", "", "query Windows guest HAGS/bypass settings via QEMU guest agent (Proxmox VMID or libvirt domain)")
+	fs.StringVar(&opts.WindowsVM, "windows-vm", "", "query Windows guest HAGS/HWS scheduling settings via QEMU guest agent (Proxmox VMID or libvirt domain)")
 	fs.StringVar(&opts.GPU, "gpu", "", "limit status output to one GPU PCI address")
 	fs.StringVar(&opts.ConfigPath, "config", "", "override config file path")
 
@@ -89,6 +94,7 @@ func RunStatusArgs(ctx context.Context, h sys.Host, version string, args []strin
 // RunStatus prints concise default host status (~20 lines on a healthy 2-GPU host, UX-D1),
 // or full patch/mechanism/hostcheck details with --verbose.
 func RunStatus(ctx context.Context, h sys.Host, opts StatusOptions, stdout, stderr io.Writer) int {
+	ctx = withNvidiaSMITimeoutTracker(ctx)
 	ver := opts.Version
 	if ver == "" {
 		ver = devices.Version
@@ -115,8 +121,7 @@ func RunStatus(ctx context.Context, h sys.Host, opts StatusOptions, stdout, stde
 	driverVer := detectDriverVersion(h, rec, hasRec)
 	nvidiaLoaded, gspOff, gspRaw := readGSPState(h)
 	lpLoaded := moduleLoaded(h, "geforce_sriov")
-	vgpudActive := isVGPUDaemonHealthy(ctx, h, "nvidia-vgpud.service")
-	mgrActive, _ := h.IsUnitActive(ctx, "nvidia-vgpu-mgr.service")
+	vgpudActive, mgrActive := activate.CheckVGPUDaemons(ctx, h)
 	skipBoot := hasKernelSkip(h)
 	activating := pathExists(h, rootRel(h, config.ActivatingPath))
 	attemptActive, attemptReason := sameBootPrepareAttempt(h)
@@ -160,7 +165,8 @@ func RunStatus(ctx context.Context, h sys.Host, opts StatusOptions, stdout, stde
 	stateDesc := describeHostState(skipBoot, attemptActive, activating, lpLoaded, lpPlan.AnyLivepatch, vgpudActive, mgrActive, hasCfg)
 	fmt.Fprintf(stdout, "State: %s\n", stateDesc)
 	if hasCfg {
-		if feats := formatStateFeatureBadges(cfg, len(cfg.BDFs), ampereAdaBDFs, hasBlackwell, tensorState); feats != "" {
+		driverMajor := devices.VersionMajor(driverVer)
+		if feats := formatStateFeatureBadges(cfg, len(cfg.BDFs), ampereAdaBDFs, hasBlackwell, driverMajor, tensorState); feats != "" {
 			fmt.Fprintf(stdout, "Features: %s\n", feats)
 		}
 	}
@@ -185,7 +191,14 @@ func RunStatus(ctx context.Context, h sys.Host, opts StatusOptions, stdout, stde
 	}
 	if attemptActive {
 		warnings = append(warnings, fmt.Sprintf("activation lock %s is set from this boot (%s)", config.PrepareAttemptPath, attemptReason))
-		setNext("sudo geforce-sriov activate --clear-lock")
+		if config.IsPLMPinnedReason(attemptReason) || moduleLoaded(h, "geforce_sriov_plm") {
+			setNext("cold power cycle the host")
+		} else {
+			setNext("sudo geforce-sriov activate --clear-lock")
+		}
+	} else if moduleLoaded(h, "geforce_sriov_plm") {
+		warnings = append(warnings, "geforce_sriov_plm is currently loaded in the kernel; if pinned (unquiesced firmware/DMA), a cold power cycle is required")
+		setNext("cold power cycle the host")
 	}
 	if activating {
 		warnings = append(warnings, fmt.Sprintf("activation marker %s is present (activation running or did not finish)", config.ActivatingPath))
@@ -214,6 +227,30 @@ func RunStatus(ctx context.Context, h sys.Host, opts StatusOptions, stdout, stde
 	if pveUnits := listEnabledPVESRIOVUnits(ctx, h); len(pveUnits) > 0 {
 		warnings = append(warnings, fmt.Sprintf("conflicting Proxmox unit enabled (%s); disable it with: sudo systemctl disable %s",
 			strings.Join(pveUnits, ", "), strings.Join(pveUnits, " ")))
+	}
+	if sys.IsUnraid(h) && hasCfg {
+		st := unraid.CheckStatus(h)
+		if st.NeedsSync() {
+			if !st.BundlePresent {
+				warnings = append(warnings, fmt.Sprintf("Unraid flash bundle for kernel %s is missing (%s); run 'geforce-sriov unraid sync'", kver, st.BundlePath))
+			} else if !st.BundleSHAValid {
+				warnings = append(warnings, fmt.Sprintf("Unraid flash bundle %s failed SHA-256 verification; run 'geforce-sriov unraid sync'", st.BundlePath))
+			} else {
+				warnings = append(warnings, "Unraid USB flash persistence is out of sync with RAM; run 'geforce-sriov unraid sync'")
+			}
+			setNext("geforce-sriov unraid sync")
+		}
+	}
+	if hasCfg {
+		for _, item := range evaluateLaptopPowerChecks(ctx, h, cfg, cards) {
+			if !item.OK {
+				if item.Fix != "" {
+					warnings = append(warnings, fmt.Sprintf("%s (fix: %s)", item.Detail, item.Fix))
+				} else {
+					warnings = append(warnings, item.Detail)
+				}
+			}
+		}
 	}
 
 	selectedCount := 0
@@ -264,7 +301,7 @@ func RunStatus(ctx context.Context, h sys.Host, opts StatusOptions, stdout, stde
 	// Optional --windows-vm query (O1 hardened: qm check, 15s timeout, per-value status, §4 sentence, MIG check).
 	if opts.WindowsVM != "" {
 		fmt.Fprintln(stdout)
-		warnings = append(warnings, printWindowsVMStatus(ctx, h, opts.WindowsVM, stdout)...)
+		warnings = append(warnings, printWindowsVMStatus(ctx, h, opts.WindowsVM, opts.WindowsVMLabel, driverVer, stdout)...)
 	}
 
 	// Warnings & summary footer.
@@ -442,7 +479,7 @@ func cardRole(cfg config.Config, c activate.CardInfo, selected bool) string {
 		return "host only"
 	}
 	var extras []string
-	if cfg.KeepBootDisplay() && c.BootVGA {
+	if cfg.HostDisplayOn(c.BDF, c.BootVGA) {
 		if cfg.WantHostDesktop() {
 			extras = append(extras, "host desktop")
 		} else {
@@ -473,6 +510,11 @@ func checkCardVFsQuick(h sys.Host, cfg config.Config, c activate.CardInfo, vfs [
 	}
 	for _, vf := range vfs {
 		drv := vm.ReadVFDriver(h, vf)
+		if drv == "vfio-pci" || drv == "nvidia-vgpu-vfio" {
+			if active, _ := activate.IsVFActiveInVM(h, vf); active {
+				continue
+			}
+		}
 		if drv != "nvidia" {
 			return false, fmt.Sprintf("VF %s driver is %q (expected nvidia)", vf, drv)
 		}
@@ -641,15 +683,20 @@ func printVerboseDetails(
 				if hasRec && rec.BlackwellMIG {
 					migBuild = "true"
 				}
-				liveMIG := "driver not loaded"
-				if nvidiaLoaded {
-					if m, ok := readLiveMIGMode(ctx, h, c.BDF); ok {
-						liveMIG = m
-					} else {
-						liveMIG = "unavailable"
+				drvMajor := devices.VersionMajor(detectDriverVersion(h, rec, hasRec))
+				if drvMajor > 0 && drvMajor < 620 {
+					fmt.Fprintf(stdout, "    MIG: not applicable (R620+ only; config: %s, build: %s)\n", migCfg, migBuild)
+				} else {
+					liveMIG := "driver not loaded"
+					if nvidiaLoaded {
+						if m, ok := readLiveMIGMode(ctx, h, c.BDF); ok {
+							liveMIG = m
+						} else {
+							liveMIG = "unavailable"
+						}
 					}
+					fmt.Fprintf(stdout, "    MIG: %s (config: %s, build: %s)\n", liveMIG, migCfg, migBuild)
 				}
-				fmt.Fprintf(stdout, "    MIG: %s (config: %s, build: %s)\n", liveMIG, migCfg, migBuild)
 			} else {
 				fmt.Fprintln(stdout, "    GPM v3: not supported on hardware")
 				fmt.Fprintln(stdout, "    MIG: not supported (1-GR; use MPS / Green Contexts)")
@@ -680,33 +727,46 @@ func printVerboseDetails(
 
 	if hasCfg && cfg.P2PEnabled() {
 		fmt.Fprintln(stdout)
-		libStatus := "stock"
-		if driver.HasActiveLibCUDACrossP2PBackup(h, "") {
-			libStatus = "patched (backup saved)"
-		}
-		fmt.Fprintf(stdout, "P2P: mode=%s, host libcuda=%s\n", cfg.P2PMode(), libStatus)
-		var acsBridges []string
-		seenBridge := make(map[devices.BDF]bool)
-		for _, c := range cards {
-			if !cfg.HasCard(c.BDF) || !c.Present {
-				continue
+		hasLibBackup := driver.HasActiveLibCUDACrossP2PBackup(h, "")
+		if len(cfg.BDFs) < 2 {
+			gpuWord := "GPUs"
+			if len(cfg.BDFs) == 1 {
+				gpuWord = "GPU"
 			}
-			for _, acs := range c.ACSBridges {
-				if !seenBridge[acs.BDF] {
-					seenBridge[acs.BDF] = true
-					acsBridges = append(acsBridges, fmt.Sprintf("%s (%s)", acs.BDF, acs.RedirectFlags()))
+			if hasLibBackup {
+				fmt.Fprintf(stdout, "P2P: inactive (%d %s selected; requires 2+ GPUs), host libcuda=patched (backup saved)\n", len(cfg.BDFs), gpuWord)
+			} else {
+				fmt.Fprintf(stdout, "P2P: inactive (%d %s selected; requires 2+ GPUs)\n", len(cfg.BDFs), gpuWord)
+			}
+		} else {
+			libStatus := "stock"
+			if hasLibBackup {
+				libStatus = "patched (backup saved)"
+			}
+			fmt.Fprintf(stdout, "P2P: mode=%s, host libcuda=%s\n", cfg.P2PMode(), libStatus)
+			var acsBridges []string
+			seenBridge := make(map[devices.BDF]bool)
+			for _, c := range cards {
+				if !cfg.HasCard(c.BDF) || !c.Present {
+					continue
+				}
+				for _, acs := range c.ACSBridges {
+					if !seenBridge[acs.BDF] {
+						seenBridge[acs.BDF] = true
+						acsBridges = append(acsBridges, fmt.Sprintf("%s (%s)", acs.BDF, acs.RedirectFlags()))
+					}
 				}
 			}
-		}
-		if len(acsBridges) > 0 {
-			fmt.Fprintf(stdout, "  Note: upstream PCIe bridge(s) %s have ACS enabled; Type-2 BAR1 P2P works via the root complex with ACS enabled; disabling ACS in BIOS is optional for direct switch routing.\n",
-				strings.Join(acsBridges, ", "))
+			if len(acsBridges) > 0 {
+				fmt.Fprintf(stdout, "  Note: upstream PCIe bridge(s) %s have ACS enabled; Type-2 BAR1 P2P works via the root complex with ACS enabled; disabling ACS in BIOS is optional for direct switch routing.\n",
+					strings.Join(acsBridges, ", "))
+			}
 		}
 	}
 
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "Modprobe:")
-	for _, p := range []string{driver.ModprobeNvidiaPath, driver.ModprobeRegistryPath, driver.ModprobeAutoloadPath} {
+	for _, p := range []string{driver.ModprobeNvidiaPath, driver.ModprobeRegistryPath, driver.ModprobeAutoloadPath, driver.ModprobeDisplayPath} {
 		if data, err := h.ReadFile(rootRel(h, p)); err == nil {
 			first := firstNonEmptyLine(string(data))
 			fmt.Fprintf(stdout, "  %s: present (%s)\n", p, first)
@@ -718,6 +778,9 @@ func printVerboseDetails(
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "Host checks:")
 	chk := EvaluateCheck(ctx, h, CheckOptions{ConfigPath: opts.ConfigPath, GPU: opts.GPU})
+	if opts.onCheckEvaluated != nil {
+		opts.onCheckEvaluated(chk)
+	}
 	for _, item := range chk.Items {
 		tag := "OK  "
 		if !item.OK {
@@ -773,8 +836,11 @@ func isBlackwellMIGProfileName(name string) bool {
 	return name != "" && reBlackwellMIGProfile.MatchString(name)
 }
 
-func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID string, stdout io.Writer) []string {
-	fmt.Fprintf(stdout, "Windows guest HAGS (VM %s):\n", vmID)
+func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID, displayLabel, driverVer string, stdout io.Writer) []string {
+	if displayLabel == "" {
+		displayLabel = "VM " + vmID
+	}
+	fmt.Fprintf(stdout, "Windows guest HAGS (%s):\n", displayLabel)
 	agent, err := vm.DetectGuestAgent(h, "")
 	if err != nil {
 		fmt.Fprintln(stdout, "  --windows-vm uses Proxmox qm guest exec or libvirt virsh qemu-agent-command; inside Windows run driver-setting.ps1 status")
@@ -784,7 +850,11 @@ func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID string, stdout i
 	execRes, err := agent.Exec(ctx, vmID, 15*time.Second,
 		"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", windowsHAGSQueryPS)
 	if err != nil {
-		fmt.Fprintf(stdout, "  could not query VM %s via QEMU guest agent: %s\n", vmID, err)
+		errMsg := err.Error()
+		if displayLabel != "VM "+vmID && vmID != "" {
+			errMsg = strings.ReplaceAll(errMsg, vmID, displayLabel)
+		}
+		fmt.Fprintf(stdout, "  could not query %s via QEMU guest agent: %s\n", displayLabel, errMsg)
 		fmt.Fprintln(stdout, "  inside Windows, run: driver-setting.ps1 status")
 		return nil
 	}
@@ -848,22 +918,25 @@ func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID string, stdout i
 		}
 	}
 
+	hostMajor := devices.VersionMajor(driverVer)
+	isR595PlusHost := hostMajor == 0 || hostMajor >= 595
+
 	var vmWarnings []string
-	if checkBlackwell {
+	if checkBlackwell && isR595PlusHost {
 		switch hwVal {
 		case "2":
 			if hostGuardExplicitOff {
-				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=2 (HAGS on) while host nvidia.gs_gb20x_gfxp_wfi=0; enable gs_gb20x_gfxp_wfi=1 on the host or set HwSchMode=1 in the guest", vmID))
+				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s has HwSchMode=2 (HAGS on) while host nvidia.gs_gb20x_gfxp_wfi=0; enable gs_gb20x_gfxp_wfi=1 on the host or set HwSchMode=1 in the guest", displayLabel))
 			} else if !hostGuardActive && moduleLoaded(h, "nvidia") {
-				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=2 (HAGS on) without host gs_gb20x_gfxp_wfi=1 active; upgrade/rebuild the host driver to 0.6.1+ or set HwSchMode=1 in the guest", vmID))
+				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s has HwSchMode=2 (HAGS on) without host gs_gb20x_gfxp_wfi=1 active; upgrade/rebuild the host driver to 0.6.1+ or set HwSchMode=1 in the guest", displayLabel))
 			}
 		case "1":
 			// Accepted cleanly (HAGS off is safe on both 0.6.0 and 0.6.1+ hosts, standard and MIG).
 		default:
-			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=%s (expected 2 with host gs_gb20x_gfxp_wfi=1 active, or 1) on Blackwell; run install.cmd and restart Windows", vmID, hwVal))
+			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s has HwSchMode=%s (expected 2 with host gs_gb20x_gfxp_wfi=1 active, or 1) on Blackwell; run install.cmd and restart Windows", displayLabel, hwVal))
 		}
 		if byVal != "1" {
-			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s does not have RmDisableVgpuHwsBypass=1 (CUDA error 999 risk); run install.cmd and restart Windows", vmID))
+			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s does not have RmDisableVgpuHwsBypass=1 (CUDA error 999 risk); run install.cmd and restart Windows", displayLabel))
 		}
 	}
 	return vmWarnings
@@ -948,10 +1021,14 @@ func readGSPState(h sys.Host) (loaded bool, gspOff bool, raw string) {
 		return true, val == "0", val
 	}
 	loaded = moduleLoaded(h, "nvidia")
-	if driver.HasGPUGSPDisabled(h) {
-		return loaded, true, "0"
+	if loaded {
+		// Module is live, so on-disk modprobe.d does not prove the running module's GSP state.
+		return true, false, "unknown"
 	}
-	return loaded, false, ""
+	if driver.HasGPUGSPDisabled(h) {
+		return false, true, "0"
+	}
+	return false, false, ""
 }
 
 func readVFRuntimeStatus(h sys.Host, vf devices.BDF) string {
@@ -1024,13 +1101,22 @@ func detectDriverVersion(h sys.Host, rec config.BuildRecord, hasRec bool) string
 }
 
 func detectModuleDrift(h sys.Host, kver string, rec config.BuildRecord, hasRec bool) (bool, string) {
-	if !hasRec || kver == "" || kver == "unknown" {
+	if kver == "" || kver == "unknown" {
+		return false, ""
+	}
+	if !hasRec {
+		if ok, badPath := driver.InstalledXZModulesCompatible(h, kver, nil); !ok {
+			return true, fmt.Sprintf("installed %s uses CRC64 or unsupported XZ checksum instead of kernel-compatible CRC32 (run 'sudo geforce-sriov rebuild')", badPath)
+		}
 		return false, ""
 	}
 	if rec.Kernel != "" && rec.Kernel != kver {
 		return true, fmt.Sprintf("driver-build record is for kernel %s, but running kernel is %s (run 'sudo geforce-sriov rebuild')", rec.Kernel, kver)
 	}
 	if rec.ModuleSHA256 == "" {
+		if ok, badPath := driver.InstalledXZModulesCompatible(h, kver, nil); !ok {
+			return true, fmt.Sprintf("installed %s uses CRC64 or unsupported XZ checksum instead of kernel-compatible CRC32 (run 'sudo geforce-sriov rebuild')", badPath)
+		}
 		return false, ""
 	}
 	modPath, _ := driver.FindInstalledModule(h, kver, "nvidia")
@@ -1043,6 +1129,9 @@ func detectModuleDrift(h sys.Host, kver string, rec config.BuildRecord, hasRec b
 	}
 	if gotSHA != rec.ModuleSHA256 {
 		return true, fmt.Sprintf("installed %s SHA-256 differs from recorded build (may have been overwritten by dkms autoinstall; run 'sudo geforce-sriov rebuild')", modPath)
+	}
+	if ok, badPath := driver.InstalledXZModulesCompatible(h, kver, nil); !ok {
+		return true, fmt.Sprintf("installed %s uses CRC64 or unsupported XZ checksum instead of kernel-compatible CRC32 (run 'sudo geforce-sriov rebuild')", badPath)
 	}
 	return false, ""
 }
@@ -1135,37 +1224,7 @@ func selectedCardsOnly(cfg config.Config, cards []activate.CardInfo) []activate.
 	return out
 }
 
-// isVGPUDaemonHealthy returns true if unit is active, or (for Type=oneshot units
-// such as nvidia-vgpud.service without RemainAfterExit=yes) if it has run since
-// boot and exited cleanly (Result=success, ExecMainStatus=0).
-func isVGPUDaemonHealthy(ctx context.Context, h sys.Host, unit string) bool {
-	if active, _ := h.IsUnitActive(ctx, unit); active {
-		return true
-	}
-	res, err := h.Run(ctx, "systemctl", "show",
-		"-p", "ActiveState,SubState,Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic",
-		unit)
-	if err != nil || res.ExitCode != 0 {
-		return false
-	}
-	props := make(map[string]string)
-	for _, raw := range strings.Split(res.Stdout, "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(raw), "=")
-		if ok {
-			props[k] = v
-		}
-	}
-	if props["ActiveState"] == "active" {
-		return true
-	}
-	return props["Type"] == "oneshot" &&
-		props["Result"] == "success" &&
-		props["ExecMainStatus"] == "0" &&
-		props["ExecMainStartTimestampMonotonic"] != "" &&
-		props["ExecMainStartTimestampMonotonic"] != "0"
-}
-
-func formatStateFeatureBadges(cfg config.Config, selectedCount int, ampereAdaBDFs []devices.BDF, hasBlackwell bool, tensorState map[devices.BDF]string) string {
+func formatStateFeatureBadges(cfg config.Config, selectedCount int, ampereAdaBDFs []devices.BDF, hasBlackwell bool, driverMajor int, tensorState map[devices.BDF]string) string {
 	var feats []string
 	if cfg.P2PEnabled() && (selectedCount >= 2 || cfg.P2PMode() == config.P2PCross) {
 		feats = append(feats, fmt.Sprintf("P2P=%s", cfg.P2PMode()))
@@ -1185,7 +1244,11 @@ func formatStateFeatureBadges(cfg config.Config, selectedCount int, ampereAdaBDF
 		}
 	}
 	if cfg.BlackwellMIG && hasBlackwell {
-		feats = append(feats, "MIG=on")
+		if driverMajor > 0 && driverMajor < 620 {
+			feats = append(feats, "MIG=n/a (R620+)")
+		} else {
+			feats = append(feats, "MIG=on")
+		}
 	}
 	return strings.Join(feats, ", ")
 }
@@ -1221,7 +1284,7 @@ func formatTensorFP32GPUDetail(raw string) string {
 	st := strings.TrimSpace(raw)
 	switch {
 	case st == "active":
-		return "active (2x FP32-acc unlocked)"
+		return "active (2x FP32-acc enabled)"
 	case st == "skipped":
 		return "skipped"
 	case strings.HasPrefix(st, "skipped:"):
@@ -1347,8 +1410,55 @@ func readModuleHWTotalVFs(h sys.Host) map[devices.BDF]int {
 	return out
 }
 
+const diagCmdTimeout = 10 * time.Second
+
+func runWithTimeout(ctx context.Context, h sys.Host, d time.Duration, name string, args ...string) (sys.ExecResult, error) {
+	if d <= 0 {
+		d = diagCmdTimeout
+	}
+	tctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	return h.Run(tctx, name, args...)
+}
+
+type nvidiaSMITimeoutKey struct{}
+
+type nvidiaSMITimeoutTracker struct {
+	timedOut atomic.Bool
+}
+
+func withNvidiaSMITimeoutTracker(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(nvidiaSMITimeoutKey{}).(*nvidiaSMITimeoutTracker); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, nvidiaSMITimeoutKey{}, &nvidiaSMITimeoutTracker{})
+}
+
+func runNvidiaSMI(ctx context.Context, h sys.Host, args ...string) (sys.ExecResult, error) {
+	tracker, _ := ctx.Value(nvidiaSMITimeoutKey{}).(*nvidiaSMITimeoutTracker)
+	if tracker != nil && tracker.timedOut.Load() {
+		return sys.ExecResult{}, context.DeadlineExceeded
+	}
+	tctx, cancel := context.WithTimeout(ctx, diagCmdTimeout)
+	defer cancel()
+	res, err := h.Run(tctx, "nvidia-smi", args...)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(tctx.Err(), context.DeadlineExceeded) {
+		if tracker != nil {
+			tracker.timedOut.Store(true)
+		}
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
+		return res, err
+	}
+	return res, err
+}
+
 func readLiveMigrationSupport(ctx context.Context, h sys.Host, pf devices.BDF) (string, bool) {
-	res, err := h.Run(ctx, "nvidia-smi", "vgpu", "-i", pf.String(), "-m")
+	res, err := runNvidiaSMI(ctx, h, "vgpu", "-i", pf.String(), "-m")
 	if err != nil || res.ExitCode != 0 {
 		return "", false
 	}
@@ -1371,10 +1481,15 @@ func readLiveMigrationSupport(ctx context.Context, h sys.Host, pf devices.BDF) (
 // `Heterogeneous Time-Slice Sizes`), falling back to
 // `nvidia-smi vgpu -i <bdf> -ghm` only when `-q` contains neither field.
 // On non-MIG GPUs under R620, `-ghm` prints "No MIG-supported devices found.",
-// which is ignored cleanly.
+// which is ignored cleanly. A deadline timeout on `-q` short-circuits immediately
+// so wedged GPUs never suffer compounded timeouts.
 func readLiveHeterogeneousMode(ctx context.Context, h sys.Host, pf devices.BDF) (string, bool) {
 	qCap := ""
-	if res, err := h.Run(ctx, "nvidia-smi", "-q", "-i", pf.String()); err == nil && res.ExitCode == 0 {
+	res, err := runNvidiaSMI(ctx, h, "-q", "-i", pf.String())
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "", false
+	}
+	if err == nil && res.ExitCode == 0 {
 		mode, capVal := parseHeterogeneousFields(res.Stdout)
 		if strings.EqualFold(mode, "Enabled") {
 			return mode, true
@@ -1388,7 +1503,7 @@ func readLiveHeterogeneousMode(ctx context.Context, h sys.Host, pf devices.BDF) 
 		qCap = capVal
 	}
 
-	if res, err := h.Run(ctx, "nvidia-smi", "vgpu", "-i", pf.String(), "-ghm"); err == nil && res.ExitCode == 0 {
+	if res, err := runNvidiaSMI(ctx, h, "vgpu", "-i", pf.String(), "-ghm"); err == nil && res.ExitCode == 0 {
 		if !strings.Contains(strings.ToLower(res.Stdout), "no mig-supported devices") {
 			mode, capVal := parseHeterogeneousFields(res.Stdout)
 			if strings.EqualFold(mode, "Enabled") {
@@ -1439,7 +1554,7 @@ func parseHeterogeneousFields(out string) (mode string, capability string) {
 }
 
 func readLiveMIGMode(ctx context.Context, h sys.Host, pf devices.BDF) (string, bool) {
-	res, err := h.Run(ctx, "nvidia-smi", "--query-gpu=mig.mode.current", "--format=csv,noheader", "-i", pf.String())
+	res, err := runNvidiaSMI(ctx, h, "--query-gpu=mig.mode.current", "--format=csv,noheader", "-i", pf.String())
 	if err != nil || res.ExitCode != 0 {
 		return "", false
 	}

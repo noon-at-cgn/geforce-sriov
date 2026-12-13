@@ -476,7 +476,8 @@ func openTextObj(data []byte, requireAdaSections bool) (*relocObj, error) {
 
 	for i := 1; i < len(obj.syms); i++ {
 		s := obj.syms[i]
-		if s.typ == elf.STT_FUNC && int(s.shndx) == textIdx && s.size > 0 {
+		if s.typ == elf.STT_FUNC && int(s.shndx) == textIdx && s.size > 0 &&
+			inBounds(uint64(len(obj.text)), s.value, s.size) {
 			obj.textFuncs = append(obj.textFuncs, s)
 		}
 	}
@@ -621,7 +622,8 @@ func (o *relocObj) functionAt(off uint64) (objSym, bool) {
 func (o *relocObj) findNamedFunc(name string) (objSym, bool) {
 	for i := 1; i < len(o.syms); i++ {
 		s := o.syms[i]
-		if s.typ == elf.STT_FUNC && int(s.shndx) == o.textIdx && s.name == name {
+		if s.typ == elf.STT_FUNC && int(s.shndx) == o.textIdx && s.name == name &&
+			inBounds(uint64(len(o.text)), s.value, s.size) {
 			return s, true
 		}
 	}

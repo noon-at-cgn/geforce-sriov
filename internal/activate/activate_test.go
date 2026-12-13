@@ -531,8 +531,8 @@ func TestAdaAndBlackwellFullActivation(t *testing.T) {
 			t.Fatalf("%s: expected type 1521, got %q", vf, v)
 		}
 		raw, err := fh.ReadFile("/sys/bus/pci/devices/" + vf + "/nvidia/vgpu_params")
-		if err != nil || string(raw) != "frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n" {
-			t.Fatalf("%s: expected frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\\n, got %q (err=%v)", vf, string(raw), err)
+		if err != nil || string(raw) != "enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n" {
+			t.Fatalf("%s: expected enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\\n, got %q (err=%v)", vf, string(raw), err)
 		}
 	}
 
@@ -1023,23 +1023,25 @@ func TestSyncDefaultVGPUParamsAndKeeperWatchGating(t *testing.T) {
 	fh.AddFile(paramPath, "\n")
 	cfg := config.Default()
 	cfg.BDFs = []devices.BDF{adaBDF, bwBDF}
-	cfg.FRLPerCard[bwBDF] = config.FRLOff
+	cfg.FRLPerCard[adaBDF] = config.FRLDefault
 	cfg.VFBAR1 = config.VFBAR1Auto
 
 	var out bytes.Buffer
 	syncDefaultVGPUParams(fh, cfg, fastOpts(&out))
-	want := "0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
+	want := "0000:03:00.0=enable_p2p_on_fractional_profile=1,linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
 	if got, err := sys.ReadTrimmed(fh, paramPath); err != nil || got != want {
 		t.Fatalf("default_vgpu_params = %q (err=%v), want %q", got, err, want)
 	}
 
-	// Clearing FRL and VFBAR1 keeps linux_interrupt_optimization=1; clearing BDFs clears live sysfs parameter cleanly.
+	// Clearing FRL (to explicit default), P2P, and VFBAR1 keeps linux_interrupt_optimization=1; clearing BDFs clears live sysfs parameter cleanly.
+	cfg.FRL = config.FRLDefault
 	cfg.FRLPerCard = map[devices.BDF]config.FRLMode{}
+	cfg.P2P = config.P2POff
 	cfg.VFBAR1 = config.VFBAR1Off
 	syncDefaultVGPUParams(fh, cfg, fastOpts(&out))
 	wantIntOpt := "0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1"
 	if got, err := sys.ReadTrimmed(fh, paramPath); err != nil || got != wantIntOpt {
-		t.Fatalf("default_vgpu_params (vf_bar1=off) = %q (err=%v), want %q", got, err, wantIntOpt)
+		t.Fatalf("default_vgpu_params (vf_bar1=off, p2p=off, frl=default) = %q (err=%v), want %q", got, err, wantIntOpt)
 	}
 	cfg.BDFs = nil
 	syncDefaultVGPUParams(fh, cfg, fastOpts(&out))
@@ -1628,22 +1630,25 @@ func TestWriteVFParamsAndComposer(t *testing.T) {
 	t.Run("vfParamsForCard_and_HasAnyVFParams", func(t *testing.T) {
 		cfg := config.Default()
 		cfg.BDFs = []devices.BDF{pfBDF}
-		// Default VFBAR1 is "auto" (D-DEFAULT-DC-WS), so linux_interrupt_optimization=1 and override_bar1_size=1 are emitted.
+		// Default 1-GPU config has best-effort FRL=off, VFBAR1=auto, and linux_interrupt_optimization=1 (multi-GPU P2P inactive with 1 card).
 		wantDefault := []VFParam{
+			{Key: "frame_rate_limiter", Value: "0"},
 			{Key: "linux_interrupt_optimization", Value: "1"},
 			{Key: "override_bar1_size", Value: "1"},
 		}
 		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantDefault) {
-			t.Fatalf("expected linux_interrupt_optimization=1 + override_bar1_size=1 for default config, got %+v", got)
+			t.Fatalf("expected default VFParams for default config, got %+v", got)
 		}
 		if !cfg.HasAnyVFParams() {
 			t.Fatalf("expected HasAnyVFParams=true when VFBAR1 is auto")
 		}
 
 		cfg.VFBAR1 = config.VFBAR1Off
+		cfg.P2P = config.P2POff
+		cfg.FRL = config.FRLDefault
 		wantIntOpt := []VFParam{{Key: "linux_interrupt_optimization", Value: "1"}}
 		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantIntOpt) {
-			t.Fatalf("expected linux_interrupt_optimization=1 when VFBAR1=off and FRL=default, got %+v", got)
+			t.Fatalf("expected linux_interrupt_optimization=1 when VFBAR1=off, P2P=off, and FRL=default, got %+v", got)
 		}
 		if !cfg.HasAnyVFParams() {
 			t.Fatalf("expected HasAnyVFParams=true when a card is selected")
@@ -1655,7 +1660,7 @@ func TestWriteVFParamsAndComposer(t *testing.T) {
 			{Key: "linux_interrupt_optimization", Value: "1"},
 		}
 		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantFRL) {
-			t.Fatalf("vfParamsForCard(FRLOff, VFBAR1=off) = %+v, want %+v", got, wantFRL)
+			t.Fatalf("vfParamsForCard(FRLOff, VFBAR1=off, P2P=off) = %+v, want %+v", got, wantFRL)
 		}
 		if !cfg.HasAnyVFParams() {
 			t.Fatalf("expected HasAnyVFParams=true when FRLOff is configured")
@@ -1668,7 +1673,7 @@ func TestWriteVFParamsAndComposer(t *testing.T) {
 			{Key: "override_bar1_size", Value: "1"},
 		}
 		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantBoth) {
-			t.Fatalf("vfParamsForCard(FRLOff, VFBAR1=4g) = %+v, want %+v", got, wantBoth)
+			t.Fatalf("vfParamsForCard(FRLOff, VFBAR1=4g, P2P=off) = %+v, want %+v", got, wantBoth)
 		}
 	})
 }

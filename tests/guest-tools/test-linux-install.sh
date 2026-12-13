@@ -142,6 +142,10 @@ stub apt-cache <<EOF
 if [ "\$1" = policy ]; then
 	shift
 	[ "\$1" = "--" ] && shift
+	if [ -e $t/apt-require-update ] && [ ! -e $t/apt-updated ]; then
+		printf 'N: Unable to locate package %s\n' "\$1" >&2
+		exit 0
+	fi
 	if [ -e $t/apt-missing ] && grep -qxF "\$1" $t/apt-missing; then
 		printf 'N: Unable to locate package %s\n' "\$1" >&2
 		exit 0
@@ -154,13 +158,17 @@ EOF
 stub apt-get <<EOF
 #!/bin/sh
 echo "apt-get \$*" >>$ev
-[ "\$1" = install ] && sh $t/provide "\$@"
+case " \$* " in *" update "*) : >$t/apt-updated ;; esac
+case " \$* " in *" install "*) sh $t/provide "\$@" ;; esac
 exit 0
 EOF
 stub dnf <<EOF
 #!/bin/sh
 if [ "\$1" = info ]; then
 	[ -e $t/dnf-no-elfutils ] && [ "\$2" = elfutils-libelf-devel ] && exit 1
+	[ -e $t/dnf-no-dkms ] && [ "\$2" = dkms ] && exit 1
+	[ -e $t/dnf-no-glibc32 ] && [ "\$2" = glibc.i686 ] && exit 1
+	[ -e $t/dnf-unavail ] && grep -qxF "\$2" $t/dnf-unavail && exit 1
 	exit 0
 fi
 echo "dnf \$*" >>$ev
@@ -180,8 +188,17 @@ EOF
 stub pacman <<EOF
 #!/bin/sh
 case \$1 in
--Qoq) echo linux-lts; exit 0 ;;
--Si) [ -e $t/pacman-no-multilib ] && [ "\$2" = lib32-glibc ] && exit 1; exit 0 ;;
+-Qoq)
+	[ -e $t/pacman-qoq-fail ] && exit 1
+	echo linux-lts; exit 0 ;;
+-Si)
+	if [ -e $t/pacman-require-sync ] && [ ! -e $t/pacman-synced ]; then exit 1; fi
+	[ -e $t/pacman-no-multilib ] && [ "\$2" = lib32-glibc ] && exit 1
+	exit 0 ;;
+-Sy)
+	echo "pacman \$*" >>$ev
+	: >$t/pacman-synced
+	exit 0 ;;
 esac
 echo "pacman \$*" >>$ev
 [ "\$1" = -S ] && sh $t/provide "\$@"
@@ -227,13 +244,13 @@ mkdisc() {   # mkdisc <version>: the disc's nvidia/ folder with the Linux driver
 export PATH=$t/bin:$PATH GS_STATE_DIR=$t/state GS_GRIDD=$t/nvidia-gridd GS_DRIVER_VERSION=999.1 GS_MODPROBE_DIR=$t/modprobe \
 	GS_XMODDIRS=$t/xnone GS_DISC_DIR=$t/disc GS_PKG=none GS_PCI_DEVICES_DIR=$t/empty \
 	GS_KERNEL=9.9.9-test GS_BOOT_DIR=$t/boot GS_MODULES_DIR=$t/mod GS_PREREQ_PATH=$t/pre GS_SESSION_TYPE=tty GS_SYSMOD=$t/sysmod \
-	GS_INSTALLER_LOG=$t/nvidia-installer.log GS_USR_SRC=$t/usrsrc GS_EFIVARS_DIR=$t/efivars
+	GS_INSTALLER_LOG=$t/nvidia-installer.log GS_USR_SRC=$t/usrsrc GS_EFIVARS_DIR=$t/efivars GS_OS_RELEASE=$t/os-release
 conf=$t/modprobe/nvidia-vgpu-guest.conf
 state=$t/state
 mkdir -p "$t/xnone"
 fresh() {
 	rm -rf "$conf" "$state" "$ev" "$t/disc" "$t/dm" "$t/pkgdrv" "$t/pre" "$t/mod" "$t/boot" "$t/apt-missing" "$t/sysmod" "$t/noheaders" "$t"/libcuda.so.* \
-		"$t/license" "$t/nvidia-installer.log" "$t/usrsrc" "$t/nodrm" "$t/dnf-no-elfutils" "$t/rpm-elfutils" "$t/zypper-no-dkms" "$t/pacman-no-multilib" "$t/efivars"
+		"$t/license" "$t/nvidia-installer.log" "$t/usrsrc" "$t/nodrm" "$t/dnf-no-elfutils" "$t/dnf-no-dkms" "$t/dnf-no-glibc32" "$t/dnf-unavail" "$t/pacman-qoq-fail" "$t/rpm-elfutils" "$t/zypper-no-dkms" "$t/pacman-no-multilib" "$t/pacman-require-sync" "$t/pacman-synced" "$t/apt-require-update" "$t/apt-updated" "$t/efivars" "$t/os-release"
 	mkdir -p "$t/boot"
 	: >"$ev"
 	GS_KERNEL=9.9.9-test sh "$t/provide"
@@ -330,8 +347,8 @@ check "end of input counts as no" '[ "$rc" = 0 ] && [ ! -e "$conf" ] && [ "$(sum
 fresh
 inst --yes </dev/null
 inst --yes </dev/null
-check "Linux guest setting always includes RMSetVgpuGspPluginOffloadMode=0 and Rm4598628, a re-run changes nothing" \
-	'grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" && [ "$(grep -c update-initramfs "$ev")" = 1 ] && grep -q "No VM restart is needed" "$t/out"'
+check "Linux guest setting always includes RMSetVgpuGspPluginOffloadMode=0, Rm4598628, and nvidia-drm modeset=1; a re-run changes nothing" \
+	'grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" && grep -qxF "options nvidia-drm modeset=1" "$conf" && [ "$(grep -c update-initramfs "$ev")" = 1 ] && grep -q "No VM restart is needed" "$t/out"'
 
 # a failed initramfs rebuild is reported with what to run, exit 1, and the driver files are still patched
 fresh
@@ -561,7 +578,7 @@ for pm in apt dnf; do
 	mkdisc 999.3
 	: >"$t/pkgdrv"
 	env -u GS_DRIVER_VERSION GS_PKG=$pm sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
-	case $pm in apt) want="apt-get remove -y nvidia-linux-grid-580" ;; dnf) want="dnf remove -y nvidia-linux-grid-580" ;; esac
+	case $pm in apt) want="apt-get -o DPkg::Lock::Timeout=120 remove -y nvidia-linux-grid-580" ;; dnf) want="dnf remove -y nvidia-linux-grid-580" ;; esac
 	check "$pm: a driver from a package is removed with the package manager before the disc's driver" \
 		'grep -qx "$want" "$ev" && ! grep -q "^nvidia-uninstall" "$ev" && grep -q "^installer NVIDIA-Linux-x86_64-999.3" "$ev"'
 done
@@ -601,8 +618,8 @@ printf '\n\na\n' | env -u GS_DRIVER_VERSION GS_PKG=apt sh "$t/tools/linux/instal
 rc=$?
 check "apt: the missing prerequisites are listed, installed after one confirmation, then the driver" \
 	'[ "$rc" = 0 ] && grep -q "Missing: python3, a C compiler and make, the headers of the running kernel 9.9.9-test, dkms, the 32-bit C library" "$t/out" &&
-	grep -q "Runs: dpkg --add-architecture i386; apt-get update; apt-get install -y python3 build-essential linux-headers-9.9.9-test dkms libc6:i386" "$t/out" &&
-	[ "$(sed -n 1,3p "$ev" | tr "\n" "|")" = "dpkg --add-architecture i386|apt-get update|apt-get install -y python3 build-essential linux-headers-9.9.9-test dkms libc6:i386|" ] &&
+	grep -q "Runs: dpkg --add-architecture i386; apt-get -o DPkg::Lock::Timeout=120 update; apt-get -o DPkg::Lock::Timeout=120 install -y python3 build-essential linux-headers-9.9.9-test dkms libc6:i386" "$t/out" &&
+	[ "$(sed -n 1,3p "$ev" | tr "\n" "|")" = "dpkg --add-architecture i386|apt-get -o DPkg::Lock::Timeout=120 update|apt-get -o DPkg::Lock::Timeout=120 install -y python3 build-essential linux-headers-9.9.9-test dkms libc6:i386|" ] &&
 	grep -q "^installer" "$ev"'
 
 # n to the packages: nothing is installed, nothing else changes, exit 1
@@ -673,7 +690,7 @@ rc=$?
 check "apt multi-kernel: installs headers for both running and staged kernels, skips old/rescue/bak/bad symlinks without duplicates" \
 	'[ "$rc" = 0 ] &&
 	grep -q "Missing: python3, a C compiler and make, the headers of the running kernel 6.1.0-30-cloud-amd64, the headers of staged kernel 6.1.0-32-cloud-amd64, dkms, the 32-bit C library" "$t/out" &&
-	grep -qx "apt-get install -y python3 build-essential linux-headers-6.1.0-30-cloud-amd64 linux-headers-6.1.0-32-cloud-amd64 dkms libc6:i386" "$ev" &&
+	grep -qx "apt-get -o DPkg::Lock::Timeout=120 install -y python3 build-essential linux-headers-6.1.0-30-cloud-amd64 linux-headers-6.1.0-32-cloud-amd64 dkms libc6:i386" "$ev" &&
 	[ -f "$t/mod/6.1.0-30-cloud-amd64/build/Makefile" ] && [ -f "$t/mod/6.1.0-32-cloud-amd64/build/Makefile" ] &&
 	grep -q "^installer" "$ev"'
 
@@ -688,7 +705,7 @@ mkdir -p "$t/mod/6.1.0-30-cloud-amd64/build"
 env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 rc=$?
 check "apt multi-kernel: installs only staged kernel headers when running kernel headers are already present" \
-	'[ "$rc" = 0 ] && grep -qx "apt-get install -y linux-headers-6.1.0-32-cloud-amd64" "$ev" &&
+	'[ "$rc" = 0 ] && grep -qx "apt-get -o DPkg::Lock::Timeout=120 install -y linux-headers-6.1.0-32-cloud-amd64" "$ev" &&
 	[ -f "$t/mod/6.1.0-32-cloud-amd64/build/Makefile" ] && grep -q "^installer" "$ev"'
 
 # apt: unavailable custom staged kernel header package warns cleanly without failing the running kernel's install
@@ -705,7 +722,7 @@ rc=$?
 check "apt multi-kernel: unavailable staged kernel header warns cleanly and installs running + available staged headers" \
 	'[ "$rc" = 0 ] &&
 	grep -q "Warning: staged kernel header package linux-headers-6.1.0-99-custom is not available in apt cache; skipping it." "$t/out" &&
-	grep -qx "apt-get install -y linux-headers-6.1.0-30-cloud-amd64 linux-headers-6.1.0-32-cloud-amd64" "$ev" &&
+	grep -qx "apt-get -o DPkg::Lock::Timeout=120 install -y linux-headers-6.1.0-30-cloud-amd64 linux-headers-6.1.0-32-cloud-amd64" "$ev" &&
 	[ -f "$t/mod/6.1.0-30-cloud-amd64/build/Makefile" ] && [ -f "$t/mod/6.1.0-32-cloud-amd64/build/Makefile" ] &&
 	grep -q "^installer" "$ev"'
 
@@ -866,7 +883,7 @@ fresh
 inst --yes </dev/null
 : >"$t/pkgdrv"
 GS_PKG=apt uninst --yes </dev/null
-check "uninstall removes a driver from a package with the package manager" 'grep -qx "apt-get remove -y nvidia-linux-grid-580" "$ev" && ! grep -q "^nvidia-uninstall" "$ev"'
+check "uninstall removes a driver from a package with the package manager" 'grep -qx "apt-get -o DPkg::Lock::Timeout=120 remove -y nvidia-linux-grid-580" "$ev" && ! grep -q "^nvidia-uninstall" "$ev"'
 
 # driver files that cannot be checked: reported, exit 1, and the driver is not removed
 fresh
@@ -897,18 +914,26 @@ printf '#!/bin/sh\n' >"$t/usrsrc/nvidia-999.1/pahole.sh"
 chmod 0644 "$t/usrsrc/nvidia-999.1/pahole.sh"
 GS_PCI_DEVICES_DIR=$t/pci inst --yes </dev/null
 rc=$?
-check "Ampere-only guest (sysfs): skips modprobe and driver files, keeps pahole.sh" \
-	'[ "$rc" = 0 ] && [ ! -e "$conf" ] && ! grep -q update-initramfs "$ev" && [ "$(sum "$t/nvidia-gridd")" = "$og" ] &&
+check "Ampere-only guest (sysfs): writes nvidia-drm modeset=1 only, skips binary patches, keeps pahole.sh" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia-drm modeset=1" "$conf" && ! grep -q "NVreg_RegistryDwords" "$conf" && grep -q update-initramfs "$ev" && [ "$(sum "$t/nvidia-gridd")" = "$og" ] &&
 	! patched "$t/libcuda.so.999.1" && [ "$(stat -c %a "$t/usrsrc/nvidia-999.1/pahole.sh")" = 755 ] &&
 	grep -q "Ampere-only NVIDIA GPU detected" "$t/out" && grep -q "stock guest driver needs no guest patches" "$t/out"'
 
-# Ampere-only guest via GS_PCI_IDS (multiple GA10x + GA100): skips modprobe and binary patching
+# Ampere-only guest via GS_PCI_IDS (multiple GA10x + GA100): writes nvidia-drm modeset=1 only, skips binary patching, idempotent on re-run
 fresh
-GS_PCI_IDS="0x2204,0x25b6 0x20b2" inst --yes </dev/null
+GS_PCI_IDS="0x2204,0x2504,0x25b6 0x20b2" inst --yes </dev/null
 rc=$?
-check "Ampere-only guest (GS_PCI_IDS, GA10x + GA100): skips modprobe and driver files" \
-	'[ "$rc" = 0 ] && [ ! -e "$conf" ] && ! grep -q update-initramfs "$ev" && [ "$(sum "$t/nvidia-gridd")" = "$og" ] &&
+GS_PCI_IDS="0x2204,0x2504,0x25b6 0x20b2" inst --yes </dev/null
+check "Ampere-only guest (GS_PCI_IDS, GA10x 0x2204/0x2504 + GA100): writes nvidia-drm modeset=1 only, skips driver files, idempotent" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia-drm modeset=1" "$conf" && ! grep -q "NVreg_RegistryDwords" "$conf" && [ "$(grep -c update-initramfs "$ev")" = 1 ] && [ "$(sum "$t/nvidia-gridd")" = "$og" ] &&
 	! patched "$t/libcuda.so.999.1" && grep -q "Ampere-only NVIDIA GPU detected" "$t/out"'
+
+# Hopper (0x2300..0x23ff, e.g. H100 0x2330) must NOT be misclassified as Ampere
+fresh
+GS_PCI_IDS="0x2330" inst --yes </dev/null
+rc=$?
+check "Hopper 0x2330 is not misclassified as Ampere" \
+	'[ "$rc" = 0 ] && ! grep -q "Ampere-only NVIDIA GPU detected" "$t/out"'
 
 # Ampere-only fresh install from disc: installs driver with proprietary kernel module and pahole.sh, skips modprobe and file patches
 fresh
@@ -919,9 +944,9 @@ printf '#!/bin/sh\n' >"$t/usrsrc/nvidia-999.1/pahole.sh"
 chmod 0644 "$t/usrsrc/nvidia-999.1/pahole.sh"
 env -u GS_DRIVER_VERSION GS_PCI_IDS=0x2204 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 rc=$?
-check "Ampere-only fresh install: installs proprietary driver and pahole.sh, skips modprobe and driver files" \
+check "Ampere-only fresh install: installs proprietary driver, pahole.sh, and nvidia-drm modeset=1, skips driver file patches" \
 	'[ "$rc" = 0 ] && grep -qx "installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary --dkms" "$ev" &&
-	[ "$(stat -c %a "$t/usrsrc/nvidia-999.1/pahole.sh")" = 755 ] && [ ! -e "$conf" ] && ! grep -q update-initramfs "$ev" &&
+	[ "$(stat -c %a "$t/usrsrc/nvidia-999.1/pahole.sh")" = 755 ] && grep -qxF "options nvidia-drm modeset=1" "$conf" && ! grep -q "NVreg_RegistryDwords" "$conf" && grep -q update-initramfs "$ev" &&
 	[ "$(sum "$t/nvidia-gridd")" = "$og" ] && ! patched "$t/libcuda.so.999.1"'
 
 # Ada-only guest (also ignoring an NVIDIA HDA audio function with class 0x040300): RMSetVgpuGspPluginOffloadMode=0 only + driver files
@@ -932,8 +957,9 @@ mkpci "$t/pci" 0000:01:00.1 0x10de 0x22ba 0x040300
 GS_PCI_DEVICES_DIR=$t/pci inst --yes </dev/null
 rc=$?
 GS_PCI_DEVICES_DIR=$t/pci inst --yes </dev/null
-check "Ada-only guest: writes RMSetVgpuGspPluginOffloadMode=0 only (omits Rm4598628) and patches driver files" \
+check "Ada-only guest: writes RMSetVgpuGspPluginOffloadMode=0 + nvidia-drm modeset=1 (omits Rm4598628) and patches driver files" \
 	'[ "$rc" = 0 ] && grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0\"" "$conf" &&
+	grep -qxF "options nvidia-drm modeset=1" "$conf" &&
 	! grep -q "Rm4598628" "$conf" && patched "$t/nvidia-gridd" && patched "$t/libcuda.so.999.1" && [ "$(grep -c update-initramfs "$ev")" = 1 ]'
 
 # Blackwell guest (2900..2fff): writes both RMSetVgpuGspPluginOffloadMode=0 and Rm4598628 + driver files
@@ -994,7 +1020,7 @@ mkdir -p "$t/mod/6.8.0-45-generic/build" "$t/mod/6.8.0-48-generic/build"
 env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.8.0-45-generic sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 rc=$?
 check "apt: missing drm_display_helper installs linux-modules-extra for running and staged kernels" \
-	'[ "$rc" = 0 ] && grep -qx "apt-get install -y linux-modules-extra-6.8.0-45-generic linux-modules-extra-6.8.0-48-generic" "$ev" && grep -q "^installer" "$ev"'
+	'[ "$rc" = 0 ] && grep -qx "apt-get -o DPkg::Lock::Timeout=120 install -y linux-modules-extra-6.8.0-45-generic linux-modules-extra-6.8.0-48-generic" "$ev" && grep -q "^installer" "$ev"'
 
 # has_drm_display_helper satisfied by /boot/config-$kv (CONFIG_DRM_DISPLAY_HELPER=y) or modules.builtin: does NOT request linux-modules-extra
 fresh
@@ -1022,22 +1048,38 @@ fresh
 nodrv
 mkdisc 999.1
 : >"$t/nodrm"
+printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$t/os-release"
 mkdir -p "$t/mod/6.8.0-45-kvm/build"
 : >"$t/mod/6.8.0-45-kvm/build/Makefile"
 printf 'linux-modules-extra-6.8.0-45-kvm\n' >"$t/apt-missing"
 env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.8.0-45-kvm sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 rc=$?
-check "apt: linux-kvm without linux-modules-extra prints actionable linux-generic + reboot hint" \
+check "apt: Ubuntu linux-kvm without linux-modules-extra prints actionable linux-generic + reboot hint" \
 	'[ "$rc" = 0 ] && ! grep -q "linux-modules-extra-6.8.0-45-kvm" "$ev" && grep -q "linux-generic" "$t/out" && grep -q "linux-modules-extra" "$t/out"'
 
-# Installer failure with drm_display_helper / CONFIG_DRM in $ilog prints the linux-generic hint
+# Debian cloud kernel: missing drm_display_helper -> actionable Debian linux-image-amd64 + linux-headers-amd64 hint (never Ubuntu linux-generic)
 fresh
 nodrv
 mkdisc 999.1
+: >"$t/nodrm"
+printf 'ID=debian\nVERSION_ID="12"\n' >"$t/os-release"
+mkdir -p "$t/mod/6.1.0-56-cloud-amd64/build"
+: >"$t/mod/6.1.0-56-cloud-amd64/build/Makefile"
+printf 'linux-modules-extra-6.1.0-56-cloud-amd64\n' >"$t/apt-missing"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-56-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt: Debian cloud kernel without drm_display_helper recommends linux-image-amd64 and linux-headers-amd64" \
+	'[ "$rc" = 0 ] && grep -q "linux-image-amd64" "$t/out" && grep -q "linux-headers-amd64" "$t/out" && ! grep -q "linux-generic" "$t/out"'
+
+# Installer failure with drm_display_helper / CONFIG_DRM in $ilog prints the distro-appropriate hint
+fresh
+nodrv
+mkdisc 999.1
+printf 'ID=ubuntu\n' >"$t/os-release"
 env -u GS_DRIVER_VERSION GS_TEST_IRC=1 GS_TEST_LOG='ERROR: modpost: "drm_dp_aux_register" [nvidia-drm.ko] undefined (drm_display_helper missing)' \
 	sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 rc=$?
-check "installer failure mentioning drm_display_helper prints linux-generic + reboot hint" \
+check "installer failure mentioning drm_display_helper prints linux-generic + reboot hint on Ubuntu" \
 	'[ "$rc" = 1 ] && grep -q "missing the drm_display_helper module" "$t/out" && grep -q "linux-generic" "$t/out"'
 
 # Arch Linux [multilib] disabled: skips lib32-glibc cleanly, prints note, passes --no-install-compat32-libs to .run
@@ -1154,6 +1196,143 @@ check "Secure Boot rejection in installer log prints MOK enrollment / Secure Boo
 	'[ "$rc1" = 1 ] && [ "$rc2" = 1 ] &&
 	grep -q "UEFI Secure Boot blocked loading" "$t/out" && grep -q "mokutil" "$t/out" &&
 	grep -q "UEFI Secure Boot blocked loading" "$t/out2" && grep -q "mokutil" "$t/out2"'
+
+# Wave 1B P0-5: dnf skips unavailable pruned staged kernel headers, optional dkms (RHEL/Rocky without EPEL), and optional glibc.i686
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/pre" "$t/mod" "$t/libc32" "$t/rpm-elfutils"
+mkdir -p "$t/boot"
+: >"$t/boot/vmlinuz-6.9.0-100.fc40.x86_64"
+: >"$t/boot/vmlinuz-6.8.0-pruned.fc40.x86_64"
+printf '%s\n' "kernel-devel-6.8.0-pruned.fc40.x86_64" >"$t/dnf-unavail"
+: >"$t/dnf-no-dkms"
+: >"$t/dnf-no-glibc32"
+: >"$t/dnf-no-elfutils"
+env -u GS_DRIVER_VERSION GS_PKG=dnf GS_KERNEL=6.9.0-100.fc40.x86_64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "dnf: filters unavailable staged header, skips missing dkms and glibc.i686 cleanly" \
+	'[ "$rc" = 0 ] &&
+	grep -qx "dnf install -y python3 gcc make kernel-devel-6.9.0-100.fc40.x86_64" "$ev" &&
+	grep -q "dkms is unavailable in configured dnf repositories; continuing without DKMS" "$t/out" &&
+	grep -q -- "--no-install-compat32-libs" "$ev" &&
+	! grep -q "kernel-devel-6.8.0-pruned" "$ev"'
+
+# Wave 1B P0-5: Arch pacman infers linux-zen-headers from kernel release when pacman -Qoq fails
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/pre" "$t/mod" "$t/libc32"
+: >"$t/pacman-qoq-fail"
+env -u GS_DRIVER_VERSION GS_PKG=pacman GS_KERNEL=6.12.1-zen1-1-zen sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "pacman: infers linux-zen-headers when vmlinuz ownership lookup fails" \
+	'[ "$rc" = 0 ] && grep -qx "pacman -S --needed --noconfirm python base-devel linux-zen-headers dkms lib32-glibc" "$ev"'
+
+# Wave 1B P1-14: uninstall stops running desktop before removing driver, and refuses inside graphical terminal
+fresh
+: >"$t/dm"
+inst --yes </dev/null
+: >"$ev"
+GS_SESSION_TYPE=wayland sh "$t/tools/linux/uninstall.sh" --yes </dev/null >"$t/out_un_gui" 2>&1
+rc1=$?
+cp "$ev" "$t/ev_un_gui"
+: >"$ev"
+GS_SESSION_TYPE=tty sh "$t/tools/linux/uninstall.sh" --yes </dev/null >"$t/out_un_tty" 2>&1
+rc2=$?
+check "uninstall: refuses removing driver from graphical terminal, stops and restarts desktop from tty" \
+	'[ "$rc1" = 1 ] && grep -q "Switch to a text console" "$t/out_un_gui" && ! grep -q "nvidia-uninstall" "$t/ev_un_gui" &&
+	[ "$rc2" = 0 ] && grep -q "systemctl stop display-manager.service" "$ev" && grep -q "nvidia-uninstall --silent" "$ev" && grep -q "systemctl start display-manager.service" "$ev"'
+
+# Round 2 P1-6: fresh Arch guest with absent /var/lib/pacman/sync runs pacman -Sy BEFORE pacman -Si (lib32-glibc + staged headers)
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/pre" "$t/mod" "$t/libc32"
+: >"$t/pacman-require-sync"
+env -u GS_DRIVER_VERSION GS_PKG=pacman GS_PACMAN_SYNC_DIR=$t/absent-pacman-sync GS_KERNEL=6.6.30-1-lts sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "pacman: syncs DB (-Sy) before -Si when /var/lib/pacman/sync is absent" \
+	'[ "$rc" = 0 ] &&
+	grep -qx "pacman -Sy --noconfirm" "$ev" &&
+	grep -qx "pacman -S --needed --noconfirm python base-devel linux-lts-headers dkms lib32-glibc" "$ev" &&
+	! grep -q "lib32-glibc skipped" "$t/out"'
+
+# Round 2 P1-6: fresh Ubuntu guest with empty /var/lib/apt/lists runs apt-get update BEFORE apt-cache policy linux-modules-extra-$kv
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/mod"
+mkdir -p "$t/boot" "$t/mod/6.8.0-45-generic/build"
+: >"$t/mod/6.8.0-45-generic/build/Makefile"
+: >"$t/nodrm"
+: >"$t/apt-require-update"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_APT_LISTS_DIR=$t/absent-apt-lists GS_KERNEL=6.8.0-45-generic sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt: runs apt-get update before apt-cache policy linux-modules-extra when lists dir is absent" \
+	'[ "$rc" = 0 ] &&
+	grep -qx "apt-get -o DPkg::Lock::Timeout=120 update" "$ev" &&
+	grep -qx "apt-get -o DPkg::Lock::Timeout=120 install -y linux-modules-extra-6.8.0-45-generic" "$ev"'
+
+# Track 1B P2-2: declining prerequisite install performs ZERO apt-get update or pacman -Sy calls
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/mod"
+mkdir -p "$t/boot" "$t/mod/6.8.0-45-generic/build"
+: >"$t/mod/6.8.0-45-generic/build/Makefile"
+: >"$t/nodrm"
+: >"$t/apt-require-update"
+printf '\nn\n' | env -u GS_DRIVER_VERSION GS_PKG=apt GS_APT_LISTS_DIR=$t/absent-apt-lists GS_KERNEL=6.8.0-45-generic sh "$t/tools/linux/install.sh" >"$t/out" 2>&1
+rc=$?
+check "apt: declining prerequisite install runs zero apt-get update calls" \
+	'[ "$rc" = 1 ] && ! grep -q "apt-get" "$ev" && grep -q "Install them yourself" "$t/out" && grep -q "Nothing was changed." "$t/out"'
+
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/pre" "$t/mod" "$t/libc32"
+: >"$t/pacman-require-sync"
+printf '\nn\n' | env -u GS_DRIVER_VERSION GS_PKG=pacman GS_PACMAN_SYNC_DIR=$t/absent-pacman-sync GS_KERNEL=6.6.30-1-lts sh "$t/tools/linux/install.sh" >"$t/out" 2>&1
+rc=$?
+check "pacman: declining prerequisite install runs zero pacman -Sy calls" \
+	'[ "$rc" = 1 ] && ! grep -q "pacman -Sy" "$ev" && ! grep -q "pacman -S " "$ev" && grep -q "Install them yourself" "$t/out" && grep -q "Nothing was changed." "$t/out"'
+
+# Round 2 P2-4: session_type does not match generic *app.slice* (avoids SSH + tmux/screen false positive under sudo)
+check "session_type does not match generic *app.slice* cgroup" \
+	'! grep -q "\*app\.slice\*" "$src/install.sh"'
+
+# Blind-audit Slice 3 P2-3: uninstall.sh exits 0 cleanly when the NVIDIA guest driver is already absent
+fresh
+nodrv
+printf 'options nvidia NVreg_RegistryDwords="RMSetVgpuGspPluginOffloadMode=0;"\n' >"$t/modprobe/nvidia-vgpu-guest.conf"
+: >"$ev"
+env -u GS_DRIVER_VERSION sh "$t/tools/linux/uninstall.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "uninstall: exits 0 cleanly when NVIDIA driver is already absent and removes modprobe setting" \
+	'[ "$rc" = 0 ] &&
+	[ ! -e "$t/modprobe/nvidia-vgpu-guest.conf" ] &&
+	grep -q "update-initramfs -u" "$ev" &&
+	! grep -q "cannot read the NVIDIA driver version" "$t/out" &&
+	! grep -q "could not be checked" "$t/out"'
+
+# Audit #9 P2-1: uninstall.sh --yes still removes the driver when driver_files revert succeeds and rebuild_initramfs fails
+fresh
+inst --yes </dev/null
+mkdir -p "$t/bin2"
+printf '#!/bin/sh\nexit 1\n' >"$t/bin2/update-initramfs"
+chmod +x "$t/bin2/update-initramfs"
+: >"$ev"
+PATH=$t/bin2:$PATH sh "$t/tools/linux/uninstall.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "uninstall: failing initramfs rebuild does not skip driver removal or claim driver files were not put back" \
+	'[ "$rc" = 1 ] &&
+	[ ! -e "$conf" ] &&
+	grep -q "^nvidia-uninstall --silent" "$ev" &&
+	[ ! -d "$state/999.1" ] &&
+	grep -q "NVIDIA.s guest driver 999.1 removed" "$t/out" &&
+	grep -q "initramfs rebuild" "$t/out" &&
+	! grep -q "driver files were not put back" "$t/out"'
 
 # nothing of ours stays: no service, timer, udev rule or startup entry is written anywhere
 check "the tools write no service, timer, udev rule or startup entry" \

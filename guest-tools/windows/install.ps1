@@ -80,6 +80,7 @@ function Get-DiscDriver {   # the disc's Windows driver when ..\nvidia\MANIFEST 
 	$c = $line -split "`t"
 	$f = @(Get-ChildItem -LiteralPath (Join-Path $DISC_DIR 'windows') -Filter "$($c[1])_grid_win*.exe" -File -ErrorAction SilentlyContinue)
 	if ($f.Count -ne 1) { Write-Host "$m names driver $($c[1]), which is not on the disc."; return $null }
+	Write-Host "Verifying driver installer checksum ($($f[0].Name); this may take 2-3 minutes over virtual CD-ROM)..."
 	if ((Get-Sha256 $f[0].FullName) -ine $c[2]) { Write-Host "$($f[0].FullName) does not match the SHA-256 in $m; it is not used."; return $null }
 	[pscustomobject]@{ Path = $f[0].FullName; Version = $c[1] }
 }
@@ -123,7 +124,12 @@ function Get-DriverUninstallString {   # the UninstallString of NVIDIA's display
 		if ($s) { return $s }
 	}
 }
+function Test-NvServicePresent {
+	if (-not (Get-Command Get-Service -ErrorAction SilentlyContinue)) { return $false }
+	$null -ne (Get-Service -Name 'NVDisplay.ContainerLocalSystem' -ErrorAction SilentlyContinue)
+}
 function Remove-NvidiaDriver {   # $true when the driver was removed; NVIDIA's uninstaller first, else pnputil on the driver's INF
+	$script:removeRebootPending = $false
 	$u = Get-DriverUninstallString
 	if ($u) {
 		if ($u -match '^\s*"([^"]+)"\s*(.*)$' -or $u -match '^\s*(\S+)\s*(.*)$') { $file = $Matches[1]; $rest = $Matches[2] }
@@ -131,11 +137,19 @@ function Remove-NvidiaDriver {   # $true when the driver was removed; NVIDIA's u
 		$r = Start-Program $file "$rest -silent".Trim()
 	} else {
 		$pkg = Get-ActivePackage
-		if (-not $pkg -or -not $pkg.Inf) { Write-Host "Neither NVIDIA's uninstaller nor the driver's INF was found."; return $false }
-		Write-Host "Running: pnputil /delete-driver $($pkg.Inf) /uninstall /force"
-		$r = Start-Program 'pnputil.exe' @('/delete-driver', $pkg.Inf, '/uninstall', '/force')
+		$inf = if ($pkg -and $pkg.Inf) { $pkg.Inf } else { $null }
+		if (-not $inf) {
+			foreach ($ck in @(Get-NvClassKeys)) {
+				$ip = "$(Get-RegVal $ck 'InfPath')"
+				if ($ip -match '^oem\d+\.inf$') { $inf = $ip; break }
+			}
+		}
+		if (-not $inf) { Write-Host "Neither NVIDIA's uninstaller nor the driver's INF was found."; return $false }
+		Write-Host "Running: pnputil /delete-driver $inf /uninstall /force"
+		$r = Start-Program 'pnputil.exe' @('/delete-driver', $inf, '/uninstall', '/force')
 	}
 	if ($r -notin 0, 1, 3010) { Write-Host "Removing the driver failed (exit $r)."; return $false }   # 1 and 3010: done, a restart is needed
+	if ($r -in 1, 3010) { $script:removeRebootPending = $true }
 	$script:restart = $true
 	$true
 }
@@ -195,7 +209,7 @@ $BLOCK_VALUES = [ordered]@{ DenyDeviceIDs = 1; DenyDeviceIDsRetroactive = 0 }   
 function Test-RegKey($path) { Test-Path -LiteralPath $path }
 function Remove-RegKey($path) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
 function Get-RegValueNames($path) { $k = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue; if ($k) { @($k.Property) } }
-function Get-NvHardwareIds {   # the hardware IDs of the present NVIDIA vGPU devices with a driver, most specific first, each once
+function Get-NvHardwareIds {   # the hardware IDs of the present bound NVIDIA vGPU devices, most specific first, each once
 	$seen = @{}
 	foreach ($d in @(Get-NvDisplayDevices)) {
 		foreach ($id in @((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_HardwareIds -ErrorAction SilentlyContinue).Data)) {
@@ -203,8 +217,11 @@ function Get-NvHardwareIds {   # the hardware IDs of the present NVIDIA vGPU dev
 		}
 	}
 }
-function Test-NvDeviceWithoutDriver {   # a present NVIDIA PCI device that Windows did not install (Code 28)
-	[bool]@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\VEN_10DE*' -and $_.ConfigManagerErrorCode -eq 28 }).Count
+function Test-NvDeviceWithoutDriver {   # a present NVIDIA display/3D PCI device without an NVIDIA driver (Code 28 or Microsoft Basic Display Adapter), excluding HDA Audio/USB
+	if (@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+		$_.InstanceId -like 'PCI\VEN_10DE*' -and $_.ConfigManagerErrorCode -eq 28 -and $_.Class -notin 'MEDIA', 'AudioEndpoint', 'USB'
+	}).Count -gt 0) { return $true }
+	[bool]@(Get-NvDisplayDevices -IncludeUnbound | Where-Object { -not $_.ClassKey }).Count
 }
 function Invoke-DeviceScan { Start-Program 'pnputil.exe' @('/scan-devices') }
 function Get-DriverBlockRecord {   # the record's lines as objects: Kind (id, set or key), Name, Data
@@ -263,6 +280,16 @@ function Invoke-DriverBlockStep {
 	if ($doAllowUpdates) {
 		if (Invoke-DriverBlockLift '(/allowdriverupdates)') { $script:done += 'driver installs for the NVIDIA vGPU device allowed again' }
 		else { Write-Host '/allowdriverupdates: Windows may install other drivers for the NVIDIA vGPU device.' }
+		return
+	}
+	if ((Test-NvDeviceWithoutDriver) -or @(Get-NvDisplayDevices -IncludeUnbound | Where-Object { -not $_.ClassKey }).Count) {
+		if ($script:setupRebootPending) {
+			Write-Host "An NVIDIA vGPU device is waiting for a restart before Windows binds the NVIDIA driver; deferring the driver-install block so Windows can finish binding the driver on reboot. Restart Windows and re-run install.cmd once."
+			$script:skipped += 'the block on driver installs for the NVIDIA vGPU device (deferred until after restart so Windows can finish binding the driver; re-run install.cmd once)'
+		} else {
+			Write-Host "An NVIDIA vGPU device does not have the NVIDIA driver bound yet; skipping the driver-install block so Windows can bind the driver. Restart Windows and re-run install.cmd once."
+			$script:skipped += 'the block on driver installs for the NVIDIA vGPU device (an NVIDIA device does not have the NVIDIA driver bound yet; restart Windows and re-run install.cmd once)'
+		}
 		return
 	}
 	$ids = @(Get-NvHardwareIds)
@@ -337,7 +364,7 @@ function Select-ExistingAction($cur, $src, $plan) {   # r, p or s for an install
 	}
 }
 function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and one record, however many adapters qualify
-	$devs = @(Get-NvDisplayDevices)
+	$devs = @(Get-NvDisplayDevices -IncludeUnbound:$script:setupRebootPending)
 	$expectedVer = if ($script:setupRebootPending -and $script:installedVersion) { $script:installedVersion } else { '' }
 	$hagsCache = @{}
 	$needed = -not $Undo -and (Test-HagsNeeded $devs -ExpectedVersion $expectedVer -Cache $hagsCache)
@@ -407,7 +434,7 @@ function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and
 	Add-AppliedSetting 'RmDisableVgpuHwsBypass=1'
 }
 function Invoke-SettingStep {
-	$devs = @(Get-NvDisplayDevices)
+	$devs = @(Get-NvDisplayDevices -IncludeUnbound:$script:setupRebootPending)
 	if (-not $doForcePatch -and (Test-AmpereOnlyDevices $devs)) {
 		Write-Host ''
 		Write-Host 'Step: the driver setting'
@@ -428,14 +455,14 @@ function Invoke-SettingStep {
 	Write-Host 'Solves: without it the adapter shows Code 43 and the GPU does not work.'
 	Write-Host "Needed here because this host runs NVIDIA's driver with its resource manager on the host CPU."
 	if (Confirm-Step 'Without this setting the GPU will not work in this guest.') {
-		if ((Invoke-GspApply -ForcePatch:$doForcePatch -SkipHags) -eq 0) {
+		if ((Invoke-GspApply -ForcePatch:$doForcePatch -SkipHags -IncludeUnbound:$script:setupRebootPending) -eq 0) {
 			$script:done += "driver setting ($NAME=0)"
 			Add-AppliedSetting "$NAME=0"
 		} else { $script:rc = 1; $script:skipped += 'driver setting (it failed, see above)' }
 	} else { $script:skipped += 'driver setting (the GPU will not work in this guest)' }
 }
 function Test-GspNeeded {   # any key that does not hold every DWORD of the step (see driver-setting.ps1)
-	$devs = @(Get-NvDisplayDevices)
+	$devs = @(Get-NvDisplayDevices -IncludeUnbound:$script:setupRebootPending)
 	if (-not $devs.Count) { return $true }
 	Test-GuestDwordsNeeded $devs
 }
@@ -532,7 +559,7 @@ function Invoke-Install {
 			if ($src -and -not $action) { $script:skipped += "NVIDIA's guest driver (the other steps need it)" }
 		} else {
 			$cur = Get-InstalledVersion
-			$ampereOnly = -not $doForcePatch -and (Test-AmpereOnlyDevices @(Get-NvDisplayDevices))
+			$ampereOnly = -not $doForcePatch -and (Test-AmpereOnlyDevices @(Get-NvDisplayDevices -IncludeUnbound))
 			if ($ampereOnly) {
 				$plan = [pscustomobject]@{ Rc = 0; Version = $cur; Items = @(); Already = @(); Skipped = @(); Unchanged = @(); Mismatch = @(); Unrecognized = $false }
 			} else {
@@ -547,6 +574,14 @@ function Invoke-Install {
 			if ($saved.Count -and (Invoke-DriversRevert) -ne 0) { $script:rc = 1; $script:skipped += 'the driver replacement (the original files could not be put back)'; Write-Summary; return }
 			if (-not (Remove-NvidiaDriver)) { $script:rc = 1; $script:skipped += "the driver replacement (removing driver $cur failed)"; Write-Summary; return }
 			$script:done += "NVIDIA driver $cur removed"
+			if ($script:removeRebootPending -and (Test-NvServicePresent)) {
+				Write-Host "Removing driver $cur requires a restart before installing $($src.Version) (NVDisplay.ContainerLocalSystem is pending deletion)."
+				Write-Host 'Restart Windows, then run install.cmd again to install the replacement driver.'
+				$script:skipped += "NVIDIA's guest driver $($src.Version) (restart Windows first to finish removing $cur, then run install.cmd again)"
+				$script:restart = $true
+				Write-Summary
+				return
+			}
 		}
 		if ($action -in 'i', 'r') {
 			if (Invoke-DriverBlockLift 'so that NVIDIA''s installer can install the driver') { $script:lifted = $true }
@@ -558,7 +593,7 @@ function Invoke-Install {
 			$script:skipped += "the driver setting and the driver files (NVIDIA's guest driver is not installed)"
 			$script:rc = 1; Write-Summary; return
 		}
-		$ampereOnly = -not $doForcePatch -and (Test-AmpereOnlyDevices @(Get-NvDisplayDevices))
+		$ampereOnly = -not $doForcePatch -and (Test-AmpereOnlyDevices @(Get-NvDisplayDevices -IncludeUnbound:$script:setupRebootPending))
 		$planDeferred = $false
 		if ($action -ne 's' -and -not $ampereOnly) {
 			if (-not $plan) { $plan = Get-DriversPlan $tmp }
@@ -568,8 +603,14 @@ function Invoke-Install {
 				Write-Host ''
 				Write-Host 'Step: the driver files'
 				if ("$script:installedVersion" -match '^62\d\.') {
-					Write-Host "Driver $script:installedVersion needs no driver file patches and is pending a restart. All required registry settings are still applied now; a single reboot completes installation."
-					$script:kept += "driver files (driver $script:installedVersion needs no file patches; single reboot completes installation)"
+					$hasUnboundClassKey = [bool]@(Get-NvDisplayDevices -IncludeUnbound | Where-Object { -not $_.ClassKey }).Count
+					if ($hasUnboundClassKey) {
+						Write-Host "Driver $script:installedVersion needs no driver file patches and is pending a restart, but Windows has not created the display adapter class key yet. The service and HAGS registry settings are applied now; restart Windows and re-run install.cmd once (or check with windows\driver-setting.ps1 status) so the adapter class key setting is written too."
+						$script:skipped += "adapter class key setting (reboot pending after installing $script:installedVersion; restart Windows and re-run install.cmd once)"
+					} else {
+						Write-Host "Driver $script:installedVersion needs no driver file patches and is pending a restart. All required registry settings are still applied now; a single reboot completes installation."
+						$script:kept += "driver files (driver $script:installedVersion needs no file patches; single reboot completes installation)"
+					}
 				} else {
 					Write-Host "Driver $script:installedVersion is pending a restart so its files cannot be inspected yet. Registry settings are still applied now; restart Windows and re-run install.cmd once so driver file patching finishes."
 					$script:skipped += "driver files (reboot pending after installing $script:installedVersion; restart Windows and re-run install.cmd once so file patching finishes)"

@@ -21,4 +21,4 @@ StartLimitIntervalSec=120
 StartLimitBurst=5
 
 [Service]
-ExecCondition=/bin/sh -c '! test -e @STATE@/prepare-attempt'
+ExecCondition=/bin/sh -c 'grep -qw geforce_sriov.skip /proc/cmdline && exit 0; [ ! -e @STATE@/prepare-attempt ] && exit 0; grep -q "^boot_id=" @STATE@/prepare-attempt || exit 1; ! grep -qxF "boot_id=$(cat /proc/sys/kernel/random/boot_id)" @STATE@/prepare-attempt'

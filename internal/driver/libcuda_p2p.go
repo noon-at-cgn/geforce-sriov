@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/noon-at-cgn/geforce-sriov/internal/bundle"
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
@@ -325,6 +326,16 @@ func PatchLibCUDACrossP2PBytes(data []byte) ([]byte, *LibCUDAP2PSite, bool, erro
 // FindHostLibCUDA locates the installed host versioned libcuda.so.* file,
 // resolving libcuda.so.1 symlinks to the real shared library path.
 func FindHostLibCUDA(ctx context.Context, h sys.Host) (string, error) {
+	return FindHostLibCUDAForVersion(ctx, h, "")
+}
+
+// FindHostLibCUDAForVersion locates the installed host versioned libcuda.so.*
+// file. When preferredVer is non-empty, an exact libcuda.so.<preferredVer> file
+// (or version-compat symlink resolving to libcuda.so.<hostVer>) is preferred
+// over SONAME or lexicographic discovery so a driver downgrade never targets a
+// leftover higher-versioned library and version-aligned installs resolve cleanly
+// to the real libcuda.so.<hostVer> file.
+func FindHostLibCUDAForVersion(ctx context.Context, h sys.Host, preferredVer string) (string, error) {
 	dirs := []string{"/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"}
 	if preferred, err := DetectLibDir(ctx, h); err == nil && preferred != "" {
 		ordered := []string{preferred}
@@ -334,6 +345,17 @@ func FindHostLibCUDA(ctx context.Context, h sys.Host) (string, error) {
 			}
 		}
 		dirs = ordered
+	}
+
+	if ver := strings.TrimSpace(preferredVer); ver != "" {
+		wantName := "libcuda.so." + ver
+		for _, relDir := range dirs {
+			dir := h.RootPath(strings.TrimPrefix(relDir, "/"))
+			exact := filepath.Join(dir, wantName)
+			if resolved, ok := resolveLibCUDATarget(h, exact); ok {
+				return resolved, nil
+			}
+		}
 	}
 
 	for _, relDir := range dirs {
@@ -353,16 +375,31 @@ func FindHostLibCUDA(ctx context.Context, h sys.Host) (string, error) {
 				continue
 			}
 			full := filepath.Join(dir, name)
-			if fi, err := h.Stat(full); err == nil && fi.Mode().IsRegular() {
+			// Only collect real regular files so version-compat symlinks never shadow
+			// the underlying libcuda.so.<hostVer> target.
+			if lfi, err := h.Lstat(full); err == nil && lfi.Mode().IsRegular() {
 				cands = append(cands, full)
 			}
 		}
 		if len(cands) > 0 {
-			sort.Strings(cands)
+			sort.Slice(cands, func(i, j int) bool {
+				vi := strings.TrimPrefix(filepath.Base(cands[i]), "libcuda.so.")
+				vj := strings.TrimPrefix(filepath.Base(cands[j]), "libcuda.so.")
+				if cmp := bundle.CompareVersions(vi, vj); cmp != 0 {
+					return cmp < 0
+				}
+				return cands[i] < cands[j]
+			})
 			return cands[len(cands)-1], nil
 		}
 	}
 	return "", fmt.Errorf("host libcuda.so.* not found in %s", strings.Join(dirs, ", "))
+}
+
+// ResolveHostLibCUDASoname resolves a libcuda.so.1 symlink chain to the
+// underlying regular file path on h.
+func ResolveHostLibCUDASoname(h sys.Host, sonamePath string) (string, bool) {
+	return resolveLibCUDATarget(h, sonamePath)
 }
 
 func resolveLibCUDATarget(h sys.Host, startPath string) (string, bool) {
@@ -456,6 +493,9 @@ func PatchLibCUDAForCrossP2P(h sys.Host, libPath, stateDir string) (*LibCUDAP2PR
 	if libPath == "" {
 		return nil, fmt.Errorf("libcuda path is empty")
 	}
+	if resolved, ok := resolveLibCUDATarget(h, libPath); ok {
+		libPath = resolved
+	}
 	fi, err := h.Stat(libPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", libPath, err)
@@ -480,6 +520,23 @@ func PatchLibCUDAForCrossP2P(h sys.Host, libPath, stateDir string) (*LibCUDAP2PR
 	metaPath := filepath.Join(sDir, libCUDAP2PMetaFile)
 	backupPath := filepath.Join(sDir, libCUDAP2PBackupFile)
 
+	// If an active backup belongs to a different libcuda.so.<oldver> (for example
+	// after switching driver versions), revert or clear the stale backup first so
+	// the previous target is not stranded and the new target records clean state.
+	if metaRaw, merr := h.ReadFile(metaPath); merr == nil {
+		if oldMeta, perr := parseLibCUDABackupMeta(metaRaw); perr == nil &&
+			logicalHostPath(h, oldMeta.Target) != logicalHostPath(h, libPath) {
+			if _, rerr := RevertLibCUDACrossP2P(h, stateDir); rerr != nil {
+				oldBackup := oldMeta.BackupFile
+				if oldBackup == "" {
+					oldBackup = backupPath
+				}
+				_ = h.Remove(metaPath)
+				_ = h.Remove(oldBackup)
+			}
+		}
+	}
+
 	if !changed {
 		res := &LibCUDAP2PResult{
 			TargetPath:     libPath,
@@ -490,7 +547,8 @@ func PatchLibCUDAForCrossP2P(h sys.Host, libPath, stateDir string) (*LibCUDAP2PR
 			AlreadyPatched: true,
 		}
 		if metaRaw, merr := h.ReadFile(metaPath); merr == nil {
-			if m, perr := parseLibCUDABackupMeta(metaRaw); perr == nil {
+			if m, perr := parseLibCUDABackupMeta(metaRaw); perr == nil &&
+				logicalHostPath(h, m.Target) == logicalHostPath(h, libPath) {
 				res.OriginalSHA256 = m.OrigSHA256
 			}
 		}
@@ -604,6 +662,9 @@ func RevertLibCUDACrossP2P(h sys.Host, stateDir string) (*LibCUDAP2PResult, erro
 		}, nil
 	}
 	if curSHA != meta.PatchedSHA256 {
+		// Live libcuda was externally replaced (e.g. driver upgrade); remove the
+		// obsolete ~25 MiB backup and stale metadata so it is not stranded on disk.
+		cleanup()
 		return nil, fmt.Errorf("refusing to revert %s: file SHA-256 %s does not match recorded patched SHA-256 %s (file was replaced externally)",
 			meta.Target, curSHA, meta.PatchedSHA256)
 	}
@@ -651,6 +712,21 @@ func HasActiveLibCUDACrossP2PBackup(h sys.Host, stateDir string) bool {
 	sDir := resolveStateDir(h, stateDir)
 	_, err := h.Stat(filepath.Join(sDir, libCUDAP2PMetaFile))
 	return err == nil
+}
+
+// ActiveLibCUDACrossP2PTarget returns the logical target path recorded in the
+// active libcuda-p2p-backup metadata, or "" when no valid backup exists.
+func ActiveLibCUDACrossP2PTarget(h sys.Host, stateDir string) string {
+	sDir := resolveStateDir(h, stateDir)
+	metaRaw, err := h.ReadFile(filepath.Join(sDir, libCUDAP2PMetaFile))
+	if err != nil {
+		return ""
+	}
+	meta, err := parseLibCUDABackupMeta(metaRaw)
+	if err != nil {
+		return ""
+	}
+	return logicalHostPath(h, meta.Target)
 }
 
 // isManagedLibCUDACrossP2PPatch reports whether the file at logicalPath with

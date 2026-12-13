@@ -10,7 +10,7 @@ import (
 )
 
 // buildSyntheticGspELF constructs a minimal valid 64-bit little-endian ELF file
-// containing the requested sections (name -> payload).
+// containing the requested sections (name -> bytes).
 func buildSyntheticGspELF(t *testing.T, sections map[string][]byte) []byte {
 	t.Helper()
 
@@ -34,7 +34,7 @@ func buildSyntheticGspELF(t *testing.T, sections map[string][]byte) []byte {
 	shstr.WriteString(".shstrtab")
 	shstr.WriteByte(0)
 
-	// Layout: ELF64 header (64 B) | section payloads | .shstrtab | section headers (64 B each).
+	// Layout: ELF64 header (64 B) | section bodies | .shstrtab | section headers (64 B each).
 	var buf bytes.Buffer
 	buf.Write(make([]byte, 64)) // placeholder ELF header
 

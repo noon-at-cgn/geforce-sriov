@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -20,7 +21,7 @@ const (
 	P2PCross = "cross"
 )
 
-// P2PSameGenRows lists the ordered structural kernel patch rows for p2p=on (R620+).
+// P2PSameGenRows lists the ordered structural kernel patch rows for p2p=on (R580+/R620+).
 var P2PSameGenRows = []string{
 	"p2p-kbus-mask",
 	"p2p-kbus-disp",
@@ -33,7 +34,7 @@ var P2PSameGenRows = []string{
 	"p2p-sriov-gfid",
 }
 
-// P2PCrossGenRows lists the ordered structural kernel patch rows for p2p=cross (R620+).
+// P2PCrossGenRows lists the ordered structural kernel patch rows for p2p=cross (R580+/R620+).
 var P2PCrossGenRows = []string{
 	"p2p-kbus-mask",
 	"p2p-kbus-disp",
@@ -45,6 +46,37 @@ var P2PCrossGenRows = []string{
 	"p2p-cpu-allow",
 	"p2p-hshub-ada",
 	"p2p-sriov-gfid",
+}
+
+// P2PDeltaSameGenRows returns the P2P-only rows for p2p=on excluding
+// p2p-vgx-bar1 and p2p-sriov-gfid (which are promoted into
+// ConsumerPFBaselineRows) so combined baseline+P2P plans never duplicate them.
+func P2PDeltaSameGenRows() []string {
+	return []string{
+		"p2p-kbus-mask",
+		"p2p-kbus-disp",
+		"p2p-vma-mask",
+		"p2p-status-clean",
+		"p2p-cap-allow",
+		"p2p-cpu-allow",
+		"p2p-hshub-ada",
+	}
+}
+
+// P2PDeltaCrossGenRows returns the P2P-only rows for p2p=cross excluding
+// p2p-vgx-bar1 and p2p-sriov-gfid (which are promoted into
+// ConsumerPFBaselineRows) so combined baseline+P2P plans never duplicate them.
+func P2PDeltaCrossGenRows() []string {
+	return []string{
+		"p2p-kbus-mask",
+		"p2p-kbus-disp",
+		"p2p-vma-mask",
+		"p2p-status-clean",
+		"p2p-cap-allow",
+		"p2p-cross-gen",
+		"p2p-cpu-allow",
+		"p2p-hshub-ada",
+	}
 }
 
 func normalizeP2PPlan(mode string) (string, error) {
@@ -61,6 +93,10 @@ func normalizeP2PPlan(mode string) (string, error) {
 }
 
 func checkNoRelocOverlap(obj *relocObj, textOff uint64, width int, rowName string) error {
+	return checkNoRelocOverlapExcluding(obj, textOff, width, rowName, nil)
+}
+
+func checkNoRelocOverlapExcluding(obj *relocObj, textOff uint64, width int, rowName string, allowedRelaFileOffsets []uint64) error {
 	end := textOff + uint64(width)
 	var lo uint64
 	if textOff > 16 {
@@ -69,6 +105,14 @@ func checkNoRelocOverlap(obj *relocObj, textOff uint64, width int, rowName strin
 	idx := sort.Search(len(obj.textRelasByOff), func(i int) bool {
 		return obj.textRelasByOff[i].offset >= lo
 	})
+	isAllowed := func(fileOff uint64) bool {
+		for _, a := range allowedRelaFileOffsets {
+			if a == fileOff {
+				return true
+			}
+		}
+		return false
+	}
 	for i := idx; i < len(obj.textRelasByOff); i++ {
 		rel := obj.textRelasByOff[i]
 		if rel.offset >= end {
@@ -79,6 +123,9 @@ func checkNoRelocOverlap(obj *relocObj, textOff uint64, width int, rowName strin
 			continue
 		}
 		if rel.offset < end && rel.offset+w > textOff {
+			if isAllowed(rel.fileOffset) {
+				continue
+			}
 			return fmt.Errorf("relocation: %s overlaps .rela.text relocation at 0x%x", rowName, rel.offset)
 		}
 	}
@@ -158,11 +205,82 @@ var (
 	}
 	p2pKbusMaskWindows = []rowWindow{{code: p2pKbusMaskCode, mask: p2pKbusMaskMask}}
 	p2pKbusMaskEdit    = rowEdit{offset: 11, patched: []byte{0x41, 0xb9, 0x00, 0xfc, 0xf0, 0xfd}}
+
+	// Closed R580 KernelBus init has two live 0xf0000000 -> 0xf1f0fc00 sites:
+	// site 1 (+0x2d8) and site 2 (+0x2f8..+0x310), with zero side-effect slots.
+	p2pKbusMask580Site1Code = []byte{
+		0x41, 0xb9, 0x00, 0x00, 0x00, 0xf0, // mov $0xf0000000, %r9d  [site +0, width 6]
+		0x48, 0xc7, 0x87, 0xc8, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, 0x2c8(%rdi)
+		0x48, 0xc7, 0x87, 0xd0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, 0x2d0(%rdi)
+		0x49, 0x0f, 0xa3, 0xc9, // bt %rcx, %r9
+		0x0f, 0x83, 0x00, 0x00, 0x00, 0x00, // jae rel32
+		0x41, 0xb9, 0xe0, 0xff, 0xf8, 0xf9, // mov $0xf9f8ffe0, %r9d
+		0x48, 0xc7, 0x87, 0xd8, 0x02, 0x00, 0x00, // movq $rel, 0x2d8(%rdi)
+	}
+	p2pKbusMask580Site1Mask = []byte{
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	}
+	p2pKbusMask580Site1Windows = []rowWindow{{code: p2pKbusMask580Site1Code, mask: p2pKbusMask580Site1Mask}}
+	p2pKbusMask580Site1Edit    = rowEdit{offset: 0, patched: []byte{0x41, 0xb9, 0x00, 0xfc, 0xf0, 0xf1}}
+
+	p2pKbusMask580Site2Code = []byte{
+		0x48, 0xc7, 0x87, 0xe0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, 0x2e0(%rdi)
+		0x41, 0xb9, 0x00, 0x00, 0x00, 0xf0, // mov $0xf0000000, %r9d  [site +11, width 6]
+		0x48, 0xc7, 0x87, 0xe8, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, 0x2e8(%rdi)
+		0x48, 0xc7, 0x87, 0xf0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, 0x2f0(%rdi)
+		0x49, 0x0f, 0xa3, 0xc9, // bt %rcx, %r9
+		0x0f, 0x83, 0x00, 0x00, 0x00, 0x00, // jae rel32
+		0x48, 0xc7, 0x87, 0xf8, 0x02, 0x00, 0x00, // movq $rel, 0x2f8(%rdi)
+	}
+	p2pKbusMask580Site2Mask = []byte{
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	}
+	p2pKbusMask580Site2Windows = []rowWindow{{code: p2pKbusMask580Site2Code, mask: p2pKbusMask580Site2Mask}}
+	p2pKbusMask580Site2Edit    = rowEdit{offset: 11, patched: []byte{0x41, 0xb9, 0x00, 0xfc, 0xf0, 0xf1}}
 )
+
+func locateP2PKbusMask580(obj *relocObj) (*PatchSite, error) {
+	m1, err := findWindow("p2p-kbus-mask", obj, p2pKbusMask580Site1Windows, p2pKbusMask580Site1Edit)
+	if err != nil {
+		return nil, err
+	}
+	m2, err := findWindow("p2p-kbus-mask-c2c", obj, p2pKbusMask580Site2Windows, p2pKbusMask580Site2Edit)
+	if err != nil {
+		return nil, err
+	}
+	if m1.state != m2.state {
+		return nil, fmt.Errorf("state: p2p-kbus-mask sites are partly edited")
+	}
+	site1 := makeWindowSite("p2p-kbus-mask", obj, p2pKbusMask580Site1Windows[0], p2pKbusMask580Site1Edit, m1)
+	site2 := makeWindowSite("p2p-kbus-mask-c2c", obj, p2pKbusMask580Site2Windows[0], p2pKbusMask580Site2Edit, m2)
+	if err := checkNoRelocOverlap(obj, site1.TextOffset, site1.Width, site1.Name); err != nil {
+		return nil, err
+	}
+	if err := checkNoRelocOverlap(obj, site2.TextOffset, site2.Width, site2.Name); err != nil {
+		return nil, err
+	}
+	site1.extraSites = []PatchSite{*site2}
+	return site1, nil
+}
 
 func locateP2PKbusMask(obj *relocObj) (*PatchSite, error) {
 	m, err := findWindow("p2p-kbus-mask", obj, p2pKbusMaskWindows, p2pKbusMaskEdit)
 	if err != nil {
+		if errors.Is(err, errNotFound) {
+			return locateP2PKbusMask580(obj)
+		}
 		return nil, err
 	}
 	site := makeWindowSite("p2p-kbus-mask", obj, p2pKbusMaskWindows[0], p2pKbusMaskEdit, m)
@@ -199,11 +317,119 @@ var (
 	}
 	p2pKbusDispWindows = []rowWindow{{code: p2pKbusDispCode, mask: p2pKbusDispMask}}
 	p2pKbusDispEdit    = rowEdit{offset: 7, patched: []byte{0x41, 0xb9, 0xe0, 0x03, 0x08, 0x02}}
+
+	// Closed R580 KernelBus P2P dispatcher pair (+0x210 via jae target and +0x218 inline):
+	// anchored via the consecutive `cmp $1,%rax ... mov $6,%r9d` pair.
+	p2pKbusDisp580Code = []byte{
+		0x48, 0x83, 0xf8, 0x01, // cmp $1, %rax
+		0x0f, 0x85, 0x00, 0x00, 0x00, 0x00, // jne rel32
+		0x89, 0xd1, // mov %edx, %ecx
+		0x41, 0xb9, 0x06, 0x00, 0x00, 0x00, // mov $6, %r9d
+		0x83, 0xe1, 0x1f, // and $0x1f, %ecx
+		0x49, 0x0f, 0xa3, 0xc9, // bt %rcx, %r9
+		0x0f, 0x83, 0x00, 0x00, 0x00, 0x00, // jae target1 (+27..+31, next=+31)
+		0x48, 0xc7, 0x87, 0x10, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, 0x210(%rdi)
+		0x48, 0x85, 0xc0, // test %rax, %rax
+		0x0f, 0x84, 0x00, 0x00, 0x00, 0x00, // je rel32
+		0x48, 0x83, 0xf8, 0x01, // cmp $1, %rax
+		0x0f, 0x85, 0x00, 0x00, 0x00, 0x00, // jne rel32
+		0x89, 0xd1, // mov %edx, %ecx
+		0x41, 0xb9, 0x06, 0x00, 0x00, 0x00, // mov $6, %r9d
+		0x83, 0xe1, 0x1f, // and $0x1f, %ecx
+		0x49, 0x0f, 0xa3, 0xc9, // bt %rcx, %r9
+		0x0f, 0x82, 0x00, 0x00, 0x00, 0x00, // jb rel32
+		0x41, 0xb9, 0x00, 0x00, 0x00, 0xf0, // mov $0xf0000000, %r9d  [site2 +82, width 6]
+		0x49, 0x0f, 0xa3, 0xc9, // bt %rcx, %r9
+		0x0f, 0x83, 0x00, 0x00, 0x00, 0x00, // jae rel32
+		0x48, 0xc7, 0x87, 0x18, 0x02, 0x00, 0x00, // movq $rel, 0x218(%rdi)
+	}
+	p2pKbusDisp580Mask = []byte{
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	}
+	p2pKbusDisp580Windows = []rowWindow{{code: p2pKbusDisp580Code, mask: p2pKbusDisp580Mask}}
+	p2pKbusDisp580Edit    = rowEdit{offset: 82, patched: []byte{0x41, 0xb9, 0x00, 0xfc, 0xf0, 0xf1}}
 )
+
+func locateP2PKbusDisp580(obj *relocObj) (*PatchSite, error) {
+	m, err := findWindow("p2p-kbus-disp", obj, p2pKbusDisp580Windows, p2pKbusDisp580Edit)
+	if err != nil {
+		return nil, err
+	}
+	rel1 := int32(binary.LittleEndian.Uint32(obj.text[m.textOffset+27 : m.textOffset+31]))
+	tgt1 := int64(m.textOffset+31) + int64(rel1)
+	if tgt1 < 0 || uint64(tgt1)+17 > uint64(len(obj.text)) {
+		return nil, fmt.Errorf("window: p2p-kbus-disp +0x210 target out of range: %w", errNotFound)
+	}
+	t1Off := uint64(tgt1)
+	// Target1 layout: `mov $mask, %r9d; bt %rcx, %r9; jae rel32; jmp rel32`
+	if !bytes.Equal(obj.text[t1Off+6:t1Off+12], []byte{0x49, 0x0f, 0xa3, 0xc9, 0x0f, 0x83}) ||
+		obj.text[t1Off+16] != 0xe9 {
+		return nil, fmt.Errorf("window: p2p-kbus-disp +0x210 target shape mismatch: %w", errNotFound)
+	}
+	stockBytes := []byte{0x41, 0xb9, 0x00, 0x00, 0x00, 0xf0}
+	patchedBytes := []byte{0x41, 0xb9, 0x00, 0xfc, 0xf0, 0xf1}
+	t1Win := obj.text[t1Off : t1Off+6]
+	t1Stock := bytes.Equal(t1Win, stockBytes)
+	t1Patched := bytes.Equal(t1Win, patchedBytes)
+	if !t1Stock && !t1Patched {
+		return nil, fmt.Errorf("window: p2p-kbus-disp +0x210 mask mismatch: %w", errNotFound)
+	}
+	if t1Patched != (m.state == 1) {
+		return nil, fmt.Errorf("state: p2p-kbus-disp sites are partly edited")
+	}
+
+	site2 := makeWindowSite("p2p-kbus-disp-218", obj, p2pKbusDisp580Windows[0], p2pKbusDisp580Edit, m)
+	if err := checkNoRelocOverlap(obj, t1Off, 6, "p2p-kbus-disp"); err != nil {
+		return nil, err
+	}
+	if err := checkNoRelocOverlap(obj, site2.TextOffset, site2.Width, site2.Name); err != nil {
+		return nil, err
+	}
+
+	site1 := &PatchSite{
+		Name:       "p2p-kbus-disp",
+		FileOffset: obj.textOff + t1Off,
+		TextOffset: t1Off,
+		Width:      6,
+		Patched:    t1Patched,
+		OldBytes:   append([]byte(nil), stockBytes...),
+		NewBytes:   append([]byte(nil), patchedBytes...),
+		extraSites: []PatchSite{*site2},
+	}
+	if fn, ok := obj.functionAt(t1Off); ok {
+		site1.Function = fn.name
+		site1.funcOffset = t1Off - fn.value
+		site1.hasFuncOffset = true
+	}
+	return site1, nil
+}
 
 func locateP2PKbusDisp(obj *relocObj) (*PatchSite, error) {
 	m, err := findWindow("p2p-kbus-disp", obj, p2pKbusDispWindows, p2pKbusDispEdit)
 	if err != nil {
+		if errors.Is(err, errNotFound) {
+			return locateP2PKbusDisp580(obj)
+		}
 		return nil, err
 	}
 	site := makeWindowSite("p2p-kbus-disp", obj, p2pKbusDispWindows[0], p2pKbusDispEdit, m)
@@ -236,11 +462,44 @@ var (
 	}
 	p2pVMAMaskWindows = []rowWindow{{code: p2pVMAMaskCode, mask: p2pVMAMaskMask}}
 	p2pVMAMaskEdit    = rowEdit{offset: 3, patched: []byte{0x41, 0xb9, 0x00, 0xfc, 0xf0, 0xfd}}
+
+	// Closed R580 VirtMemAllocator BAR1 P2P DMA mapping mask (+0x108/+0x110).
+	p2pVMAMask580Code = []byte{
+		0x41, 0x89, 0xc8, // mov %ecx, %r8d
+		0x41, 0xb9, 0x00, 0x00, 0x00, 0xf0, // mov $0xf0000000, %r9d  [site +3, width 6]
+		0x41, 0x83, 0xe0, 0x1f, // and $0x1f, %r8d
+		0x4d, 0x0f, 0xa3, 0xc1, // bt %r8, %r9
+		0x0f, 0x83, 0x00, 0x00, 0x00, 0x00, // jae rel32
+		0x48, 0xc7, 0x87, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, 0x108(%rdi)
+		0x48, 0xc7, 0x87, 0x10, 0x01, 0x00, 0x00, // movq $rel, 0x110(%rdi)
+	}
+	p2pVMAMask580Mask = []byte{
+		0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	}
+	p2pVMAMask580Windows = []rowWindow{{code: p2pVMAMask580Code, mask: p2pVMAMask580Mask}}
+	p2pVMAMask580Edit    = rowEdit{offset: 3, patched: []byte{0x41, 0xb9, 0x00, 0xfc, 0xf0, 0xf1}}
 )
 
 func locateP2PVMAMask(obj *relocObj) (*PatchSite, error) {
 	m, err := findWindow("p2p-vma-mask", obj, p2pVMAMaskWindows, p2pVMAMaskEdit)
 	if err != nil {
+		if errors.Is(err, errNotFound) {
+			m580, err580 := findWindow("p2p-vma-mask", obj, p2pVMAMask580Windows, p2pVMAMask580Edit)
+			if err580 != nil {
+				return nil, err580
+			}
+			site := makeWindowSite("p2p-vma-mask", obj, p2pVMAMask580Windows[0], p2pVMAMask580Edit, m580)
+			if err := checkNoRelocOverlap(obj, site.TextOffset, site.Width, site.Name); err != nil {
+				return nil, err
+			}
+			return site, nil
+		}
 		return nil, err
 	}
 	site := makeWindowSite("p2p-vma-mask", obj, p2pVMAMaskWindows[0], p2pVMAMaskEdit, m)
@@ -356,6 +615,42 @@ func locateP2PVgxBar1(obj *relocObj) (*PatchSite, error) {
 	return out, nil
 }
 
+// hasR580StaticBar1WithoutVGX returns true when kbusIsStaticBar1Supported_TU102
+// is present in obj without the hypervisorIsVgxHyper() refusal (for example
+// early R580.65.05 before NVIDIA added the vGX check).
+func hasR580StaticBar1WithoutVGX(obj *relocObj) bool {
+	pat := []byte{
+		0x4c, 0x89, 0xe7, // mov %r12, %rdi
+		0x4c, 0x8b, 0xab, 0x00, 0x00, 0x00, 0x00, // mov disp(%rbx), %r13
+		0xe8, 0x00, 0x00, 0x00, 0x00, // call ...
+		0x84, 0xc0, 0x75, 0x00, // test %al,%al; jne rel8
+		0x8b, 0x83, 0x00, 0x00, 0x00, 0x00, // mov disp(%rbx), %eax
+		0x49, 0x81, 0xe5, 0x00, 0x00, 0xe0, 0xff, // and $~0x1fffff, %r13
+		0x83, 0xf8, 0x01, // cmp $1, %eax
+	}
+	mask := []byte{
+		0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff,
+		0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0x00,
+		0xff, 0xff, 0x00, 0x00, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff,
+	}
+	first, count := scanMasked(obj.text, pat, mask)
+	if count != 1 {
+		return false
+	}
+	tailStart := first + len(pat)
+	tailHi := tailStart + 0x60
+	if tailHi > len(obj.text) {
+		tailHi = len(obj.text)
+	}
+	tail := obj.text[tailStart:tailHi]
+	return bytes.Contains(tail[:min(24, len(tail))], []byte{0x83, 0xf8, 0x02}) &&
+		bytes.Contains(tail, []byte{0xb8, 0x56, 0x00, 0x00, 0x00})
+}
+
 // ------------------------------------------------------------ p2p-status-clean (E5 / S3)
 
 const p2pStatusCleanWidth = 27
@@ -405,6 +700,9 @@ func locateP2PStatusClean(obj *relocObj) (*PatchSite, error) {
 			break
 		}
 		at := pos + rel
+		if at+len(guard)+p2pStatusCleanWidth > len(obj.text) {
+			break
+		}
 		pos = at + 1
 		body := obj.text[at+len(guard) : at+len(guard)+p2pStatusCleanWidth]
 
@@ -512,7 +810,61 @@ var (
 	// DataCenter OK tuple block: xor %eax,%eax; movb $1, 3(%rbx); mov %ax, 1(%rbx); jmp rel8
 	p2pCapAllowDCTuple = []byte{0x31, 0xc0, 0xc6, 0x43, 0x03, 0x01, 0x66, 0x89, 0x43, 0x01, 0xeb}
 	p2pCapAllowPrefix  = []byte{0x66, 0x44, 0x89, 0x46, 0x03, 0x41, 0x80, 0xbc, 0x24}
+
+	// Closed R580 3-byte 0x20800ab8 prologue:
+	// cmpb $0, disp(%r12); je; cmpb; je; cmpb; jne; xor %edx,%edx; xor %eax,%eax; mov %dx, 1(%rsi)
+	// Replace the leading 9-byte cmpb with `jmp +0x1f; nop x7` to land on `xor %edx,%edx`.
+	p2pCapAllow580Code = []byte{
+		0x41, 0x80, 0xbc, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, // cmpb $0, disp(%r12)  [site +0, width 9]
+		0x74, 0x00, // je rel8
+		0x41, 0x80, 0xbc, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, // cmpb $0, disp(%r12)
+		0x74, 0x00, // je rel8
+		0x41, 0x80, 0xbc, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, // cmpb $0, disp(%r12)
+		0x75, 0x00, // jne rel8
+		0x31, 0xd2, // xor %edx, %edx       [+0x21 = (site+2) + 0x1f]
+		0x31, 0xc0, // xor %eax, %eax
+		0x66, 0x89, 0x56, 0x01, // mov %dx, 0x1(%rsi)
+	}
+	p2pCapAllow580Mask = []byte{
+		0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff,
+		0xff, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff,
+		0xff, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff,
+		0xff, 0x00,
+		0xff, 0xff,
+		0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff,
+	}
+	p2pCapAllow580Windows = []rowWindow{{code: p2pCapAllow580Code, mask: p2pCapAllow580Mask}}
+	p2pCapAllow580Edit    = rowEdit{
+		offset:      0,
+		patched:     []byte{0xeb, 0x1f, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
+		patchedMask: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+	}
 )
+
+func locateP2PCapAllow580(obj *relocObj) (*PatchSite, error) {
+	m, err := findWindow("p2p-cap-allow", obj, p2pCapAllow580Windows, p2pCapAllow580Edit)
+	if err != nil {
+		return nil, err
+	}
+	// Corroborate `ret` shortly after `mov %dx, 0x1(%rsi)` (epilogue pop sequence).
+	retLo := int(m.textOffset) + len(p2pCapAllow580Code)
+	retHi := retLo + 16
+	if retHi > len(obj.text) {
+		retHi = len(obj.text)
+	}
+	if retLo >= retHi || bytes.IndexByte(obj.text[retLo:retHi], 0xc3) < 0 {
+		return nil, fmt.Errorf("window: p2p-cap-allow R580 epilogue ret not found: %w", errNotFound)
+	}
+	site := makeWindowSite("p2p-cap-allow", obj, p2pCapAllow580Windows[0], p2pCapAllow580Edit, m)
+	site.OldBytes = append([]byte(nil), obj.text[site.TextOffset:site.TextOffset+9]...)
+	if err := checkNoRelocOverlap(obj, site.TextOffset, site.Width, site.Name); err != nil {
+		return nil, err
+	}
+	return site, nil
+}
 
 func locateP2PCapAllow(obj *relocObj) (*PatchSite, error) {
 	const siteWidth = 9
@@ -530,6 +882,9 @@ func locateP2PCapAllow(obj *relocObj) (*PatchSite, error) {
 			break
 		}
 		at := pos + rel
+		if at+42 > len(obj.text) {
+			break
+		}
 		pos = at + 1
 
 		// Prefix: 66 44 89 46 03  41 80 bc 24 <disp4> 00  0f 85 <rel32>  (20 bytes)
@@ -580,7 +935,7 @@ func locateP2PCapAllow(obj *relocObj) (*PatchSite, error) {
 	}
 
 	if count == 0 {
-		return nil, fmt.Errorf("window: control 0x20800ab8 GeForce bypass (p2p-cap-allow) not found in .text: %w", errNotFound)
+		return locateP2PCapAllow580(obj)
 	}
 	if count > 1 {
 		return nil, fmt.Errorf("unique: %d candidates for p2p-cap-allow in .text (want 1)", count)
@@ -705,7 +1060,7 @@ func locateP2PCrossGen(obj *relocObj) (*PatchSite, error) {
 	}
 
 	if count == 0 {
-		return nil, fmt.Errorf("window: areGpusP2PCompatible arch/impl branches (p2p-cross-gen) not found in .text: %w", errNotFound)
+		return locateP2PCrossGen580(obj)
 	}
 	if count > 1 {
 		return nil, fmt.Errorf("unique: %d candidates for p2p-cross-gen in .text (want 1)", count)
@@ -725,6 +1080,127 @@ func locateP2PCrossGen(obj *relocObj) (*PatchSite, error) {
 		Patched:         patched,
 		OldBytes:        old1,
 		NewBytes:        bytes.Repeat([]byte{0x90}, branchWidth),
+		site2:           obj.textOff + site2Off,
+		site2TextOffset: site2Off,
+		site2OldBytes:   old2,
+	}
+	if fn, ok := obj.functionAt(site1Off); ok {
+		out.Function = fn.name
+		out.funcOffset = site1Off - fn.value
+		out.hasFuncOffset = true
+	}
+	if fn2, ok := obj.functionAt(site2Off); ok {
+		out.site2Func = fn2.name
+		out.site2FuncOffset = site2Off - fn2.value
+		out.site2HasFuncOffset = true
+	}
+	return out, nil
+}
+
+// locateP2PCrossGen580 locates the 2-byte `jne rel8` arch and impl equality
+// branches in Closed R580 `areGpusP2PCompatible` while preserving `IsMobile`.
+func locateP2PCrossGen580(obj *relocObj) (*PatchSite, error) {
+	const (
+		branchWidth = 2
+		totalLen    = 55
+	)
+	anchor := []byte{0x4d, 0x85, 0xf6, 0x0f, 0x84} // test %r14,%r14; je rel32
+	nop2 := []byte{0x90, 0x90}
+
+	var (
+		site1Off uint64
+		site2Off uint64
+		patched  bool
+		old1     []byte
+		old2     []byte
+		count    int
+	)
+
+	for pos := 0; pos+totalLen <= len(obj.text); {
+		rel := bytes.Index(obj.text[pos:], anchor)
+		if rel < 0 {
+			break
+		}
+		at := pos + rel
+		pos = at + 1
+		if at+totalLen > len(obj.text) {
+			break
+		}
+		w := obj.text[at : at+totalLen]
+		// 9..21:  8b 88 <a1:4> 41 39 8e <a2:4>
+		// 22..23: 75 <r1> | 90 90  [E7a]
+		// 24..36: 8b 88 <i1:4> 41 39 8e <i2:4>
+		// 37..38: 75 <r2> | 90 90  [E7b]
+		// 39..54: 0f b6 88 <m1:4> 41 38 8e <m2:4> 75 <r3>  (IsMobile preserved)
+		if w[9] != 0x8b || w[10] != 0x88 || !bytes.Equal(w[15:18], []byte{0x41, 0x39, 0x8e}) ||
+			w[24] != 0x8b || w[25] != 0x88 || !bytes.Equal(w[30:33], []byte{0x41, 0x39, 0x8e}) ||
+			!bytes.Equal(w[39:42], []byte{0x0f, 0xb6, 0x88}) ||
+			!bytes.Equal(w[46:49], []byte{0x41, 0x38, 0x8e}) ||
+			w[53] != 0x75 {
+			continue
+		}
+		a1 := binary.LittleEndian.Uint32(w[11:15])
+		a2 := binary.LittleEndian.Uint32(w[18:22])
+		i1 := binary.LittleEndian.Uint32(w[26:30])
+		i2 := binary.LittleEndian.Uint32(w[33:37])
+		m1 := binary.LittleEndian.Uint32(w[42:46])
+		m2 := binary.LittleEndian.Uint32(w[49:53])
+		if a1 != a2 || i1 != i2 || m1 != m2 {
+			continue
+		}
+
+		b1 := w[22:24]
+		b2 := w[37:39]
+		b1Stock := b1[0] == 0x75
+		b2Stock := b2[0] == 0x75
+		b1Patched := bytes.Equal(b1, nop2)
+		b2Patched := bytes.Equal(b2, nop2)
+		if (!b1Stock && !b1Patched) || (!b2Stock && !b2Patched) {
+			continue
+		}
+		if b1Patched != b2Patched {
+			return nil, fmt.Errorf("state: p2p-cross-gen arch and impl branches are partly edited")
+		}
+		if b1Stock {
+			t1 := (at + 24) + int(int8(b1[1]))
+			t2 := (at + 39) + int(int8(b2[1]))
+			t3 := (at + 55) + int(int8(w[54]))
+			if t1 != t2 || t2 != t3 {
+				continue
+			}
+		}
+
+		if count == 0 {
+			site1Off = uint64(at + 22)
+			site2Off = uint64(at + 37)
+			patched = b1Patched
+			old1 = append([]byte(nil), b1...)
+			old2 = append([]byte(nil), b2...)
+		}
+		count++
+	}
+
+	if count == 0 {
+		return nil, fmt.Errorf("window: areGpusP2PCompatible arch/impl branches (p2p-cross-gen) not found in .text: %w", errNotFound)
+	}
+	if count > 1 {
+		return nil, fmt.Errorf("unique: %d candidates for p2p-cross-gen in .text (want 1)", count)
+	}
+	if err := checkNoRelocOverlap(obj, site1Off, branchWidth, "p2p-cross-gen"); err != nil {
+		return nil, err
+	}
+	if err := checkNoRelocOverlap(obj, site2Off, branchWidth, "p2p-cross-gen-impl"); err != nil {
+		return nil, err
+	}
+
+	out := &PatchSite{
+		Name:            "p2p-cross-gen",
+		FileOffset:      obj.textOff + site1Off,
+		TextOffset:      site1Off,
+		Width:           branchWidth,
+		Patched:         patched,
+		OldBytes:        old1,
+		NewBytes:        []byte{0x90, 0x90},
 		site2:           obj.textOff + site2Off,
 		site2TextOffset: site2Off,
 		site2OldBytes:   old2,
@@ -820,11 +1296,66 @@ var (
 	}
 	p2pHshubAdaWindows = []rowWindow{{code: p2pHshubAdaCode, mask: p2pHshubAdaMask}}
 	p2pHshubAdaEdit    = rowEdit{offset: 26, patched: []byte{0xbe, 0xe0, 0xfb, 0xf8, 0x03}}
+
+	// Closed R580 HSHUB init (+0x188 on 580.65..580.105, +0x198 on 580.126..580.196):
+	// inverted mask sense vs R620: 0xf1f0fc00 -> 0xf0000400 (zero side-effect slots).
+	p2pHshubAda580Code = []byte{
+		0xbe, 0x00, 0x04, 0x00, 0x00, // mov $0x400, %esi
+		0x48, 0xd3, 0xee, // shr %cl, %rsi
+		0x83, 0xe6, 0x01, // and $1, %esi
+		0x0f, 0x84, 0x00, 0x00, 0x00, 0x00, // je rel32
+		0x48, 0xc7, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $rel, s1(%rdi)
+		0x41, 0xba, 0x00, 0xfc, 0xf0, 0xf1, // mov $0xf1f0fc00, %r10d  [site +28, width 6]
+		0x49, 0xc7, 0xc1, 0x00, 0x00, 0x00, 0x00, // movq $rel, %r9
+		0x49, 0x0f, 0xa3, 0xca, // bt %rcx, %r10
+		0x72, 0x07, // jb +7
+		0x49, 0xc7, 0xc1, 0x00, 0x00, 0x00, 0x00, // movq $rel, %r9
+		0x4c, 0x89, 0x8f, 0x00, 0x00, 0x00, 0x00, // mov %r9, s2(%rdi)
+		0x83, 0xf9, 0x1c, // cmp $0x1c, %ecx
+		0x0f, 0x85, // jne ...
+	}
+	p2pHshubAda580Mask = []byte{
+		0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff,
+		0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff,
+		0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff,
+		0xff, 0xff, 0xff,
+		0xff, 0xff,
+	}
+	p2pHshubAda580Windows = []rowWindow{{code: p2pHshubAda580Code, mask: p2pHshubAda580Mask}}
+	p2pHshubAda580Edit    = rowEdit{offset: 28, patched: []byte{0x41, 0xba, 0x00, 0x04, 0x00, 0xf0}}
 )
+
+func locateP2PHshubAda580(obj *relocObj) (*PatchSite, error) {
+	m, err := findWindow("p2p-hshub-ada", obj, p2pHshubAda580Windows, p2pHshubAda580Edit)
+	if err != nil {
+		return nil, err
+	}
+	s1 := binary.LittleEndian.Uint32(obj.text[m.textOffset+20 : m.textOffset+24])
+	s2 := binary.LittleEndian.Uint32(obj.text[m.textOffset+57 : m.textOffset+61])
+	if s2 != s1+8 {
+		return nil, fmt.Errorf("window: p2p-hshub-ada R580 slot stride mismatch (0x%x -> 0x%x): %w", s1, s2, errNotFound)
+	}
+	site := makeWindowSite("p2p-hshub-ada", obj, p2pHshubAda580Windows[0], p2pHshubAda580Edit, m)
+	if err := checkNoRelocOverlap(obj, site.TextOffset, site.Width, site.Name); err != nil {
+		return nil, err
+	}
+	return site, nil
+}
 
 func locateP2PHshubAda(obj *relocObj) (*PatchSite, error) {
 	m, err := findWindow("p2p-hshub-ada", obj, p2pHshubAdaWindows, p2pHshubAdaEdit)
 	if err != nil {
+		if errors.Is(err, errNotFound) {
+			return locateP2PHshubAda580(obj)
+		}
 		return nil, err
 	}
 	site := makeWindowSite("p2p-hshub-ada", obj, p2pHshubAdaWindows[0], p2pHshubAdaEdit, m)
@@ -999,5 +1530,9 @@ func PatchObjectP2POnly(data []byte, mode string) (*PatchResult, error) {
 	if norm == P2PCross {
 		rows = P2PCrossGenRows
 	}
-	return applyPlannedRows(data, obj, PatchPlan{Major: 620, P2P: norm}, rows)
+	major := 620
+	if _, err := locateConfigAccept(obj); errors.Is(err, errNotFound) {
+		major = 580
+	}
+	return applyPlannedRows(data, obj, PatchPlan{Major: major, P2P: norm}, rows)
 }

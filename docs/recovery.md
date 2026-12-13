@@ -1,6 +1,6 @@
 # Recovery and troubleshooting
 
-Fast path to diagnose host issues, clear locks, recover a wedged GPU, or bypass `geforce-sriov` on boot.
+Fast path to diagnose host issues, clear locks, recover a wedged GPU, or skip `geforce-sriov` on boot.
 
 ```mermaid
 flowchart TD
@@ -16,7 +16,7 @@ flowchart TD
 ## Contents
 
 - [The one rule](#the-one-rule)
-- [Quick bypass on boot](#quick-bypass-on-boot)
+- [Skip geforce-sriov on one boot](#skip-geforce-sriov-on-one-boot)
 - [Symptoms and fixes](#symptoms-and-fixes)
 - [The activation lock](#the-activation-lock)
 - [Where to check logs](#where-to-check-logs)
@@ -40,7 +40,7 @@ If a GPU disappears from `lspci`, stops answering config reads, or the host hang
 | Changed `vfs`, `ari`, `msix`, upgraded driver, or ran `uninstall` | Normal **reboot** |
 | `activate` refused (exit `3`) because a VM or process held the GPU | No reboot: stop the VM/process and re-run `activate` |
 
-## Quick bypass on boot
+## Skip geforce-sriov on one boot
 
 To boot once without loading `geforce_sriov`, VFs, or `nvidia-vgpud`:
 
@@ -49,6 +49,8 @@ To boot once without loading `geforce_sriov`, VFs, or `nvidia-vgpud`:
 3. Press `Ctrl+X` or `F10` to boot.
 
 On a skipped boot, `nvidia` is not auto-loaded (run `sudo modprobe nvidia` if you want it) and `geforce-sriov check` reports `NOT READY`.
+
+On Unraid OS, press `Tab` at the syslinux menu (or edit `/boot/syslinux/syslinux.cfg` manually) to append `geforce_sriov.skip`; see [Unraid OS rescue boot](unraid.md#rescue-boot-and-troubleshooting).
 
 To disable individual hardware workarounds on Ampere/Ada without skipping everything, edit `/etc/geforce-sriov/config` (`ari=off` or `msix=off`) and reboot.
 
@@ -66,7 +68,7 @@ To disable individual hardware workarounds on Ampere/Ada without skipping everyt
 | `status` warns `pve-nvidia-sriov@` is enabled | Disable Proxmox's unit (`systemctl disable pve-nvidia-sriov@<BDF>.service`) and reboot so `geforce-sriov` manages VF creation. |
 | VFs exist, `nvidia-smi vgpu -s` shows no types | Check `journalctl -b -u nvidia-vgpud -u nvidia-vgpu-mgr`. On R620, ensure `status -v` lists `type-table-accept` and `config-accept`; otherwise run `sudo geforce-sriov rebuild` and reboot. |
 | VF stuck on `vfio-pci` instead of `nvidia` | Stop VM, run `sudo geforce-sriov vm attach <VM>` (adds `mdev=` on Proxmox or `managed='no'` on libvirt), then cold power cycle. |
-| Ada or Ampere falls back to 4 VFs with `ari=on` | Check whether `/lib/firmware/geforce-sriov/booter/` contains firmware blobs matching their pinned SHA-256 digests and confirm `pci=noari` is absent from `/proc/cmdline`. Populate `/lib/firmware/geforce-sriov/booter/` from official MIT/GPL `open-gpu-kernel-modules` source provided via `--nvkms-source` or staged locally (never bundled in the repository and not downloaded automatically without source input), then re-run `sudo geforce-sriov setup` and reboot. Without those blobs, Ada and Ampere fall back cleanly to 4-VF mode. |
+| Ada or Ampere falls back to 4 VFs with `ari=on` | Check whether `/lib/firmware/geforce-sriov/booter/` contains firmware blobs matching their pinned SHA-256 digests and confirm `pci=noari` is absent from `/proc/cmdline`. Run `sudo geforce-sriov setup` with `--download on` (default; pass `--proxy URL` if behind a proxy), or supply the pinned `610.43.03` MIT/GPL `open-gpu-kernel-modules` tarball via `--booter-source PATH` (or place it in `/var/lib/geforce-sriov/inputs/`), then reboot. Without those blobs, Ada and Ampere fall back cleanly to 4-VF mode. |
 | Different GPU detected at configured BDF | Re-run `sudo geforce-sriov setup` to update `/var/lib/geforce-sriov/selection`. |
 
 ### VMs and guests
@@ -76,7 +78,7 @@ To disable individual hardware workarounds on Ampere/Ada without skipping everyt
 | Windows guest shows **Code 43** | Re-run `install.cmd` from the guest-tools CD (re-applies `RMSetVgpuGspPluginOffloadMode=0` to the current PCI slot). If Code 43 persists after moving PCI slots, uninstall hidden NVIDIA display adapters in Device Manager and run `install.cmd` again. |
 | Linux guest fails `RmInitAdapter (0x22:0x65:776)` | Guest installed NVIDIA's open kernel module. Run `sudo sh /mnt/linux/install.sh --existing=replace` (proprietary kernel module required). |
 | Single VF fails to start VM (`Cannot attach gpu` / `0x22:0x65`) | Stop that VM and run `sudo geforce-sriov retype <VF_BDF>`, then start the VM again. |
-| Blackwell Windows 21.x guest CUDA fails or 3D/WGL triggers GPU faults | Run `install.cmd` (sets `HwSchMode=2` and `RmDisableVgpuHwsBypass=1` with host `gs_gb20x_gfxp_wfi=1`) and restart Windows. Verify with `sudo geforce-sriov status --windows-vm <VMID>`. |
+| Blackwell Windows 21.x guest CUDA fails or 3D/WGL triggers GPU faults | Verify the host runs `0.6.4+` (`gs_gb20x_gfxp_wfi=1` real-GFXP `PE_FIRO` tail-slicing and `vf_hws_bar0_compat=1`), run `install.cmd` (configures `HwSchMode=2` and `RmDisableVgpuHwsBypass=1`), and restart Windows. Verify with `sudo geforce-sriov status --windows-vm <VMID>`. |
 | Windows license drops after 20 min (`Clock windback`) | Ensure VM uses localtime (`qm set <VMID> --delete localtime` on Proxmox, `<clock offset='localtime'/>` on libvirt), match Windows time zone to host, remove any `RealTimeIsUniversal` registry tweak, and cold-restart Windows. |
 | Guest stuck at 60 FPS (45 FPS on B types) | Stop VMs on that card and run `sudo geforce-sriov setup --fps-cap=off` (or `--fps-cap=<BDF>=off`). |
 | Linux guest DKMS fails with `pahole.sh: Permission denied` | Run `sudo chmod +x /usr/src/nvidia-*/pahole.sh && sudo dpkg --configure -a` inside the guest (new guest tools set this automatically). |
@@ -117,6 +119,10 @@ journalctl -k -b | grep -E 'geforce_sriov|NVRM|nvidia-modeset|nvidia-vgpu-vfio|A
 
 # Automatic kernel-update rebuild logs
 ls -l /var/lib/geforce-sriov/kernel-hook-logs/
+
+# Unraid OS (non-systemd) boot and daemon logs
+tail -n 120 /var/log/geforce-sriov-boot.log
+grep -E 'geforce_sriov|NVRM|nvidia|vgpu' /var/log/syslog | tail -n 120
 ```
 
 Expected harmless warnings at VM start: `nvidia-vgpu-vfio` messages about unsupported P2P or power-management queries are normal when a guest boots.

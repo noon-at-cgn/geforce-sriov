@@ -18,14 +18,15 @@ import (
 )
 
 type fakePatcher struct {
-	patchObjCalls int
-	lastPlan      PatchPlan
-	grCapsCalls   int
-	compareCalls  int
-	abiCalls      int
-	lastABIMods   []string
-	failCompare   error
-	failABI       error
+	patchObjCalls  int
+	lastPlan       PatchPlan
+	grCapsCalls    int
+	compareCalls   int
+	abiCalls       int
+	lastABIMods    []string
+	lastABISymvers string
+	failCompare    error
+	failABI        error
 }
 
 func (f *fakePatcher) PatchObject(data []byte, plan PatchPlan) (*PatchResult, error) {
@@ -52,9 +53,10 @@ func (f *fakePatcher) CompareText(_, _ []byte, _ []PatchSite) error {
 	return f.failCompare
 }
 
-func (f *fakePatcher) ABICheck(_ string, mods []string, _, _ string) error {
+func (f *fakePatcher) ABICheck(_ string, mods []string, symversPath, _ string) error {
 	f.abiCalls++
 	f.lastABIMods = append([]string(nil), mods...)
+	f.lastABISymvers = symversPath
 	return f.failABI
 }
 
@@ -73,13 +75,15 @@ func setupFakeDriverHost(t *testing.T, kernel, driverVer, modExt string) *sys.Fa
 	fh.AddFile(srcBase+"/nvidia/nv.c", sampleNVC)
 	fh.AddFile(srcBase+"/nvidia/nv-pci.c", sampleNVPciC)
 	fh.AddFile(srcBase+"/nvidia/os-interface.c", sampleOSInterfaceC)
+	fh.AddFile(srcBase+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
 	fh.AddFile(srcBase+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
 	fh.AddFile(srcBase+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+	fh.AddFile(srcBase+"/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
 	fh.AddFileBytes(srcBase+"/pahole.sh", []byte("#!/bin/sh\nexit 0\n"), 0o644)
 
 	stockModPath := "/lib/modules/" + kernel + "/updates/dkms/nvidia" + modExt
-	fh.AddFile(stockModPath, "STOCK-KO-PAYLOAD")
-	fh.AddFile("/lib/modules/"+kernel+"/updates/dkms/nvidia-vgpu-vfio"+modExt, "STOCK-VFIO-KO-PAYLOAD")
+	fh.AddFile(stockModPath, "STOCK-KO-BYTES")
+	fh.AddFile("/lib/modules/"+kernel+"/updates/dkms/nvidia-vgpu-vfio"+modExt, "STOCK-VFIO-KO-BYTES")
 
 	pluginPath := "/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so." + driverVer
 	fh.AddFileBytes(pluginPath, []byte("STOCK-PLUGIN-"+driverVer), 0o755)
@@ -112,21 +116,24 @@ func setupFakeDriverHost(t *testing.T, kernel, driverVer, modExt string) *sys.Fa
 					outPath = args[i+1]
 				}
 			}
-			payload := "ZSTD-COMPRESSED-BUILT-KO"
+			data := "ZSTD-COMPRESSED-BUILT-KO"
 			if decompress {
-				payload = "DECOMPRESSED-STOCK-KO"
+				data = "DECOMPRESSED-STOCK-KO"
 			}
 			if outPath != "" {
-				fh.AddFile(outPath, payload)
+				fh.AddFile(outPath, data)
 				return sys.ExecResult{}, nil
 			}
-			return sys.ExecResult{Stdout: payload}, nil
+			return sys.ExecResult{Stdout: data}, nil
 		case "xz":
 			decompress := false
+			checkCRC32 := false
 			var target string
 			for _, a := range args {
 				if a == "-d" {
 					decompress = true
+				} else if a == "--check=crc32" {
+					checkCRC32 = true
 				} else if !strings.HasPrefix(a, "-") {
 					target = a
 				}
@@ -136,7 +143,12 @@ func setupFakeDriverHost(t *testing.T, kernel, driverVer, modExt string) *sys.Fa
 					fh.AddFile(strings.TrimSuffix(target, ".xz"), "DECOMPRESSED-XZ-STOCK-KO")
 					_ = fh.Remove(target)
 				} else {
-					fh.AddFile(target+".xz", "XZ-COMPRESSED-BUILT-KO")
+					checkID := byte(0x04) // xz default is CRC64 unless --check=crc32 is passed
+					if checkCRC32 {
+						checkID = 0x01
+					}
+					hdr := []byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, checkID}
+					fh.AddFileBytes(target+".xz", append(hdr, []byte("XZ-COMPRESSED-BUILT-KO")...), 0o644)
 					_ = fh.Remove(target)
 				}
 			}
@@ -269,9 +281,10 @@ func TestObs1_FastPathAlwaysRepairsMissingModprobe(t *testing.T) {
 		t.Fatalf("expected 1 patch, 1 compare (pre-link nv-kernel.o_binary; open-C guards skip post-link nvidia.ko), 1 abi call, got %+v", patcher)
 	}
 
-	// Verify modprobe.d files created on first run (D-DEFAULT-DC-WS defaults dc_unlocks=on, p2p=on, vf_bar1=auto).
+	// Verify modprobe.d files created on first run (D-DEFAULT-DC-WS defaults dc_unlocks=on, p2p=on, vf_bar1=auto,
+	// plus Wave D frame_rate_limiter=0 under best-effort and enable_p2p_on_fractional_profile=1 under p2p=on).
 	wantNVConf := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine +
-		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=linux_interrupt_optimization=1,override_bar1_size=1\"\n"
+		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=enable_p2p_on_fractional_profile=1,linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\"\n"
 	nvConf, err := fh.ReadFile(ModprobeNvidiaPath)
 	if err != nil || string(nvConf) != wantNVConf {
 		t.Fatalf("geforce-sriov-nvidia.conf = %q (err=%v)", string(nvConf), err)
@@ -619,10 +632,11 @@ func TestSourcePatch_EmbeddedClientAccept(t *testing.T) {
 	}
 	if !strings.Contains(string(patched), `#define GS_CLIENT_ACCEPT "620.73.04"`) ||
 		!strings.Contains(string(patched), "NV_RM_API_VERSION_CMD_RELAXED") ||
+		!strings.Contains(string(patched), "gs_client_version_allowed") ||
 		!strings.Contains(string(patched), "nvlfp->gs_client_accept = NV_TRUE;") ||
 		!strings.Contains(string(patched), "nvlfp->gs_host_checked = NV_TRUE;") ||
 		!strings.Contains(string(patched), "nvlfp->gs_client_accept || !nvlfp->gs_host_checked") ||
-		!strings.Contains(string(patched), "gs_rewrite_build_version(arg_cmd, arg_copy, arg_size)") {
+		!strings.Contains(string(patched), "gs_rewrite_build_version(nvlfp, arg_cmd, arg_copy, arg_size)") {
 		t.Fatalf("client-accept.patch did not apply cleanly to nv.c:\n%s", string(patched))
 	}
 	patchedHdr, err := fh.ReadFile(tree + "/common/inc/nv-linux.h")
@@ -630,8 +644,9 @@ func TestSourcePatch_EmbeddedClientAccept(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(patchedHdr), "NvBool gs_client_accept;") ||
-		!strings.Contains(string(patchedHdr), "NvBool gs_host_checked;") {
-		t.Fatalf("client-accept.patch did not add gs_client_accept and gs_host_checked to nv-linux.h:\n%s", string(patchedHdr))
+		!strings.Contains(string(patchedHdr), "NvBool gs_host_checked;") ||
+		!strings.Contains(string(patchedHdr), "char gs_client_ver[64];") {
+		t.Fatalf("client-accept.patch did not add gs_client_accept, gs_host_checked, and gs_client_ver to nv-linux.h:\n%s", string(patchedHdr))
 	}
 
 	// Second apply must fail cleanly because anchor no longer matches uniquely.
@@ -643,7 +658,7 @@ func TestSourcePatch_EmbeddedClientAccept(t *testing.T) {
 }
 
 func TestNVLibs_InstallRenderOutputClassAndRestore(t *testing.T) {
-	// 1. RenderOutputClassConf injects ProbeAllGpus false.
+	// 1. RenderOutputClassConf inserts ProbeAllGpus false.
 	inConf := "Section \"OutputClass\"\n    Identifier \"nvidia\"\n    Driver \"nvidia\"\nEndSection\n"
 	outConf, err := RenderOutputClassConf([]byte(inConf))
 	if err != nil {
@@ -781,8 +796,8 @@ func TestNVLibs_ParityEntries_Wayland2_VulkanLayers_OptiX_CUDAUtils(t *testing.T
 		exec bool
 	}{
 		{"/usr/share/egl/egl_external_platform.d/09_nvidia_wayland2.json", `{"file_format_version":"1.0.0","ICD":{"library_path":"libnvidia-egl-wayland2.so.1"}}`, false},
-		{"/etc/vulkan/icd.d/nvidia_icd.json", `{"ICD":{"library_path":"libGLX_nvidia.so.0"}}`, false},
-		{"/etc/vulkan/implicit_layer.d/nvidia_layers.json", `{"layer":{"name":"VK_LAYER_NV_present"}}`, false},
+		{"/usr/share/vulkan/icd.d/nvidia_icd.json", `{"ICD":{"library_path":"libGLX_nvidia.so.0"}}`, false},
+		{"/usr/share/vulkan/implicit_layer.d/nvidia_layers.json", `{"layer":{"name":"VK_LAYER_NV_present"}}`, false},
 		{"/usr/share/nvidia/nvoptix.bin", "optix-binary-blob", false},
 		{"/usr/bin/nvidia-cuda-mps-control", "mps-ctrl-bin", true},
 		{"/usr/bin/nvidia-cuda-mps-server", "mps-srv-bin", true},
@@ -867,7 +882,7 @@ func TestNVLibs_ParityEntries_Wayland2_VulkanLayers_OptiX_CUDAUtils(t *testing.T
 	}
 	for _, absent := range []string{
 		"/usr/share/egl/egl_external_platform.d/09_nvidia_wayland2.json",
-		"/etc/vulkan/implicit_layer.d/nvidia_layers.json",
+		"/usr/share/vulkan/implicit_layer.d/nvidia_layers.json",
 		"/usr/share/nvidia/nvoptix.bin",
 		"/usr/bin/nvidia-cuda-mps-control",
 		"/usr/bin/nvidia-cuda-mps-server",
@@ -1175,13 +1190,31 @@ const sampleNVC = "" +
 	"}\n" +
 	"\n" +
 	"static NV_STATUS\n" +
+	"nv_pm_helper(void)\n" +
+	"{\n" +
+	"    NV_STATUS status = NV_OK;\n" +
+	"    return status;\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
 	"nvidia_suspend(\n" +
 	"    struct device *dev,\n" +
 	"    nv_pm_action_t pm_action,\n" +
 	"    NvBool is_procfs_suspend\n" +
 	")\n" +
 	"{\n" +
-	"    return NV_OK;\n" +
+	"    NV_STATUS status = NV_OK;\n" +
+	"    struct pci_dev *pci_dev = NULL;\n" +
+	"    nv_linux_state_t *nvl = NULL;\n" +
+	"    nv_state_t *nv = NULL;\n" +
+	"    if (nv->is_pm_unsupported)\n" +
+	"    {\n" +
+	"        status = NV_ERR_NOT_SUPPORTED;\n" +
+	"        goto done;\n" +
+	"    }\n" +
+	"\n" +
+	"done:\n" +
+	"    return status;\n" +
 	"}\n" +
 	"\n" +
 	"static NV_STATUS\n" +
@@ -1191,6 +1224,47 @@ const sampleNVC = "" +
 	")\n" +
 	"{\n" +
 	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nv_suspend_devices(\n" +
+	"    nv_pm_action_t pm_action,\n" +
+	"    nv_pm_action_depth_t pm_action_depth\n" +
+	")\n" +
+	"{\n" +
+	"    nvidia_modeset_suspend(0);\n" +
+	"\n" +
+	"    if (pm_action_depth == NV_PM_ACTION_DEPTH_MODESET)\n" +
+	"    {\n" +
+	"        return NV_OK;\n" +
+	"    }\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_suspend(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    NV_STATUS status;\n" +
+	"\n" +
+	"    status = nvidia_suspend(dev, NV_PM_ACTION_STANDBY, NV_FALSE);\n" +
+	"\n" +
+	"    if (status != NV_OK)\n" +
+	"        nvidia_resume(dev, NV_PM_ACTION_RESUME);\n" +
+	"    return (status == NV_OK) ? 0 : -EIO;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_freeze(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    NV_STATUS status;\n" +
+	"\n" +
+	"    status = nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);\n" +
+	"\n" +
+	"    if (status != NV_OK)\n" +
+	"        nvidia_resume(dev, NV_PM_ACTION_RESUME);\n" +
+	"    return (status == NV_OK) ? 0 : -EIO;\n" +
 	"}\n" +
 	"\n" +
 	"int nv_pmops_runtime_suspend(\n" +
@@ -1282,6 +1356,7 @@ func addFakeGuestKernelTree(fh *sys.FakeHost, root, guestVer string, is620 bool)
 	fh.AddFile(filepath.Join(kdir, "header-presence-tests.mk"), "NV_HEADER_PRESENCE_TESTS = \\\n  drm/drm_client_setup.h \\\n  drm/clients/drm_fbdev_helper.h \\\n")
 	fh.AddFile(filepath.Join(kdir, "conftest.sh"), "#!/bin/sh\nGRID_BUILD=1\n# vma_is_hugetlb\n")
 	fh.AddFile(filepath.Join(kdir, "nvidia-uvm", "nvidia-uvm.Kbuild"), "obj-m += nvidia-uvm.o\n")
+	addFakeUVMSourceFiles(fh, filepath.Join(kdir, "nvidia-uvm"), is620)
 	fh.AddFile(filepath.Join(kdir, "nvidia-modeset", "nvidia-modeset.Kbuild"), "obj-m += nvidia-modeset.o\n")
 	fh.AddFile(filepath.Join(kdir, "nvidia-modeset", "nvidia-modeset-linux.c"), sampleModesetC(is620))
 	fh.AddFile(filepath.Join(kdir, "nvidia-modeset", "nv-modeset-kernel.o_binary"), "GUEST-NVKMS-CORE-"+guestVer)
@@ -1742,6 +1817,22 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded vgpu-vfio-mig-state.patch: %v", err)
 	}
+	sriovSuspendV1, err := defaultSourcePatchReader("sriov-suspend-guard.patch")
+	if err != nil {
+		t.Fatalf("read embedded sriov-suspend-guard.patch: %v", err)
+	}
+	vgpuVFIOHwsV1, err := defaultSourcePatchReader("vgpu-vfio-hws-responder.patch")
+	if err != nil {
+		t.Fatalf("read embedded vgpu-vfio-hws-responder.patch: %v", err)
+	}
+	drmVblankV1, err := defaultSourcePatchReader("drm-vblank-irqsave.patch")
+	if err != nil {
+		t.Fatalf("read embedded drm-vblank-irqsave.patch: %v", err)
+	}
+	drmDumbV1, err := defaultSourcePatchReader("drm-dumb-sysmem-fallback.patch")
+	if err != nil {
+		t.Fatalf("read embedded drm-dumb-sysmem-fallback.patch: %v", err)
+	}
 
 	patches := map[string][]byte{
 		"client-accept.patch":             clientPatchV1,
@@ -1751,6 +1842,10 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 		"os-free-mem-vmalloc-guard.patch": osFreeMemPatchV1,
 		"vgpu-vfio-default-params.patch":  vgpuVFIOPatchV1,
 		"vgpu-vfio-mig-state.patch":       vgpuVFIOMigStateV1,
+		"sriov-suspend-guard.patch":       sriovSuspendV1,
+		"vgpu-vfio-hws-responder.patch":   vgpuVFIOHwsV1,
+		"drm-vblank-irqsave.patch":        drmVblankV1,
+		"drm-dumb-sysmem-fallback.patch":  drmDumbV1,
 	}
 	reader := func(name string) ([]byte, error) {
 		return patches[name], nil
@@ -2046,50 +2141,52 @@ func TestP2PModprobeMergeAndPrepareGating(t *testing.T) {
 		t.Fatalf("expected warning for external ForceP2P= file, got %v", mpRes.Warnings)
 	}
 
-	// 4. Prepare on R580:
-	//    - p2p=cross refuses cleanly (cross-gen P2P requires R620+).
-	//    - p2p=on (D-DEFAULT-DC-WS default) gracefully skips R620 P2P kernel edits with a clear warning
-	//      and does not emit R620 P2P modprobe dwords.
-	//    On R620, p2p=on succeeds, records p2p in BuildRecord, and invalidates fast-path on on->cross.
-	fh580 := setupFakeDriverHost(t, "6.8.12-pve", "580.159.01", ".ko")
-	cfg580Cross := config.Default()
-	cfg580Cross.BDFs = []devices.BDF{adaBDF, bwBDF}
-	cfg580Cross.P2P = config.P2PCross
-	if _, err := Prepare(context.Background(), fh580, PrepareOptions{
-		Config:  cfg580Cross,
+	// 4. Prepare on R580 and R620:
+	//    - Multi-GPU R580 supports both p2p=on and p2p=cross identically to R620,
+	//      emitting P2P modprobe dwords, recording p2p in BuildRecord, and invalidating fast-path on on->cross.
+	//    - Pre-R580 (for example 535.x with --force) refuses p2p=cross cleanly and skips default p2p=on.
+	fh535 := setupFakeDriverHost(t, "6.8.12-pve", "535.183.01", ".ko")
+	cfg535Cross := config.Default()
+	cfg535Cross.BDFs = []devices.BDF{adaBDF, bwBDF}
+	cfg535Cross.P2P = config.P2PCross
+	if _, err := Prepare(context.Background(), fh535, PrepareOptions{
+		Config:  cfg535Cross,
 		Cards:   []CardInfo{adaCard, bwCard},
 		Patcher: &fakePatcher{},
-	}); err == nil || !strings.Contains(err.Error(), "R620+") {
-		t.Fatalf("Prepare(580, p2p=cross) err = %v, want explicit R620+ refusal", err)
+		Force:   true,
+	}); err == nil || !strings.Contains(err.Error(), "R580+") {
+		t.Fatalf("Prepare(535, p2p=cross) err = %v, want explicit R580+ refusal", err)
 	}
 
+	fh580 := setupFakeDriverHost(t, "6.8.12-pve", "580.196.09", ".ko")
 	fp580 := &fakePatcher{}
 	cfg580On := config.Default()
 	cfg580On.BDFs = []devices.BDF{adaBDF, bwBDF}
 	cfg580On.P2P = config.P2POn
-	res580, err := Prepare(context.Background(), fh580, PrepareOptions{
+	res580On, err := Prepare(context.Background(), fh580, PrepareOptions{
 		Config:  cfg580On,
 		Cards:   []CardInfo{adaCard, bwCard},
 		Patcher: fp580,
 	})
 	if err != nil {
-		t.Fatalf("Prepare(580, p2p=on) should gracefully skip P2P on R580, got err=%v", err)
+		t.Fatalf("Prepare(580, p2p=on): %v", err)
 	}
-	if fp580.lastPlan.P2P != config.P2POff || res580.Record.P2P != config.P2POff {
-		t.Fatalf("Prepare(580, p2p=on) plan.P2P=%q rec.P2P=%q, want %q", fp580.lastPlan.P2P, res580.Record.P2P, config.P2POff)
-	}
-	sawR580P2PWarn := false
-	for _, w := range res580.Warnings {
-		if strings.Contains(w, "skipping P2P kernel edits on R580") {
-			sawR580P2PWarn = true
-		}
-	}
-	if !sawR580P2PWarn {
-		t.Fatalf("Prepare(580, p2p=on) expected R580 P2P skip warning, got %v", res580.Warnings)
+	if fp580.lastPlan.P2P != config.P2POn || res580On.Record.P2P != config.P2POn {
+		t.Fatalf("Prepare(580, p2p=on) plan.P2P=%q rec.P2P=%q, want %q", fp580.lastPlan.P2P, res580On.Record.P2P, config.P2POn)
 	}
 	reg580, _ := fh580.ReadFile(ModprobeRegistryPath)
-	if strings.Contains(string(reg580), "RMPcieP2PType") || strings.Contains(string(reg580), "RMIncreaseRsvdMemorySizeMB") {
-		t.Fatalf("Prepare(580, p2p=on) must not emit R620 P2P dwords, got:\n%s", string(reg580))
+	if !strings.Contains(string(reg580), "RMPcieP2PType=1") || !strings.Contains(string(reg580), "RMIncreaseRsvdMemorySizeMB=113") {
+		t.Fatalf("Prepare(580, p2p=on) expected P2P dwords and 113 MiB reservation, got:\n%s", string(reg580))
+	}
+	cfg580Cross := cfg580On
+	cfg580Cross.P2P = config.P2PCross
+	res580Cross, err := Prepare(context.Background(), fh580, PrepareOptions{
+		Config:  cfg580Cross,
+		Cards:   []CardInfo{adaCard, bwCard},
+		Patcher: fp580,
+	})
+	if err != nil || res580Cross.AlreadyPrepared || res580Cross.Record.P2P != config.P2PCross {
+		t.Fatalf("Prepare(580, p2p=on->cross) res=%+v err=%v", res580Cross, err)
 	}
 
 	fh620 := setupFakeDriverHost(t, "7.0.14-16-pve", "620.70.04", ".ko")
@@ -2134,7 +2231,7 @@ func TestP2PModprobeMergeAndPrepareGating(t *testing.T) {
 // TestStalePartialDriverSource_DetectIgnoresAndPrepareEnforcesGuardAndRunsInstaller
 // detects the Window C staging bug where uninstalling 620.70.04 left a partial
 // /usr/src/nvidia-620.70.04/ (nvidia/nv-kernel.o_binary only, no Makefile/Kbuild),
-// tricking DetectInstalledDriverVersion and Prepare into bypassing the active-VF
+// tricking DetectInstalledDriverVersion and Prepare into skipping the active-VF
 // guard and skipping the .run installer before crashing in `make modules`.
 func TestStalePartialDriverSource_DetectIgnoresAndPrepareEnforcesGuardAndRunsInstaller(t *testing.T) {
 	ctx := context.Background()
@@ -2186,7 +2283,7 @@ func TestStalePartialDriverSource_DetectIgnoresAndPrepareEnforcesGuardAndRunsIns
 		}
 	})
 
-	t.Run("prepare_refuses_active_vfs_on_partial_tree_instead_of_bypassing_guard", func(t *testing.T) {
+	t.Run("prepare_refuses_active_vfs_on_partial_tree_instead_of_skipping_guard", func(t *testing.T) {
 		fh := setupFakeDriverHost(t, kernel, ver580, ".ko")
 		// Leave stale partial /usr/src/nvidia-620.70.04/ (nv-kernel.o_binary only).
 		fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/nv-kernel.o_binary", "STALE-620-OBJ")
@@ -2236,8 +2333,10 @@ func TestStalePartialDriverSource_DetectIgnoresAndPrepareEnforcesGuardAndRunsIns
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/nv.c", sampleNVC)
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/nv-pci.c", sampleNVPciC)
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/os-interface.c", sampleOSInterfaceC)
+				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
 				fh.AddFileBytes("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+ver620, []byte("STOCK-PLUGIN-"+ver620), 0o755)
 				fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+ver620)
 				return sys.ExecResult{}, nil
@@ -2325,7 +2424,7 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 			t.Fatalf("SyncModprobe: %v", err)
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
-		want := NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n"
+		want := NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("got %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2347,7 +2446,7 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
 		want := NvidiaCPUModprobeLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine +
-			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n"
+			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("got %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2369,7 +2468,7 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
 		want := NvidiaCPUModprobeLine + NvidiaUVMDisableHMMLine +
-			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n"
+			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("got %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2393,7 +2492,7 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 			t.Fatalf("SyncModprobe: %v", err)
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
-		want := NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:04:00.0=linux_interrupt_optimization=1\"\n"
+		want := NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("single-GPU P2P nvidia.conf = %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2425,7 +2524,7 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
 		want := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUVMDisableHMMLine +
-			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n"
+			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("multi-GPU P2P nvidia.conf = %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2444,60 +2543,60 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 	bwBDF, _ := devices.ParsePF("0000:04:00.0")
 
 	cases := []struct {
-		name      string
-		bdfs      []devices.BDF
-		dcUnlocks bool
-		hostCUDA  bool
-		p2p       string
-		want      string
+		name       string
+		bdfs       []devices.BDF
+		dcFeatures bool
+		hostCUDA   bool
+		p2p        string
+		want       string
 	}{
 		{
-			name:      "all_off_single_gpu",
-			bdfs:      []devices.BDF{adaBDF},
-			dcUnlocks: false,
-			hostCUDA:  false,
-			p2p:       config.P2POff,
-			want:      NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
+			name:       "all_off_single_gpu",
+			bdfs:       []devices.BDF{adaBDF},
+			dcFeatures: false,
+			hostCUDA:   false,
+			p2p:        config.P2POff,
+			want:       NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n",
 		},
 		{
-			name:      "dc_unlocks_only_single_gpu",
-			bdfs:      []devices.BDF{adaBDF},
-			dcUnlocks: true,
-			hostCUDA:  false,
-			p2p:       config.P2POff,
-			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
+			name:       "dc_unlocks_only_single_gpu",
+			bdfs:       []devices.BDF{adaBDF},
+			dcFeatures: true,
+			hostCUDA:   false,
+			p2p:        config.P2POff,
+			want:       NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n",
 		},
 		{
-			name:      "host_cuda_only_single_gpu",
-			bdfs:      []devices.BDF{adaBDF},
-			dcUnlocks: false,
-			hostCUDA:  true,
-			p2p:       config.P2POff,
-			want:      NvidiaCPUModprobeLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
+			name:       "host_cuda_only_single_gpu",
+			bdfs:       []devices.BDF{adaBDF},
+			dcFeatures: false,
+			hostCUDA:   true,
+			p2p:        config.P2POff,
+			want:       NvidiaCPUModprobeLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n",
 		},
 		{
-			name:      "p2p_on_single_gpu_dc_off",
-			bdfs:      []devices.BDF{adaBDF},
-			dcUnlocks: false,
-			hostCUDA:  false,
-			p2p:       config.P2POn,
-			want:      NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
+			name:       "p2p_on_single_gpu_dc_off",
+			bdfs:       []devices.BDF{adaBDF},
+			dcFeatures: false,
+			hostCUDA:   false,
+			p2p:        config.P2POn,
+			want:       NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n",
 		},
 		{
-			name:      "p2p_on_multi_gpu_dc_off",
-			bdfs:      []devices.BDF{adaBDF, bwBDF},
-			dcUnlocks: false,
-			hostCUDA:  false,
-			p2p:       config.P2POn,
-			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n",
+			name:       "p2p_on_multi_gpu_dc_off",
+			bdfs:       []devices.BDF{adaBDF, bwBDF},
+			dcFeatures: false,
+			hostCUDA:   false,
+			p2p:        config.P2POn,
+			want:       NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1\"\n",
 		},
 		{
-			name:      "p2p_cross_multi_gpu_host_cuda_and_dc_on",
-			bdfs:      []devices.BDF{adaBDF, bwBDF},
-			dcUnlocks: true,
-			hostCUDA:  true,
-			p2p:       config.P2PCross,
-			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n",
+			name:       "p2p_cross_multi_gpu_host_cuda_and_dc_on",
+			bdfs:       []devices.BDF{adaBDF, bwBDF},
+			dcFeatures: true,
+			hostCUDA:   true,
+			p2p:        config.P2PCross,
+			want:       NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1\"\n",
 		},
 	}
 
@@ -2506,7 +2605,7 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 			fh := sys.NewFakeHost()
 			cfg := config.Default()
 			cfg.BDFs = tc.bdfs
-			cfg.DCUnlocks = tc.dcUnlocks
+			cfg.DCUnlocks = tc.dcFeatures
 			cfg.HostCUDA = tc.hostCUDA
 			cfg.P2P = tc.p2p
 			cfg.VFBAR1 = config.VFBAR1Off
@@ -2549,7 +2648,7 @@ func TestBuildPatchPlan_V060FeaturesAndMatrix(t *testing.T) {
 	// 1. Mixed Ada + Blackwell with defaults: VFCountCfg=true, NeedVFCount=false,
 	//    HetShortfall=true, LiveMigration=true, DCUnlocks=true,
 	//    SkipBinaryScheduler=false (default zero-timer binary scheduler / nopmudis);
-	//    BlackwellMIG=true and P2P=on on R620, BlackwellMIG=false and P2P=off on R580.
+	//    BlackwellMIG=true on R620 and false on R580; multi-GPU P2P=on on both R580 and R620.
 	cfgMix := config.Default()
 	cfgMix.BDFs = []devices.BDF{adaBDF, bwBDF}
 	p620 := BuildPatchPlan(620, []CardInfo{adaCard, bwCard}, cfgMix)
@@ -2559,11 +2658,11 @@ func TestBuildPatchPlan_V060FeaturesAndMatrix(t *testing.T) {
 	}
 	p580 := BuildPatchPlan(580, []CardInfo{adaCard, bwCard}, cfgMix)
 	if !p580.VFCountCfg || p580.NeedVFCount || !p580.HetShortfall || !p580.LiveMigration || !p580.DCUnlocks ||
-		p580.BlackwellMIG || p580.SkipBinaryScheduler || p580.P2P != config.P2POff {
-		t.Fatalf("mixed Ada+Blackwell R580 plan = %+v (expected P2P=off and BlackwellMIG=false on R580)", p580)
+		p580.BlackwellMIG || p580.SkipBinaryScheduler || p580.P2P != config.P2POn {
+		t.Fatalf("mixed Ada+Blackwell R580 plan = %+v (expected P2P=on and BlackwellMIG=false on R580)", p580)
 	}
 
-	// R580 p2p=cross stays "cross" in PatchPlan so Prepare refuses it explicitly.
+	// Both R580 and R620 preserve p2p=cross on multi-GPU hosts.
 	cfgCross := cfgMix
 	cfgCross.P2P = config.P2PCross
 	if p580Cross := BuildPatchPlan(580, []CardInfo{adaCard, bwCard}, cfgCross); p580Cross.P2P != config.P2PCross {
@@ -2680,7 +2779,7 @@ func TestSyncModprobe_LiveMigrationDwordAndR580Gating(t *testing.T) {
 		t.Fatalf("unexpected warnings when external modprobe covers all dwords: %v", mpExtOK.Warnings)
 	}
 
-	// 5. Multi-GPU host with R580 installed skips R620 P2P dwords and 113 MiB reservation.
+	// 5. Multi-GPU host with R580 installed emits P2P dwords, 113 MiB reservation, ReBAR, and uvm_disable_hmm=1.
 	fh580 := setupFakeDriverHost(t, "6.8.12-pve", "580.159.01", ".ko")
 	cfg580 := config.Default()
 	cfg580.BDFs = []devices.BDF{adaBDF, bwBDF}
@@ -2689,28 +2788,33 @@ func TestSyncModprobe_LiveMigrationDwordAndR580Gating(t *testing.T) {
 		t.Fatalf("SyncModprobe R580 multi-GPU: %v", err)
 	}
 	reg580, _ := fh580.ReadFile(ModprobeRegistryPath)
-	if strings.Contains(string(reg580), "RMPcieP2PType") || strings.Contains(string(reg580), "RMIncreaseRsvdMemorySizeMB") {
-		t.Fatalf("R580 SyncModprobe must skip R620 P2P dwords, got:\n%s", string(reg580))
+	if !strings.Contains(string(reg580), "RMPcieP2PType=1;RMForceStaticBar1=1") || !strings.Contains(string(reg580), "RMIncreaseRsvdMemorySizeMB=113") {
+		t.Fatalf("R580 multi-GPU SyncModprobe expected P2P dwords and 113 MiB reservation, got:\n%s", string(reg580))
 	}
 	nv580, _ := fh580.ReadFile(ModprobeNvidiaPath)
-	wantNV580 := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine +
-		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=linux_interrupt_optimization=1,override_bar1_size=1\"\n"
+	wantNV580 := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine +
+		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\"\n"
 	if string(nv580) != wantNV580 {
-		t.Fatalf("R580 SyncModprobe without host CUDA/display must omit uvm_disable_hmm=1, got %q want %q", string(nv580), wantNV580)
+		t.Fatalf("R580 multi-GPU SyncModprobe with p2p=on got %q want %q", string(nv580), wantNV580)
 	}
 
-	// 6. R580 multi-GPU with dc_unlocks=off and p2p=on must NOT emit NVreg_EnableResizableBar=1.
+	// 6. R580 single-GPU (or multi-GPU with p2p=off) with dc_unlocks=off must NOT emit NVreg_EnableResizableBar=1 or P2P dwords.
 	cfg580NoDC := cfg580
+	cfg580NoDC.BDFs = []devices.BDF{adaBDF}
 	cfg580NoDC.DCUnlocks = false
 	cfg580NoDC.VFBAR1 = config.VFBAR1Off
 	if _, err := SyncModprobe(fh580, cfg580NoDC, bwCard); err != nil {
-		t.Fatalf("SyncModprobe R580 dc_unlocks=off p2p=on: %v", err)
+		t.Fatalf("SyncModprobe R580 1-GPU dc_unlocks=off p2p=on: %v", err)
+	}
+	reg580One, _ := fh580.ReadFile(ModprobeRegistryPath)
+	if strings.Contains(string(reg580One), "RMPcieP2PType") || strings.Contains(string(reg580One), "RMIncreaseRsvdMemorySizeMB") {
+		t.Fatalf("R580 1-GPU SyncModprobe must omit P2P dwords, got:\n%s", string(reg580One))
 	}
 	nv580NoDC, _ := fh580.ReadFile(ModprobeNvidiaPath)
 	wantNV580NoDC := NvidiaCPUModprobeLine +
-		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n"
+		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1\"\n"
 	if string(nv580NoDC) != wantNV580NoDC {
-		t.Fatalf("R580 dc_unlocks=off + p2p=on must omit NVreg_EnableResizableBar=1, got %q want %q", string(nv580NoDC), wantNV580NoDC)
+		t.Fatalf("R580 1-GPU dc_unlocks=off + p2p=on must omit NVreg_EnableResizableBar=1, got %q want %q", string(nv580NoDC), wantNV580NoDC)
 	}
 }
 
@@ -2906,7 +3010,7 @@ func TestPrepare_BuildRecordFastPathInvalidation_V060FlagsAndOpenCScheduler(t *t
 		if name == "make" {
 			if b, err := fh.ReadFile(filepath.Join(dir, "nvidia", "nv.c")); err == nil {
 				sawClientAcceptInNVC = strings.Contains(string(b), `#define GS_CLIENT_ACCEPT "620.73.04"`) &&
-					strings.Contains(string(b), "gs_rewrite_build_version(arg_cmd, arg_copy, arg_size)")
+					strings.Contains(string(b), "gs_rewrite_build_version(nvlfp, arg_cmd, arg_copy, arg_size)")
 			}
 		}
 		return prevExec(env, dir, name, args)
@@ -3020,14 +3124,14 @@ func TestPrepare_PatchSpecHashInvalidationAndClientAcceptWarnSkip(t *testing.T) 
 		t.Fatalf("warn-skipped client-accept caused endless rebuild: already=%v calls=%d err=%v", rSkip2.AlreadyPrepared, pSkip.patchObjCalls, err)
 	}
 
-	// 3. R580 --p2p cross refusal includes actionable hint.
-	fh580 := setupFakeDriverHost(t, "6.8.12-pve", "580.159.01", ".ko")
+	// 3. Pre-R580 --p2p cross refusal includes actionable hint.
+	fh535 := setupFakeDriverHost(t, "6.8.12-pve", "535.183.01", ".ko")
 	cfgCross := config.Default()
 	cfgCross.BDFs = []devices.BDF{adaBDF}
 	cfgCross.P2P = config.P2PCross
-	_, err = Prepare(ctx, fh580, PrepareOptions{Config: cfgCross, Cards: cards, Patcher: &fakePatcher{}})
-	if err == nil || !strings.Contains(err.Error(), "upgrade to an R620+ bundle or pass --p2p off") {
-		t.Fatalf("expected actionable R580 --p2p cross refusal, got: %v", err)
+	_, err = Prepare(ctx, fh535, PrepareOptions{Config: cfgCross, Cards: cards, Patcher: &fakePatcher{}, Force: true})
+	if err == nil || !strings.Contains(err.Error(), "upgrade to an R580+ bundle or pass --p2p off") {
+		t.Fatalf("expected actionable pre-R580 --p2p cross refusal, got: %v", err)
 	}
 }
 
@@ -3049,15 +3153,131 @@ const sampleOSInterfaceC = `void NV_API_CALL os_free_mem(void *address)
 
 `
 
-const sampleVGPUVFIOC = `#if defined(NV_VGPU_KVM_BUILD)
+const sampleVGPUVFIOH = `#include <linux/iommu.h>
+#include <linux/mdev.h>
+#include <linux/list.h>
+#include <linux/pci.h>
+#include <linux/sched.h>
+#include <linux/eventfd.h>
+
+typedef struct vgpu_dev_s {
+#if defined(NV_VGPU_KVM_BUILD)
+    struct notifier_block nb;
+    struct mdev_device *mdev;
+    struct cdev cdev;
+#endif
+    migration_info_t migration_info;
+    NvU8 config_params[VGPU_CONFIG_PARAMS_MAX_LENGTH];
+} vgpu_dev_t;
+`
+
+const sampleVGPUVFIOC = `#include <linux/kvm_host.h>
+#include <linux/err.h>
+#include <linux/dmi.h>
+#include "nvstatus.h"
+#include "nv-linux.h"
+#include "nv-vgpu-vfio-interface.h"
+
+#define VGPU_TYPE_NAME_SIZE 8
+
+static unsigned int g_waitqueue_timeout_ms = DEFAULT_WAITQUEUE_TIMEOUT_MILLISECONDS;
+
+static int waitqueue_timeout_ms_set(const char *val,
+                                    const struct kernel_param *kp)
+{
+    return 0;
+}
+
+#if defined(NV_VGPU_KVM_BUILD)
 NvBool is_driver_vm;
 
 #define IS_NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY(state)                  \
             ((state == NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY_ACTIVE) ||  \
              (state == NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY_WARM))
 
+ssize_t
+vgpu_params_store(struct device *dev, struct device_attribute *attr,
+                  const char *buf, size_t count)
+{
+    ssize_t     ret  = 0;
+    vgpu_dev_t *vgpu_dev = NULL;
+
+    if (atomic_read(&vgpu_dev->usage_count) == 0)
+        ret = snprintf(vgpu_dev->config_params, count, "%s", buf);
+    else
+        ret = -EPERM;
+
+    up(&vgpu_dev->ops_lock);
+    return ret;
+}
+
+int nv_vgpu_vfio_destroy(vgpu_dev_t *vgpu_dev, struct device *dev)
+{
+    int ret = 0;
+    const NvU8 *vgpu_name = NULL;
+
+    if (!vgpu_dev)
+        return -ENODEV;
+
+    down(&vgpu_devices.vgpu_dev_list_lock);
+
+    if (atomic_read(&vgpu_dev->usage_count) != 0)
+    {
+        up(&vgpu_devices.vgpu_dev_list_lock);
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "vGPU destroy failed due to non-zero usage count 0x%x\n", atomic_read(&vgpu_dev->usage_count));
+        return -EPERM;
+    }
+
+    up(&vgpu_devices.vgpu_dev_list_lock);
+
+    if (nv_wait_for_vgpu_task_exit(vgpu_dev) == NV_FALSE)
+    {
+        if (vgpu_dev->mdev && dev && !(dev->kobj.state_in_sysfs))
+        {
+            nv_vgpu_task_kill(vgpu_dev);
+            nv_wait_for_vgpu_task_exit(vgpu_dev);
+        }
+        else
+        {
+            ret = -EBUSY;
+            goto destroy_exit;
+        }
+    }
+
+    down(&vgpu_devices.vgpu_dev_list_lock);
+    down(&vgpu_dev->ops_lock);
+    nv_remove_vgpu_chardev(vgpu_dev);
+    list_del(&vgpu_dev->next);
+    up(&vgpu_devices.vgpu_dev_list_lock);
+
+    if (vgpu_dev->phys_dev && (vgpu_dev->phys_dev->is_unregister == NV_FALSE))
+        ret = nv_vgpu_vfio_vgpu_delete(vgpu_dev, vgpu_name, vgpu_dev->vgpu_id);
+
+    up(&vgpu_dev->ops_lock);
+    NV_KFREE(vgpu_dev->vconfig, PCI_EXTENDED_CONFIG_SPACE_SIZE);
+
+destroy_exit:
+    if (ret)
+    {
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "vGPU destroy failed: 0x%x\n", ret);
+    }
+    else
+    {
+        NV_VGPU_DEV_LOG(VGPU_INFO, vgpu_dev, "vGPU device destroyed.\n");
+    }
+
+    return 0;
+}
+
 int nv_vgpu_vfio_create(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, NvU32 vgpu_type_id)
 {
+
+    NV_INIT_MUTEX(&vgpu_dev->ops_lock);
+    NV_INIT_MUTEX(&vgpu_dev->dev_lock);
+    vgpu_dev->vgpu_type_id = vgpu_type_id;
+    vgpu_dev->vgpu_id = vgpu_id;
+    vgpu_dev->gpu_pci_id  = gpu_pci_id;
+
     vgpu_dev->phys_mappings.bar1_vma = NULL;
     vgpu_dev->gpu_instance_id = gpu_instance_id;
     vgpu_dev->placement_id = placement_id;
@@ -3067,7 +3287,151 @@ int nv_vgpu_vfio_create(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, NvU32 vgpu_t
     init_waitqueue_head(&vgpu_dev->wait_queue);
     return 0;
 }
+
+static int nv_get_bar2_offset(NvBool is_vf, NvBool is_bar0_64b)
+{
+    return ((is_vf && is_bar0_64b) ? PCI_BASE_ADDRESS_5 : PCI_BASE_ADDRESS_4);
+}
+
+static int nv_get_vgpu_bar_info(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev)
+{
+    NV_STATUS status = NV_ERR_GENERIC;
+    int ret = 0;
+    if (ret)
+    {
+        return ret;
+    }
+
+    return 0;
+}
+
+static NV_STATUS nv_update_sysfs_info(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, VGPU_SYSFS_OP update_mode, NvU32 *sysfs_val)
+{
+    return NV_OK;
+}
+
+static ssize_t nv_vgpu_vfio_access(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, char *buf, size_t count, loff_t pos, NvBool is_write)
+{
+    unsigned int index;
+    NvU64 offset;
+    index = DRF_VAL64(_VGPU_VFIO, _PGOFF, _PCI_INDEX, pos);
+    offset = DRF_VAL64(_VGPU_VFIO, _PGOFF, _PCI_OFFSET, pos);
+
+    down(&vgpu_dev->ops_lock);
+
+    switch (index)
+    {
+        default:
+            break;
+    }
+    up(&vgpu_dev->ops_lock);
+    return 0;
+}
+
+static int nv_vgpu_vfio_open(vgpu_dev_t *vgpu_dev)
+{
+    int ret = 0;
+    NV_STATUS status = NV_OK;
+
+    ret = init_msix_vectors_structures(vgpu_dev);
+
+    status = vgpu_dev->return_status;
+    return ret;
+}
+
+static void nv_vgpu_vfio_close(vgpu_dev_t *vgpu_dev)
+{
+    int ret = 0;
+    NV_STATUS status = NV_OK;
+
+    vgpu_dev->return_status = -1;
+    status = nv_vgpu_dev_post_event(vgpu_dev, NV_VFIO_VGPU_EVENT_VM_SHUTDOWN, NV_FALSE);
+    if (status == NV_OK)
+    {
+        ret = wait_event_interruptible_timeout(vgpu_dev->wait_queue,
+                                               (vgpu_dev->return_status >= 0),
+                                               msecs_to_jiffies(g_waitqueue_timeout_ms));
+
+        if (ret == 0 && vgpu_dev->return_status == -1)
+            vgpu_dev->return_status = NV_ERR_TIMEOUT;
+    }
+    else
+    {
+        vgpu_dev->return_status = status;
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "Failed to post VM shutdown event.\n");
+    }
+
+    status = vgpu_dev->return_status;
+
+    if (status != NV_OK)
+    {
+        if (ret == -ERESTARTSYS)
+        {
+            NV_VGPU_DEV_LOG(VGPU_INFO, vgpu_dev,
+                            "ERESTARTSYS received, waiting for %d milliseconds before sending sigkill",
+                            VGPU_EXIT_TIMEOUT_MILLISECONDS);
+            nv_wait_for_vgpu_task_exit(vgpu_dev);
+        }
+
+        nv_vgpu_task_kill(vgpu_dev);
+        if (nv_wait_for_vgpu_task_exit(vgpu_dev) == NV_TRUE)
+            vgpu_dev->vgpu_task = NULL;
+    }
+    else
+        vgpu_dev->vgpu_task = NULL;
+
+    free_msix_vectors_structures(vgpu_dev);
+    memset(&vgpu_dev->intr_info, 0, sizeof(intr_info_t));
+    atomic_set(&vgpu_dev->intr_info.ignore_interrupts, 0);
+
+    if (vgpu_dev->migration_info.staging_buffer)
+    {
+        vgpu_dev->migration_info.staging_buffer = NULL;
+    }
+}
+
+static int nv_vgpu_vfio_reset(vgpu_dev_t *vgpu_dev)
+{
+    int ret = 0;
+    NV_STATUS status = NV_OK;
+    
+    status = vgpu_dev->return_status;
+reset_exit:
+    nv_cleanup_guest_resources(vgpu_dev);
+
+#if defined(NVCPU_AARCH64)
 #endif
+    ret = do_vf_flr(vgpu_dev);
+
+    if (ret != 0)
+    {
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "reset failed. status: %d %s",
+                        status, (ret == -ETIMEDOUT) ? "Timeout Occured\n" : "\n");
+    }
+
+    return ret;
+}
+#endif
+`
+
+const sampleVGPUDevicesC = `
+NV_STATUS nv_vfio_vgpu_get_attach_device(void *cmd_params, vgpu_dev_t *vgpu_dev)
+{
+    vgpu_dev_t *vgpu_dev_temp = NULL;
+    NV_STATUS ret = NV_ERR_INVALID_STATE;
+
+    down(&vgpu_devices.vgpu_dev_list_lock);
+    list_for_each_entry(vgpu_dev_temp, &vgpu_devices.vgpu_dev_list, next)
+    {
+        if (vgpu_dev_temp->device_state == NV_VGPU_DEV_OPENED)
+        {
+            ret = NV_OK;
+            break;
+        }
+    }
+    up(&vgpu_devices.vgpu_dev_list_lock);
+    return ret;
+}
 `
 
 const sampleVGPUVFIOPciCoreC = `int nv_vfio_pci_get_device_state(struct vfio_device *core_vdev,
@@ -3104,7 +3468,7 @@ func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", ModprobeNvidiaPath, err)
 	}
-	wantLine := `options nvidia_vgpu_vfio default_vgpu_params="0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"`
+	wantLine := `options nvidia_vgpu_vfio default_vgpu_params="0000:03:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"`
 	if !strings.Contains(string(nvConf), wantLine) {
 		t.Fatalf("geforce-sriov-nvidia.conf missing default_vgpu_params line %q:\n%s", wantLine, string(nvConf))
 	}
@@ -3154,8 +3518,8 @@ func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 		t.Fatalf("expected os-free-mem-vmalloc-guard.patch applied to nvidia/os-interface.c before kbuild")
 	}
 	stockVFIO, err := fhBuild.ReadFile(StockModuleBackupPath(fhBuild, "7.0.14-16-pve", "620.70.04", "nvidia-vgpu-vfio"))
-	if err != nil || string(stockVFIO) != "STOCK-VFIO-KO-PAYLOAD" {
-		t.Fatalf("stock nvidia-vgpu-vfio.ko backup = %q (err=%v), want STOCK-VFIO-KO-PAYLOAD", string(stockVFIO), err)
+	if err != nil || string(stockVFIO) != "STOCK-VFIO-KO-BYTES" {
+		t.Fatalf("stock nvidia-vgpu-vfio.ko backup = %q (err=%v), want STOCK-VFIO-KO-BYTES", string(stockVFIO), err)
 	}
 	installedVFIO, err := fhBuild.ReadFile("/lib/modules/7.0.14-16-pve/updates/dkms/nvidia-vgpu-vfio.ko")
 	if err != nil || string(installedVFIO) != "BUILT-PATCHED-VFIO-default_vgpu_params" {
@@ -3167,7 +3531,7 @@ func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 		t.Fatalf("Prepare #2 (rebuild) failed: %v", err)
 	}
 	stockVFIO2, err := fhBuild.ReadFile(StockModuleBackupPath(fhBuild, "7.0.14-16-pve", "620.70.04", "nvidia-vgpu-vfio"))
-	if err != nil || string(stockVFIO2) != "STOCK-VFIO-KO-PAYLOAD" {
+	if err != nil || string(stockVFIO2) != "STOCK-VFIO-KO-BYTES" {
 		t.Fatalf("stock nvidia-vgpu-vfio.ko backup clobbered on rebuild: %q (err=%v)", string(stockVFIO2), err)
 	}
 
@@ -3319,4 +3683,1332 @@ func TestNVLibs_FedoraLib64XorgModulesAndEXDEVFallback(t *testing.T) {
 	if _, err := h.Stat("/usr/lib64/xorg/modules/drivers/nvidia_drv.so"); err == nil {
 		t.Fatalf("expected Fedora Xorg driver removed on rollback")
 	}
+}
+
+func TestEffectiveP2PModeAndSingleGPUR620BuildPlan(t *testing.T) {
+	adaBDF, _ := devices.ParsePF("0000:03:00.0")
+	bwBDF, _ := devices.ParsePF("0000:04:00.0")
+	adaCard := CardInfo{BDF: adaBDF, Device: devices.Entry(0x2803), FBTotalMiB: 8188, BAR1Size: uint64(8) << 30}
+	bwCard := CardInfo{BDF: bwBDF, Device: devices.Entry(0x2d04), FBTotalMiB: 16311, BAR1Size: uint64(16) << 30}
+
+	cases := []struct {
+		name  string
+		major int
+		bdfs  []devices.BDF
+		p2p   string
+		want  string
+	}{
+		{"0gpu-r620-on", 620, nil, config.P2POn, config.P2POff},
+		{"1gpu-r620-off", 620, []devices.BDF{adaBDF}, config.P2POff, config.P2POff},
+		{"1gpu-r620-on", 620, []devices.BDF{adaBDF}, config.P2POn, config.P2POff},
+		{"1gpu-r620-cross", 620, []devices.BDF{adaBDF}, config.P2PCross, config.P2POff},
+		{"1gpu-r580-on", 580, []devices.BDF{adaBDF}, config.P2POn, config.P2POff},
+		{"1gpu-r580-cross", 580, []devices.BDF{adaBDF}, config.P2PCross, config.P2POff},
+		{"1gpu-unknown-major-on", 0, []devices.BDF{adaBDF}, config.P2POn, config.P2POff},
+		{"2gpu-r620-off", 620, []devices.BDF{adaBDF, bwBDF}, config.P2POff, config.P2POff},
+		{"2gpu-r620-on", 620, []devices.BDF{adaBDF, bwBDF}, config.P2POn, config.P2POn},
+		{"2gpu-r620-cross", 620, []devices.BDF{adaBDF, bwBDF}, config.P2PCross, config.P2PCross},
+		{"2gpu-r580-off", 580, []devices.BDF{adaBDF, bwBDF}, config.P2POff, config.P2POff},
+		{"2gpu-r580-on", 580, []devices.BDF{adaBDF, bwBDF}, config.P2POn, config.P2POn},
+		{"2gpu-r580-cross", 580, []devices.BDF{adaBDF, bwBDF}, config.P2PCross, config.P2PCross},
+		{"2gpu-r535-on", 535, []devices.BDF{adaBDF, bwBDF}, config.P2POn, config.P2POff},
+		{"2gpu-r535-cross", 535, []devices.BDF{adaBDF, bwBDF}, config.P2PCross, config.P2PCross},
+		{"2gpu-unknown-major-on", 0, []devices.BDF{adaBDF, bwBDF}, config.P2POn, config.P2POn},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.BDFs = tc.bdfs
+			cfg.P2P = tc.p2p
+			if got := EffectiveP2PMode(tc.major, cfg); got != tc.want {
+				t.Fatalf("EffectiveP2PMode(%d, bdfs=%d, p2p=%q) = %q, want %q",
+					tc.major, len(tc.bdfs), tc.p2p, got, tc.want)
+			}
+		})
+	}
+
+	countP2PRows := func(plan PatchPlan) int {
+		n := 0
+		for _, r := range PlannedPatchSpecRows(plan) {
+			if strings.HasPrefix(r, "p2p-") {
+				n++
+			}
+		}
+		return n
+	}
+
+	countP2POnlyRows := func(plan PatchPlan) int {
+		n := 0
+		for _, r := range PlannedPatchSpecRows(plan) {
+			if strings.HasPrefix(r, "p2p-") && r != "p2p-sriov-gfid" && r != "p2p-vgx-bar1" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1-GPU R620: both p2p=on and p2p=cross resolve to P2P="off" with ZERO P2P-only ELF rows
+	// (p2p-sriov-gfid and p2p-vgx-bar1 are promoted into baseline ConsumerPFBaselineRows).
+	for _, mode := range []string{config.P2POn, config.P2PCross} {
+		cfg1 := config.Default()
+		cfg1.BDFs = []devices.BDF{adaBDF}
+		cfg1.P2P = mode
+		plan1 := BuildPatchPlan(620, []CardInfo{adaCard}, cfg1)
+		if plan1.P2P != config.P2POff {
+			t.Fatalf("BuildPatchPlan(620, 1-GPU, p2p=%s).P2P = %q, want %q", mode, plan1.P2P, config.P2POff)
+		}
+		if n := countP2POnlyRows(plan1); n != 0 {
+			t.Fatalf("BuildPatchPlan(620, 1-GPU, p2p=%s) planned %d P2P-only rows, want 0 (rows=%v)",
+				mode, n, PlannedPatchSpecRows(plan1))
+		}
+		if n := countP2PRows(plan1); n != 2 {
+			t.Fatalf("BuildPatchPlan(620, 1-GPU, p2p=%s) planned %d baseline p2p-* rows, want 2 (p2p-sriov-gfid + p2p-vgx-bar1)", mode, n)
+		}
+	}
+
+	// 2-GPU R620: keeps all 9 (on) / 10 (cross) p2p-* rows intact.
+	cfg2On := config.Default()
+	cfg2On.BDFs = []devices.BDF{adaBDF, bwBDF}
+	cfg2On.P2P = config.P2POn
+	plan2On := BuildPatchPlan(620, []CardInfo{adaCard, bwCard}, cfg2On)
+	if plan2On.P2P != config.P2POn || countP2PRows(plan2On) != 9 {
+		t.Fatalf("BuildPatchPlan(620, 2-GPU, p2p=on) P2P=%q p2pRows=%d, want on/9", plan2On.P2P, countP2PRows(plan2On))
+	}
+
+	cfg2Cross := config.Default()
+	cfg2Cross.BDFs = []devices.BDF{adaBDF, bwBDF}
+	cfg2Cross.P2P = config.P2PCross
+	plan2Cross := BuildPatchPlan(620, []CardInfo{adaCard, bwCard}, cfg2Cross)
+	if plan2Cross.P2P != config.P2PCross || countP2PRows(plan2Cross) != 10 {
+		t.Fatalf("BuildPatchPlan(620, 2-GPU, p2p=cross) P2P=%q p2pRows=%d, want cross/10", plan2Cross.P2P, countP2PRows(plan2Cross))
+	}
+
+	// Upgrading a 1-GPU R620 host whose previous BuildRecord recorded P2P="on"
+	// (0.6.3 bug) must miss fast-path and rebuild cleanly with P2P="off".
+	fh := setupFakeDriverHost(t, "7.0.14-16-pve", "620.70.04", ".ko")
+	cfg1Up := config.Default()
+	cfg1Up.BDFs = []devices.BDF{adaBDF}
+	cfg1Up.P2P = config.P2POn
+	oldPlan := BuildPatchPlan(620, []CardInfo{adaCard}, cfg1Up)
+	oldPlan.P2P = config.P2POn // simulate pre-0.6.4 build record with 9 p2p-* rows
+	koPath := "/lib/modules/7.0.14-16-pve/updates/dkms/nvidia.ko"
+	fh.AddFile(koPath, "OLD-063-1GPU-P2P-KO")
+	fh.AddFile("/lib/modules/7.0.14-16-pve/updates/dkms/nvidia-vgpu-vfio.ko", "OLD-VFIO-KO")
+	oldSHA, _ := sys.FileSHA256(fh, koPath)
+	oldRec := config.BuildRecord{
+		Kernel:              "7.0.14-16-pve",
+		DriverVersion:       "620.70.04",
+		ModuleSHA256:        oldSHA,
+		AdaPlacement:        true,
+		AdaSlot:             true,
+		VFCountCfg:          true,
+		LiveMigration:       true,
+		DCUnlocks:           true,
+		HetShortfall:        true,
+		GrCaps:              true,
+		P2P:                 config.P2POn,
+		PatchSpecHash:       ComputePatchSpecHash(oldPlan),
+		SourcePatchesSHA256: ComputeSourcePatchesHash(cfg1Up, "620.70.04", "", nil),
+		TypeTableRows:       TypeTableRowsForMajor(620),
+	}
+	fh.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(oldRec), 0o644)
+	fh.AddFileBytes(config.DriverBuildPathForKernel("7.0.14-16-pve"), config.FormatBuildRecord(oldRec), 0o644)
+
+	fp := &fakePatcher{}
+	res, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg1Up,
+		Cards:   []CardInfo{adaCard},
+		Patcher: fp,
+	})
+	if err != nil {
+		t.Fatalf("Prepare upgrade on 1-GPU R620: %v", err)
+	}
+	if res.AlreadyPrepared {
+		t.Fatalf("expected 1-GPU R620 host with old BuildRecord.P2P=on to auto-rebuild, but hit fast-path")
+	}
+	if fp.lastPlan.P2P != config.P2POff || res.Record.P2P != config.P2POff {
+		t.Fatalf("rebuilt 1-GPU R620 plan.P2P=%q rec.P2P=%q, want %q", fp.lastPlan.P2P, res.Record.P2P, config.P2POff)
+	}
+	if res.Record.PatchSpecHash == oldRec.PatchSpecHash {
+		t.Fatalf("expected rebuilt PatchSpecHash to differ from old p2p=on PatchSpecHash")
+	}
+
+	// 1-GPU R580: both p2p=on and p2p=cross resolve cleanly to P2P="off" with ZERO p2p-* rows
+	// (single-GPU P2P gate identical to R620), while 2-GPU R580 enables 9 (on) / 10 (cross) rows.
+	fh580 := setupFakeDriverHost(t, "6.8.12-pve", "580.159.01", ".ko")
+	fp580 := &fakePatcher{}
+	res580, err := Prepare(context.Background(), fh580, PrepareOptions{
+		Config:  cfg1Up,
+		Cards:   []CardInfo{adaCard},
+		Patcher: fp580,
+	})
+	if err != nil {
+		t.Fatalf("Prepare 1-GPU R580 default p2p=on: %v", err)
+	}
+	if fp580.lastPlan.P2P != config.P2POff || res580.Record.P2P != config.P2POff {
+		t.Fatalf("Prepare 1-GPU R580 plan.P2P=%q rec.P2P=%q, want off", fp580.lastPlan.P2P, res580.Record.P2P)
+	}
+	cfg1Cross := cfg1Up
+	cfg1Cross.P2P = config.P2PCross
+	res580Cross1, err := Prepare(context.Background(), fh580, PrepareOptions{
+		Config:  cfg1Cross,
+		Cards:   []CardInfo{adaCard},
+		Patcher: fp580,
+	})
+	if err != nil {
+		t.Fatalf("Prepare 1-GPU R580 p2p=cross should gate cleanly to off, got err=%v", err)
+	}
+	if res580Cross1.Record.P2P != config.P2POff {
+		t.Fatalf("Prepare 1-GPU R580 p2p=cross rec.P2P=%q, want off", res580Cross1.Record.P2P)
+	}
+	if plan580On2 := BuildPatchPlan(580, []CardInfo{adaCard, bwCard}, cfg2On); plan580On2.P2P != config.P2POn || countP2PRows(plan580On2) != 9 {
+		t.Fatalf("BuildPatchPlan(580, 2-GPU, p2p=on) P2P=%q p2pRows=%d, want on/9", plan580On2.P2P, countP2PRows(plan580On2))
+	}
+	if plan580Cross2 := BuildPatchPlan(580, []CardInfo{adaCard, bwCard}, cfg2Cross); plan580Cross2.P2P != config.P2PCross || countP2PRows(plan580Cross2) != 10 {
+		t.Fatalf("BuildPatchPlan(580, 2-GPU, p2p=cross) P2P=%q p2pRows=%d, want cross/10", plan580Cross2.P2P, countP2PRows(plan580Cross2))
+	}
+}
+
+func TestR580HagsGFXPWFIGateAndHashInvalidation(t *testing.T) {
+	bwBDF, _ := devices.ParsePF("0000:04:00.0")
+	bwCard := CardInfo{BDF: bwBDF, Device: devices.Entry(0x2d04), FBTotalMiB: 16311}
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{bwBDF}
+
+	// 1. ComputeSourcePatchesHash omits hags-gb20x-gfxp-wfi.patch on R580 (<595)
+	//    and includes it on R620 (>=595).
+	hagsPatch, err := defaultSourcePatchReader("hags-gb20x-gfxp-wfi.patch")
+	if err != nil {
+		t.Fatalf("read embedded hags-gb20x-gfxp-wfi.patch: %v", err)
+	}
+	overrideHags := hagsPatch
+	reader := func(name string) ([]byte, error) {
+		if name == "hags-gb20x-gfxp-wfi.patch" {
+			return overrideHags, nil
+		}
+		return defaultSourcePatchReader(name)
+	}
+
+	h580Base := ComputeSourcePatchesHash(cfg, "580.159.01", "", reader)
+	h620Base := ComputeSourcePatchesHash(cfg, "620.70.04", "", reader)
+	if h580Base == h620Base {
+		t.Fatalf("expected R580 source patch hash to differ from R620 (hags-gb20x-gfxp-wfi gated to >=595), both=%s", h580Base)
+	}
+
+	overrideHags = append(append([]byte(nil), hagsPatch...), []byte("\n/* changed */\n")...)
+	h580After := ComputeSourcePatchesHash(cfg, "580.159.01", "", reader)
+	h620After := ComputeSourcePatchesHash(cfg, "620.70.04", "", reader)
+	if h580After != h580Base {
+		t.Fatalf("R580 ComputeSourcePatchesHash must ignore hags-gb20x-gfxp-wfi.patch changes (before=%s after=%s)", h580Base, h580After)
+	}
+	if h620After == h620Base {
+		t.Fatalf("R620 ComputeSourcePatchesHash must track hags-gb20x-gfxp-wfi.patch changes")
+	}
+
+	// 2. Prepare on R580 skips hags-gb20x-gfxp-wfi.patch (verified via custom reader
+	//    failing if hags-gb20x-gfxp-wfi.patch is ever requested on R580) AND invalidates
+	//    stale 0.6.3 R580 BuildRecords that previously hashed with wantHagsGFXPWFI=true.
+	fh580 := setupFakeDriverHost(t, "6.8.12-pve", "580.159.01", ".ko")
+	koPath := "/lib/modules/6.8.12-pve/updates/dkms/nvidia.ko"
+	fh580.AddFile(koPath, "OLD-063-R580-WITH-WFI-KO")
+	fh580.AddFile("/lib/modules/6.8.12-pve/updates/dkms/nvidia-vgpu-vfio.ko", "OLD-VFIO-KO")
+	oldSHA, _ := sys.FileSHA256(fh580, koPath)
+	plan580 := BuildPatchPlan(580, []CardInfo{bwCard}, cfg)
+	oldR580SrcHash := computeSourcePatchesHashFor(false, false, false, true, true, true, false, false, "", nil)
+	oldRec := config.BuildRecord{
+		Kernel:              "6.8.12-pve",
+		DriverVersion:       "580.159.01",
+		ModuleSHA256:        oldSHA,
+		AdaPlacement:        true,
+		AdaSlot:             true,
+		LiveMigration:       true,
+		DCUnlocks:           true,
+		HetShortfall:        true,
+		GrCaps:              true,
+		P2P:                 config.P2POff,
+		PatchSpecHash:       ComputePatchSpecHash(plan580),
+		SourcePatchesSHA256: oldR580SrcHash,
+		TypeTableRows:       TypeTableRowsForMajor(580),
+	}
+	fh580.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(oldRec), 0o644)
+	fh580.AddFileBytes(config.DriverBuildPathForKernel("6.8.12-pve"), config.FormatBuildRecord(oldRec), 0o644)
+
+	noHagsReader := func(name string) ([]byte, error) {
+		if name == "hags-gb20x-gfxp-wfi.patch" {
+			t.Fatalf("R580 Prepare must NOT read or apply hags-gb20x-gfxp-wfi.patch")
+		}
+		return defaultSourcePatchReader(name)
+	}
+	res580, err := Prepare(context.Background(), fh580, PrepareOptions{
+		Config:            cfg,
+		Cards:             []CardInfo{bwCard},
+		Patcher:           &fakePatcher{},
+		SourcePatchReader: noHagsReader,
+	})
+	if err != nil {
+		t.Fatalf("Prepare R580 upgrade: %v", err)
+	}
+	if res580.AlreadyPrepared {
+		t.Fatalf("expected R580 host with stale 0.6.3 SourcePatchesSHA256 (with hags-gb20x-gfxp-wfi) to rebuild cleanly")
+	}
+	if res580.Record.SourcePatchesSHA256 != h580Base {
+		t.Fatalf("rebuilt R580 SourcePatchesSHA256 = %q, want %q", res580.Record.SourcePatchesSHA256, h580Base)
+	}
+}
+
+func TestPrepare_CRC64XZInvalidatesFastPathAndAutoHeals(t *testing.T) {
+	kver := "7.3.6-200.fc44.x86_64"
+	drvVer := "620.70.04"
+	fh := setupFakeDriverHost(t, kver, drvVer, ".ko.xz")
+
+	adaBDF, _ := devices.ParsePF("0000:03:00.0")
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{adaBDF}
+	cards := []CardInfo{{BDF: adaBDF, Device: devices.Entry(0x2704), FBTotalMiB: 12282}}
+
+	// 1. Initial Prepare builds CRC32-compressed .ko.xz modules.
+	firstRes, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		Patcher: &fakePatcher{},
+	})
+	if err != nil {
+		t.Fatalf("initial Prepare(.ko.xz): %v", err)
+	}
+	if firstRes.AlreadyPrepared {
+		t.Fatalf("expected initial Prepare to build")
+	}
+	installedNV := firstRes.InstalledPath
+	installedVFIO := filepath.Join(filepath.Dir(installedNV), "nvidia-vgpu-vfio.ko.xz")
+	if ok, err := IsInstalledModuleXZCompatible(fh, installedNV); err != nil || !ok {
+		t.Fatalf("initial installed %s must be CRC32 XZ compatible (ok=%t err=%v)", installedNV, ok, err)
+	}
+
+	// 2. With valid CRC32 .ko.xz modules, a second Prepare takes the fast-path.
+	fastRes, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		Patcher: &fakePatcher{},
+	})
+	if err != nil {
+		t.Fatalf("second Prepare(.ko.xz): %v", err)
+	}
+	if !fastRes.AlreadyPrepared {
+		t.Fatalf("expected CRC32 .ko.xz host to take fast-path (AlreadyPrepared=true)")
+	}
+
+	// 3. Simulate an existing 0.6.2/0.6.3 host whose nvidia.ko.xz uses CRC64 (0x04)
+	//    with a matching BuildRecord SHA-256. Prepare must NOT take the fast-path
+	//    and must automatically rebuild with CRC32 without --force or Rebuild.
+	crc64NV := append([]byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x04}, []byte("OLD-CRC64-NV-KO")...)
+	fh.AddFileBytes(installedNV, crc64NV, 0o644)
+	rec := firstRes.Record
+	rec.ModuleSHA256 = sha256Hex(crc64NV)
+	fh.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(rec), 0o644)
+	fh.AddFileBytes(config.DriverBuildPathForKernel(kver), config.FormatBuildRecord(rec), 0o644)
+
+	// ListInstalledKernels must also mark RecordMatches=false for CRC64 .ko.xz.
+	for _, k := range ListInstalledKernels(fh) {
+		if k.Release == kver && k.RecordMatches {
+			t.Fatalf("ListInstalledKernels must mark CRC64 .ko.xz kernel as RecordMatches=false")
+		}
+	}
+
+	healRes, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		Patcher: &fakePatcher{},
+	})
+	if err != nil {
+		t.Fatalf("Prepare auto-heal CRC64 nvidia.ko.xz: %v", err)
+	}
+	if healRes.AlreadyPrepared {
+		t.Fatalf("expected CRC64 nvidia.ko.xz to invalidate buildRecordMatches and trigger rebuild")
+	}
+	if ok, err := IsInstalledModuleXZCompatible(fh, installedNV); err != nil || !ok {
+		t.Fatalf("rebuilt %s must pass IsInstalledModuleXZCompatible (ok=%t err=%v)", installedNV, ok, err)
+	}
+
+	// 4. Companion CRC64 .ko.xz (nvidia-vgpu-vfio.ko.xz) must ALSO invalidate fast-path.
+	crc64VFIO := append([]byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x04}, []byte("OLD-CRC64-VFIO-KO")...)
+	fh.AddFileBytes(installedVFIO, crc64VFIO, 0o644)
+	healCompRes, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		Patcher: &fakePatcher{},
+	})
+	if err != nil {
+		t.Fatalf("Prepare auto-heal CRC64 companion .ko.xz: %v", err)
+	}
+	if healCompRes.AlreadyPrepared {
+		t.Fatalf("expected CRC64 companion nvidia-vgpu-vfio.ko.xz to invalidate buildRecordMatches")
+	}
+	if ok, err := IsInstalledModuleXZCompatible(fh, installedVFIO); err != nil || !ok {
+		t.Fatalf("rebuilt companion %s must pass IsInstalledModuleXZCompatible (ok=%t err=%v)", installedVFIO, ok, err)
+	}
+}
+
+func TestUnraidHeaderlessFastPathOptionalSymversAndNoDKMS(t *testing.T) {
+	kver := "6.12.24-Unraid"
+	driverVer := "580.159.01"
+	pf, _ := devices.ParsePF("0000:01:00.0")
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{pf}
+	cards := []CardInfo{{BDF: pf, Device: devices.Entry(0x2783)}}
+
+	// 1. HeaderPackageName for -Unraid mentions unraid build.
+	if pkg := HeaderPackageName(kver); !strings.Contains(pkg, "unraid build") {
+		t.Fatalf("HeaderPackageName(%q) = %q, want unraid build guidance", kver, pkg)
+	}
+
+	// 2. Build with KDir without Module.symvers -> ABICheck receives empty symversPath!
+	fh := setupFakeDriverHost(t, kver, driverVer, ".ko")
+	delete(fh.Dirs, "/run/systemd/system")
+	fh.AddFile("/etc/unraid-version", "version=\"7.1.4\"\n")
+	_ = fh.MkdirAll("/boot/config", 0o755)
+	_ = fh.Remove("/lib/modules/" + kver + "/build/Makefile")
+	_ = fh.Remove("/lib/modules/" + kver + "/build/Module.symvers")
+	fh.AddFile("/ext/kdir/Makefile", "all:\n")
+
+	fp := &fakePatcher{}
+	res, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		KDir:    "/ext/kdir",
+		Patcher: fp,
+	})
+	if err != nil {
+		t.Fatalf("Prepare with external KDir (no Module.symvers) failed: %v", err)
+	}
+	if fp.abiCalls != 1 || fp.lastABISymvers != "" {
+		t.Fatalf("expected ABICheck called once with empty symversPath when Module.symvers absent, got calls=%d symvers=%q",
+			fp.abiCalls, fp.lastABISymvers)
+	}
+	if res.AlreadyPrepared {
+		t.Fatalf("expected full build on first Prepare")
+	}
+
+	// Verify Unraid SyncModprobe mirrored all three conf files to /boot/config/modprobe.d/.
+	for _, base := range []string{"geforce-sriov-nvidia.conf", "geforce-sriov-registry.conf", "geforce-sriov-autoload.conf"} {
+		if _, err := fh.Stat("/boot/config/modprobe.d/" + base); err != nil {
+			t.Fatalf("expected mirrored /boot/config/modprobe.d/%s: %v", base, err)
+		}
+	}
+
+	// 3. Headerless fast-path: remove /ext/kdir AND /usr/src/nvidia-* -> Prepare MUST succeed via fast-path!
+	_ = fh.RemoveAll("/ext/kdir")
+	_ = fh.RemoveAll("/usr/src/nvidia-" + driverVer)
+	fastRes, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		Patcher: &fakePatcher{},
+	})
+	if err != nil {
+		t.Fatalf("headerless fast-path Prepare failed: %v", err)
+	}
+	if !fastRes.AlreadyPrepared {
+		t.Fatalf("expected AlreadyPrepared=true on headerless Unraid fast-path")
+	}
+
+	// Even on headerless fast-path, loaded nouveau must STILL be refused!
+	fh.AddFile("/proc/modules", "nouveau 100 1 - Live 0x0\n")
+	if _, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		Patcher: &fakePatcher{},
+	}); err == nil || !strings.Contains(err.Error(), "nouveau") {
+		t.Fatalf("expected nouveau refusal on headerless host, got %v", err)
+	}
+
+	// 4. NVIDIA .run omits --dkms when dkms is not in LookPath, and passes --kernel-source-path when KDir set.
+	fh2 := sys.NewFakeHost()
+	fh2.Kernel = kver
+	fh2.AddFile("/ext/kdir/Makefile", "all:\n")
+	fh2.AddFile("/proc/modules", "ext4 100 1 - Live 0x0\n")
+	fh2.AddFile("/tmp/host.run", "#!/bin/sh\n")
+	var capturedArgs []string
+	fh2.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+		if name == "sh" && len(args) > 0 && args[0] == "/tmp/host.run" {
+			capturedArgs = append([]string(nil), args...)
+			// Simulate installer unpacking source & plugin.
+			srcBase := "/usr/src/nvidia-" + driverVer
+			fh2.AddFile(srcBase+"/Makefile", "modules:\n")
+			fh2.AddFile(srcBase+"/Kbuild", "obj-m := nvidia.o\n")
+			fh2.AddFile(srcBase+"/nvidia/nv-kernel.o_binary", "STOCK")
+			fh2.AddFile(srcBase+"/nvidia/nv.c", sampleNVC)
+			fh2.AddFile(srcBase+"/nvidia/nv-pci.c", sampleNVPciC)
+			fh2.AddFile(srcBase+"/nvidia/os-interface.c", sampleOSInterfaceC)
+			fh2.AddFile(srcBase+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
+			fh2.AddFile(srcBase+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+			fh2.AddFile(srcBase+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+			fh2.AddFile(srcBase+"/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
+			fh2.AddFile("/usr/lib64/libnvidia-vgpu.so."+driverVer, "PLUGIN")
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		if name == "make" {
+			// Populate fake built modules in scratch dir.
+			scratch := "/var/lib/geforce-sriov/build/" + kver + ".work"
+			fh2.AddFile(scratch+"/nvidia.ko", "BUILT_NV")
+			fh2.AddFile(scratch+"/nvidia-vgpu-vfio.ko", "BUILT_VFIO")
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		return sys.ExecResult{ExitCode: 0}, nil
+	}
+	if _, err := Prepare(context.Background(), fh2, PrepareOptions{
+		Config:        cfg,
+		Cards:         cards,
+		KDir:          "/ext/kdir",
+		DriverVersion: driverVer,
+		HostRunPath:   "/tmp/host.run",
+		Patcher:       &fakePatcher{},
+	}); err != nil {
+		t.Fatalf("Prepare with HostRunPath and no dkms failed: %v", err)
+	}
+	joined := strings.Join(capturedArgs, " ")
+	if strings.Contains(joined, "--dkms") {
+		t.Fatalf("expected --dkms omitted when dkms absent from PATH, got args: %v", capturedArgs)
+	}
+	if !strings.Contains(joined, "--kernel-source-path=/ext/kdir") {
+		t.Fatalf("expected --kernel-source-path=/ext/kdir when KDir set, got args: %v", capturedArgs)
+	}
+
+	// 5. Unraid SyncModprobe conflict scan on /boot/config/modprobe.d/ and mirror removal.
+	fh3 := sys.NewFakeHost()
+	delete(fh3.Dirs, "/run/systemd/system")
+	fh3.AddFile("/etc/unraid-version", "version=\"7.1.4\"\n")
+	fh3.AddFile("/boot/config/modprobe.d/custom-gsp.conf", "options nvidia NVreg_EnableGpuFirmware=1\n")
+	mpRes, err := SyncModprobe(fh3, cfg)
+	if err != nil {
+		t.Fatalf("SyncModprobe Unraid: %v", err)
+	}
+	sawGSPWarn := false
+	for _, w := range mpRes.Warnings {
+		if strings.Contains(w, "custom-gsp.conf") && strings.Contains(w, "NVreg_EnableGpuFirmware=1") {
+			sawGSPWarn = true
+		}
+	}
+	if !sawGSPWarn {
+		t.Fatalf("expected conflict warning from /boot/config/modprobe.d/custom-gsp.conf, got %v", mpRes.Warnings)
+	}
+	// Empty BDFs removes geforce-sriov-autoload.conf from BOTH /etc/modprobe.d and /boot/config/modprobe.d!
+	cfgEmpty := config.Default()
+	if _, err := SyncModprobe(fh3, cfgEmpty); err != nil {
+		t.Fatalf("SyncModprobe empty BDFs: %v", err)
+	}
+	if _, err := fh3.Stat("/boot/config/modprobe.d/geforce-sriov-autoload.conf"); err == nil {
+		t.Fatalf("expected mirrored autoload.conf removed when zero GPUs selected")
+	}
+}
+
+func TestFindInstalledModuleSearchesVideoDirAndOfflineInstallFlags(t *testing.T) {
+	kver := "7.0.14-16-pve"
+	driverVer := "580.196.09"
+
+	// P1-2: FindInstalledModule locates non-DKMS modules installed into /lib/modules/<kver>/video/.
+	fh := sys.NewFakeHost()
+	fh.AddFile("/lib/modules/"+kver+"/video/nvidia.ko", "STOCK_VIDEO_KO")
+	gotPath, gotExt := FindInstalledModule(fh, kver, "nvidia")
+	wantPath := "/lib/modules/" + kver + "/video/nvidia.ko"
+	if gotPath != wantPath || gotExt != ".ko" {
+		t.Fatalf("FindInstalledModule(video) = (%q, %q), want (%q, %q)", gotPath, gotExt, wantPath, ".ko")
+	}
+
+	// P0-3 & P0-5: Offline Unraid/container Prepare with host nvidia loaded uses
+	// --extract-only + --no-kernel-modules + --allow-installation-with-running-driver + lib64.
+	fh2 := sys.NewFakeHost()
+	delete(fh2.Dirs, "/run/systemd/system")
+	fh2.Kernel = kver
+	fh2.AddFile("/ext/kdir/Makefile", "all:\n")
+	fh2.AddFile("/proc/modules", "nvidia_vgpu_vfio 151552 4 - Live 0x0\nnvidia 95064064 2 - Live 0x0\n")
+	fh2.AddFile("/tmp/host.run", "#!/bin/sh\n")
+
+	var extractArgs []string
+	var installerArgs []string
+	fh2.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+		if name == "sh" && len(args) >= 4 && args[0] == "/tmp/host.run" && args[1] == "--extract-only" {
+			extractArgs = append([]string(nil), args...)
+			targetDir := args[3]
+			fh2.AddFile(targetDir+"/nvidia-installer", "#!/bin/sh\n")
+			fh2.AddFile(targetDir+"/kernel/Makefile", "modules:\n")
+			fh2.AddFile(targetDir+"/kernel/Kbuild", "obj-m := nvidia.o\n")
+			fh2.AddFile(targetDir+"/kernel/nvidia/nv-kernel.o_binary", "STOCK")
+			fh2.AddFile(targetDir+"/kernel/nvidia/nv.c", sampleNVC)
+			fh2.AddFile(targetDir+"/kernel/nvidia/nv-pci.c", sampleNVPciC)
+			fh2.AddFile(targetDir+"/kernel/nvidia/os-interface.c", sampleOSInterfaceC)
+			fh2.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
+			fh2.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+			fh2.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+			fh2.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		if strings.HasSuffix(name, "/nvidia-installer") {
+			installerArgs = append([]string(nil), args...)
+			fh2.AddFile("/usr/lib64/libnvidia-vgpu.so."+driverVer, "PLUGIN")
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		if name == "make" {
+			scratch := "/var/lib/geforce-sriov/build/" + kver + ".work"
+			fh2.AddFile(scratch+"/nvidia.ko", "BUILT_NV")
+			fh2.AddFile(scratch+"/nvidia-vgpu-vfio.ko", "BUILT_VFIO")
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		return sys.ExecResult{ExitCode: 0}, nil
+	}
+
+	pf, _ := devices.ParsePF("0000:01:00.0")
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{pf}
+	cards := []CardInfo{{BDF: pf, Device: devices.Entry(0x2783)}}
+
+	if _, err := Prepare(context.Background(), fh2, PrepareOptions{
+		Config:               cfg,
+		Cards:                cards,
+		Kernel:               kver,
+		KDir:                 "/ext/kdir",
+		DriverVersion:        driverVer,
+		HostRunPath:          "/tmp/host.run",
+		Patcher:              &fakePatcher{},
+		Rebuild:              true,
+		SkipActiveVFCheck:    true,
+		LibDir64:             true,
+		SkipStockModuleBuild: true,
+	}); err != nil {
+		t.Fatalf("Prepare(offline with nvidia loaded) failed: %v", err)
+	}
+	if len(extractArgs) == 0 {
+		t.Fatalf("expected --extract-only invocation")
+	}
+	joinedInst := strings.Join(installerArgs, " ")
+	for _, want := range []string{
+		"--silent",
+		"--no-kernel-modules",
+		"--allow-installation-with-running-driver",
+		"--utility-libdir=lib64",
+		"--opengl-libdir=lib64",
+		"--no-systemd",
+		"--skip-depmod",
+		"--no-rebuild-initramfs",
+	} {
+		if !strings.Contains(joinedInst, want) {
+			t.Fatalf("nvidia-installer missing %q in args: %v", want, installerArgs)
+		}
+	}
+}
+
+func TestHasLoadedNvidiaModules(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"missing", "", false},
+		{"other_only", "ext4 100 1 - Live 0x0\nvfio_pci 65536 0 - Live 0x0\n", false},
+		{"nvidiafb_not_proprietary", "nvidiafb 65536 0 - Live 0x0\n", false},
+		{"nvidia_core", "ext4 100 1 - Live 0x0\nnvidia 95064064 0 - Live 0x0\n", true},
+		{"nvidia_vgpu_vfio_only", "nvidia_vgpu_vfio 151552 0 - Live 0x0\n", true},
+		{"nvidia_uvm", "nvidia_uvm 12345 0 - Live 0x0\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := sys.NewFakeHost()
+			if tc.content != "" {
+				fh.AddFile("/proc/modules", tc.content)
+			}
+			if got := HasLoadedNvidiaModules(fh); got != tc.want {
+				t.Fatalf("HasLoadedNvidiaModules() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrepareLiveDriverSwitchZeroRmmod(t *testing.T) {
+	const (
+		kver     = "6.8.12-4-pve"
+		oldVer   = "620.70.04"
+		newVer   = "580.196.09"
+		hostRun  = "/var/lib/geforce-sriov/nvidia/NVIDIA-Linux-x86_64-580.196.09-vgpu-kvm.run"
+		dkmsTmpl = "PACKAGE_NAME=\"nvidia\"\nPACKAGE_VERSION=\"__VERSION_STRING\"\nAUTOINSTALL=\"yes\"\nMAKE[0]=\"'make' -j__JOBS NV_EXCLUDE_BUILD_MODULES='__EXCLUDE_MODULES' KERNEL_UNAME=${kernelver} modules\"\n# The list of kernel modules will be generated by nvidia-installer at runtime.\n__DKMS_MODULES\n"
+	)
+
+	newLoadedHost := func(withSystemd, dkmsAlreadyAdded bool) *sys.FakeHost {
+		fh := sys.NewFakeHost()
+		fh.Kernel = kver
+		if withSystemd {
+			_ = fh.MkdirAll("/run/systemd/system", 0o755)
+		} else {
+			_ = fh.RemoveAll("/run/systemd/system")
+		}
+		fh.LookPaths["dkms"] = "/usr/sbin/dkms"
+		fh.AddFile("/lib/modules/"+kver+"/build/Makefile", "all:\n")
+		fh.AddFile("/lib/modules/"+kver+"/build/Module.symvers", "")
+		fh.AddFile("/proc/modules", "nvidia_vgpu_vfio 151552 0 - Live 0x0\nnvidia 95064064 1 nvidia_vgpu_vfio, Live 0x0\n")
+		fh.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_numvfs", "0\n")
+		// Previous active driver 620.70.04 + stale partial /usr/src/nvidia-580.196.09.
+		fh.AddFile("/usr/src/nvidia-"+oldVer+"/Makefile", "modules:\n")
+		fh.AddFile("/usr/src/nvidia-"+oldVer+"/Kbuild", "obj-m := nvidia.o\n")
+		fh.AddFile("/usr/src/nvidia-"+oldVer+"/nvidia/nv-kernel.o_binary", "OLD620")
+		fh.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+oldVer, "OLD_PLUGIN")
+		fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+oldVer)
+		fh.AddFile("/usr/src/nvidia-"+newVer+"/stale.txt", "STALE_LEFT_OVER")
+		if dkmsAlreadyAdded {
+			_ = fh.MkdirAll("/var/lib/dkms/nvidia/"+newVer, 0o755)
+		}
+		return fh
+	}
+
+	pf, _ := devices.ParsePF("0000:03:00.0")
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{pf}
+	cards := []CardInfo{{BDF: pf, Device: devices.Entry(0x2783)}}
+
+	t.Run("systemd_host_live_switch_zero_rmmod_and_dkms_add", func(t *testing.T) {
+		fh := newLoadedHost(true, false)
+		var extractArgs []string
+		var installerArgs []string
+		var dkmsCalls [][]string
+		var sawBareRun, sawRmmod, sawModprobe bool
+
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			switch {
+			case name == "rmmod" || name == "modprobe":
+				if name == "rmmod" {
+					sawRmmod = true
+				} else {
+					sawModprobe = true
+				}
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "sh" && len(args) > 0 && args[0] == hostRun:
+				if len(args) >= 4 && args[1] == "--extract-only" && args[2] == "--target" {
+					extractArgs = append([]string(nil), args...)
+					targetDir := args[3]
+					fh.AddFile(targetDir+"/nvidia-installer", "#!/bin/sh\n")
+					fh.AddFile(targetDir+"/kernel/Makefile", "modules:\n")
+					fh.AddFile(targetDir+"/kernel/Kbuild", "obj-m := nvidia.o\n")
+					fh.AddFile(targetDir+"/kernel/dkms.conf", dkmsTmpl)
+					fh.AddFile(targetDir+"/kernel/nvidia/nv-kernel.o_binary", "STOCK580")
+					fh.AddFile(targetDir+"/kernel/nvidia/nv.c", sampleNVC)
+					fh.AddFile(targetDir+"/kernel/nvidia/nv-pci.c", sampleNVPciC)
+					fh.AddFile(targetDir+"/kernel/nvidia/os-interface.c", sampleOSInterfaceC)
+					fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
+					fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+					fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+					fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
+					return sys.ExecResult{ExitCode: 0}, nil
+				}
+				sawBareRun = true
+				return sys.ExecResult{ExitCode: 1, Stderr: "unexpected bare .run invocation"}, nil
+			case strings.HasSuffix(name, "/nvidia-installer"):
+				installerArgs = append([]string(nil), args...)
+				fh.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+newVer, "PLUGIN580")
+				fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+newVer)
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "dkms":
+				dkmsCalls = append(dkmsCalls, append([]string(nil), args...))
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "make":
+				scratch := "/var/lib/geforce-sriov/build/" + kver + ".work"
+				fh.AddFile(scratch+"/nvidia.ko", "BUILT_NV_580")
+				fh.AddFile(scratch+"/nvidia-vgpu-vfio.ko", "BUILT_VFIO_580")
+				return sys.ExecResult{ExitCode: 0}, nil
+			default:
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+		}
+
+		res, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err != nil {
+			t.Fatalf("Prepare(live switch with nvidia loaded) failed: %v", err)
+		}
+		if res.DriverVersion != newVer || res.AlreadyPrepared {
+			t.Fatalf("unexpected PrepareResult: %+v", res)
+		}
+		if sawBareRun {
+			t.Fatalf("must NEVER invoke bare .run --dkms installer when nvidia module is loaded")
+		}
+		if sawRmmod || sawModprobe {
+			t.Fatalf("must NEVER invoke rmmod (%v) or modprobe (%v) during live driver switch", sawRmmod, sawModprobe)
+		}
+		if len(extractArgs) == 0 {
+			t.Fatalf("expected --extract-only invocation")
+		}
+		joinedInst := strings.Join(installerArgs, " ")
+		for _, want := range []string{
+			"--silent",
+			"--no-kernel-modules",
+			"--allow-installation-with-running-driver",
+			"--no-x-check",
+			"--no-nouveau-check",
+			"--no-distro-scripts",
+			"--skip-module-unload",
+			"--skip-module-load",
+			"--skip-depmod",
+			"--no-rebuild-initramfs",
+		} {
+			if !strings.Contains(joinedInst, want) {
+				t.Fatalf("nvidia-installer missing %q in args: %v", want, installerArgs)
+			}
+		}
+		if strings.Contains(joinedInst, "--no-systemd") {
+			t.Fatalf("systemd host must NOT pass --no-systemd to nvidia-installer: %v", installerArgs)
+		}
+		if strings.Contains(joinedInst, "--dkms") {
+			t.Fatalf("nvidia-installer must NOT receive --dkms on zero-rmmod path: %v", installerArgs)
+		}
+
+		// Stale file removed and new /usr/src/nvidia-<ver> staged with rendered dkms.conf.
+		if _, err := fh.Stat("/usr/src/nvidia-" + newVer + "/stale.txt"); err == nil {
+			t.Fatalf("stale file under /usr/src/nvidia-%s was not removed before staging", newVer)
+		}
+		dkmsConf, err := fh.ReadFile("/usr/src/nvidia-" + newVer + "/dkms.conf")
+		if err != nil {
+			t.Fatalf("staged dkms.conf missing: %v", err)
+		}
+		dkmsStr := string(dkmsConf)
+		for _, want := range []string{
+			`PACKAGE_VERSION="` + newVer + `"`,
+			`BUILT_MODULE_NAME[0]="nvidia"`,
+			`DEST_MODULE_LOCATION[0]="/kernel/drivers/video"`,
+			`BUILT_MODULE_NAME[1]="nvidia-vgpu-vfio"`,
+			`DEST_MODULE_LOCATION[1]="/kernel/drivers/video"`,
+		} {
+			if !strings.Contains(dkmsStr, want) {
+				t.Fatalf("rendered dkms.conf missing %q:\n%s", want, dkmsStr)
+			}
+		}
+		for _, forbid := range []string{"__VERSION_STRING", "__JOBS", "__EXCLUDE_MODULES", "__DKMS_MODULES"} {
+			if strings.Contains(dkmsStr, forbid) {
+				t.Fatalf("rendered dkms.conf still contains placeholder %q:\n%s", forbid, dkmsStr)
+			}
+		}
+
+		// Exactly one dkms call: `dkms add -m nvidia -v <newVer>` (never build/install).
+		if len(dkmsCalls) != 1 || strings.Join(dkmsCalls[0], " ") != "add -m nvidia -v "+newVer {
+			t.Fatalf("unexpected dkms calls: %v, want [[add -m nvidia -v %s]]", dkmsCalls, newVer)
+		}
+	})
+
+	t.Run("skips_dkms_add_when_already_registered_and_passes_no_systemd_on_non_systemd_host", func(t *testing.T) {
+		fh := newLoadedHost(false, true)
+		var installerArgs []string
+		var dkmsCalls [][]string
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			switch {
+			case name == "sh" && len(args) >= 4 && args[1] == "--extract-only" && args[2] == "--target":
+				targetDir := args[3]
+				fh.AddFile(targetDir+"/nvidia-installer", "#!/bin/sh\n")
+				fh.AddFile(targetDir+"/kernel/Makefile", "modules:\n")
+				fh.AddFile(targetDir+"/kernel/Kbuild", "obj-m := nvidia.o\n")
+				fh.AddFile(targetDir+"/kernel/dkms.conf", dkmsTmpl)
+				fh.AddFile(targetDir+"/kernel/nvidia/nv-kernel.o_binary", "STOCK580")
+				fh.AddFile(targetDir+"/kernel/nvidia/nv.c", sampleNVC)
+				fh.AddFile(targetDir+"/kernel/nvidia/nv-pci.c", sampleNVPciC)
+				fh.AddFile(targetDir+"/kernel/nvidia/os-interface.c", sampleOSInterfaceC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
+				return sys.ExecResult{ExitCode: 0}, nil
+			case strings.HasSuffix(name, "/nvidia-installer"):
+				installerArgs = append([]string(nil), args...)
+				fh.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+newVer, "PLUGIN580")
+				fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+newVer)
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "dkms":
+				dkmsCalls = append(dkmsCalls, append([]string(nil), args...))
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "make":
+				scratch := "/var/lib/geforce-sriov/build/" + kver + ".work"
+				fh.AddFile(scratch+"/nvidia.ko", "BUILT_NV_580")
+				fh.AddFile(scratch+"/nvidia-vgpu-vfio.ko", "BUILT_VFIO_580")
+				return sys.ExecResult{ExitCode: 0}, nil
+			default:
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+		}
+
+		if _, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		}); err != nil {
+			t.Fatalf("Prepare(non-systemd with nvidia loaded) failed: %v", err)
+		}
+		if !strings.Contains(strings.Join(installerArgs, " "), "--no-systemd") {
+			t.Fatalf("non-systemd host must pass --no-systemd to nvidia-installer: %v", installerArgs)
+		}
+		if len(dkmsCalls) != 0 {
+			t.Fatalf("expected dkms add skipped when /var/lib/dkms/nvidia/%s exists, got %v", newVer, dkmsCalls)
+		}
+	})
+
+	t.Run("active_vfs_still_refused_even_when_nvidia_loaded", func(t *testing.T) {
+		fh := newLoadedHost(true, false)
+		fh.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_numvfs", "4\n")
+		var ranAny bool
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			if name == "sh" || strings.HasSuffix(name, "/nvidia-installer") {
+				ranAny = true
+			}
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		_, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "active VF") {
+			t.Fatalf("expected active-VF refusal when sriov_numvfs=4, got: %v", err)
+		}
+		if ranAny {
+			t.Fatalf("must not invoke installer when active VFs are present")
+		}
+	})
+}
+
+func TestPrepareLiveBugC_IdleVFsSafeUpgradeVsInUseVFsRefused(t *testing.T) {
+	const (
+		kver     = "6.17.13-2-pve"
+		oldVer   = "580.196.09"
+		newVer   = "620.70.04"
+		hostRun  = "/var/lib/geforce-sriov/nvidia/NVIDIA-Linux-x86_64-620.70.04-vgpu-kvm.run"
+		dkmsTmpl = "PACKAGE_NAME=\"nvidia\"\nPACKAGE_VERSION=\"__VERSION_STRING\"\nAUTOINSTALL=\"yes\"\nMAKE[0]=\"'make' -j__JOBS NV_EXCLUDE_BUILD_MODULES='__EXCLUDE_MODULES' KERNEL_UNAME=${kernelver} modules\"\n__DKMS_MODULES\n"
+	)
+
+	pf, _ := devices.ParsePF("0000:03:00.0")
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{pf}
+	cards := []CardInfo{{BDF: pf, Device: devices.Entry(0x2783)}}
+
+	newHostWithVFs := func(vfDrivers []string, withNvidiaLoaded bool) *sys.FakeHost {
+		fh := sys.NewFakeHost()
+		fh.Kernel = kver
+		_ = fh.MkdirAll("/run/systemd/system", 0o755)
+		_ = fh.MkdirAll("/usr/lib/systemd/system", 0o755)
+		fh.LookPaths["dkms"] = "/usr/sbin/dkms"
+		fh.LookPaths["nvidia-uninstall"] = "/usr/bin/nvidia-uninstall"
+		fh.AddFile("/lib/modules/"+kver+"/build/Makefile", "all:\n")
+		fh.AddFile("/lib/modules/"+kver+"/build/Module.symvers", "")
+		if withNvidiaLoaded {
+			fh.AddFile("/proc/modules", "nvidia_vgpu_vfio 151552 0 - Live 0x0\nnvidia 95064064 1 nvidia_vgpu_vfio, Live 0x0\n")
+		}
+		fh.AddFile("/usr/src/nvidia-"+oldVer+"/Makefile", "modules:\n")
+		fh.AddFile("/usr/src/nvidia-"+oldVer+"/Kbuild", "obj-m := nvidia.o\n")
+		fh.AddFile("/usr/src/nvidia-"+oldVer+"/nvidia/nv-kernel.o_binary", "OLD580")
+		fh.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+oldVer, "OLD_PLUGIN")
+		fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+oldVer)
+		fh.AddFile("/usr/bin/nvidia-uninstall", "#!/bin/sh\n")
+		fh.AddFile("/var/lib/nvidia/log", "nvidia-installer\n1.0-58019609 (580.196.09)\n")
+
+		pfDir := "/sys/bus/pci/devices/0000:03:00.0"
+		fh.AddFile(pfDir+"/sriov_numvfs", fmt.Sprintf("%d\n", len(vfDrivers)))
+		for i, drv := range vfDrivers {
+			vfBDF := fmt.Sprintf("0000:03:00.%d", 4+i)
+			fh.AddSymlink(fmt.Sprintf("%s/virtfn%d", pfDir, i), "../"+vfBDF)
+			_ = fh.MkdirAll("/sys/bus/pci/devices/"+vfBDF, 0o755)
+			if drv != "" {
+				fh.AddSymlink("/sys/bus/pci/devices/"+vfBDF+"/driver", "../../../../bus/pci/drivers/"+drv)
+			}
+		}
+		return fh
+	}
+
+	t.Run("vfio_pci_bound_vf_refused", func(t *testing.T) {
+		fh := newHostWithVFs([]string{"nvidia", "vfio-pci", "nvidia", "nvidia"}, true)
+		var ranAny bool
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			if name == "sh" || strings.Contains(name, "nvidia-installer") || strings.Contains(name, "nvidia-uninstall") {
+				ranAny = true
+			}
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		_, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "0000:03:00.5") || !strings.Contains(err.Error(), "vfio-pci") || !strings.Contains(err.Error(), "shut down VMs using vGPUs first") {
+			t.Fatalf("expected vfio-pci in-use VF refusal naming 0000:03:00.5, got: %v", err)
+		}
+		if ranAny {
+			t.Fatalf("must not run nvidia-uninstall or installer while a VF is bound to vfio-pci")
+		}
+	})
+
+	t.Run("active_mdev_on_vf_refused", func(t *testing.T) {
+		fh := newHostWithVFs([]string{"nvidia", "nvidia"}, true)
+		fh.AddFile("/sys/bus/pci/devices/0000:03:00.4/mdev_supported_types/nvidia-1521/devices/11111111-2222-3333-4444-555555555555/name", "vgpu\n")
+		_, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "0000:03:00.4") || !strings.Contains(err.Error(), "active mdev") {
+			t.Fatalf("expected active mdev refusal naming 0000:03:00.4, got: %v", err)
+		}
+	})
+
+	t.Run("running_qemu_holding_vf_refused", func(t *testing.T) {
+		fh := newHostWithVFs([]string{"nvidia", "nvidia"}, true)
+		fh.AddFile("/proc/4321/cmdline", "/usr/bin/qemu-system-x86_64\x00-device\x00vfio-pci,host=03:00.5\x00")
+		_, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "0000:03:00.5") || !strings.Contains(err.Error(), "hypervisor process pid 4321") {
+			t.Fatalf("expected QEMU hypervisor refusal naming 0000:03:00.5, got: %v", err)
+		}
+	})
+
+	t.Run("idle_sriov_vfs_upgrade_succeeds_zero_rmmod_zero_sriov_manage", func(t *testing.T) {
+		fh := newHostWithVFs([]string{"nvidia", "nvidia", "nvidia", "nvidia"}, true)
+		var callOrder []string
+		var uninstallArgs []string
+		var installerArgs []string
+		var systemctlCalls [][]string
+		var sawForbidden bool
+
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			joined := name + " " + strings.Join(args, " ")
+			if name == "rmmod" || name == "modprobe" || strings.Contains(joined, "sriov-manage") ||
+				strings.Contains(joined, "pre-uninstall") || strings.Contains(joined, "post-install") {
+				sawForbidden = true
+				return sys.ExecResult{ExitCode: 1, Stderr: "forbidden command: " + joined}, nil
+			}
+			switch {
+			case strings.HasSuffix(name, "/nvidia-uninstall") || name == "nvidia-uninstall":
+				callOrder = append(callOrder, "nvidia-uninstall")
+				uninstallArgs = append([]string(nil), args...)
+				// Real nvidia-uninstall removes /var/lib/nvidia/log and /usr/bin/nvidia-uninstall.
+				_ = fh.RemoveAll("/var/lib/nvidia")
+				_ = fh.Remove("/usr/bin/nvidia-uninstall")
+				delete(fh.LookPaths, "nvidia-uninstall")
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "sh" && len(args) >= 4 && args[0] == hostRun && args[1] == "--extract-only" && args[2] == "--target":
+				callOrder = append(callOrder, "extract")
+				targetDir := args[3]
+				fh.AddFile(targetDir+"/nvidia-installer", "#!/bin/sh\n")
+				fh.AddFile(targetDir+"/kernel/Makefile", "modules:\n")
+				fh.AddFile(targetDir+"/kernel/Kbuild", "obj-m := nvidia.o\n")
+				fh.AddFile(targetDir+"/kernel/dkms.conf", dkmsTmpl)
+				fh.AddFile(targetDir+"/kernel/nvidia/nv-kernel.o_binary", "STOCK620")
+				fh.AddFile(targetDir+"/kernel/nvidia/nv.c", sampleNVC)
+				fh.AddFile(targetDir+"/kernel/nvidia/nv-pci.c", sampleNVPciC)
+				fh.AddFile(targetDir+"/kernel/nvidia/os-interface.c", sampleOSInterfaceC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
+				return sys.ExecResult{ExitCode: 0}, nil
+			case strings.HasSuffix(name, "/nvidia-installer"):
+				callOrder = append(callOrder, "nvidia-installer")
+				installerArgs = append([]string(nil), args...)
+				fh.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+newVer, "PLUGIN620")
+				fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+newVer)
+				fh.AddFile("/usr/lib/nvidia/systemd/nvidia-vgpud.service", "[Unit]\nDescription=vgpud 620\n")
+				fh.AddFile("/usr/lib/nvidia/systemd/nvidia-vgpu-mgr.service", "[Unit]\nDescription=vgpu-mgr 620\n")
+				fh.AddFile("/usr/lib/nvidia/systemd/nvidia-xid-logd.service", "[Unit]\nDescription=xid-logd 620\n")
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "systemctl":
+				if len(args) > 0 && (args[0] == "stop" || args[0] == "start" || args[0] == "restart") {
+					sawForbidden = true
+					return sys.ExecResult{ExitCode: 1, Stderr: "must not stop/start daemons during live upgrade"}, nil
+				}
+				systemctlCalls = append(systemctlCalls, append([]string(nil), args...))
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "make":
+				scratch := "/var/lib/geforce-sriov/build/" + kver + ".work"
+				fh.AddFile(scratch+"/nvidia.ko", "BUILT_NV_620")
+				fh.AddFile(scratch+"/nvidia-vgpu-vfio.ko", "BUILT_VFIO_620")
+				return sys.ExecResult{ExitCode: 0}, nil
+			default:
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+		}
+
+		res, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err != nil {
+			t.Fatalf("Prepare(idle SR-IOV VFs upgrade) failed: %v", err)
+		}
+		if res.DriverVersion != newVer || res.AlreadyPrepared {
+			t.Fatalf("unexpected PrepareResult: %+v", res)
+		}
+		if sawForbidden {
+			t.Fatalf("forbidden rmmod/modprobe/sriov-manage/script/daemon-stop executed during idle-VF upgrade")
+		}
+		// Must run safe nvidia-uninstall BEFORE extracting and running new nvidia-installer.
+		if strings.Join(callOrder, "->") != "nvidia-uninstall->extract->nvidia-installer" {
+			t.Fatalf("call order = %v, want [nvidia-uninstall extract nvidia-installer]", callOrder)
+		}
+		joinedUninst := strings.Join(uninstallArgs, " ")
+		for _, want := range []string{"--silent", "--no-distro-scripts", "--skip-module-unload", "--skip-depmod"} {
+			if !strings.Contains(joinedUninst, want) {
+				t.Fatalf("nvidia-uninstall missing %q: %v", want, uninstallArgs)
+			}
+		}
+		joinedInst := strings.Join(installerArgs, " ")
+		for _, want := range []string{
+			"--silent",
+			"--no-kernel-modules",
+			"--allow-installation-with-running-driver",
+			"--no-x-check",
+			"--no-nouveau-check",
+			"--no-distro-scripts",
+			"--skip-module-unload",
+			"--skip-module-load",
+			"--skip-depmod",
+			"--no-rebuild-initramfs",
+		} {
+			if !strings.Contains(joinedInst, want) {
+				t.Fatalf("nvidia-installer missing %q: %v", want, installerArgs)
+			}
+		}
+		// Verify NVIDIA systemd units were synced cleanly without post-install.
+		for _, u := range []string{"nvidia-vgpud.service", "nvidia-vgpu-mgr.service", "nvidia-xid-logd.service"} {
+			if _, err := fh.Stat("/usr/lib/systemd/system/" + u); err != nil {
+				t.Fatalf("expected synced systemd unit /usr/lib/systemd/system/%s: %v", u, err)
+			}
+		}
+		var sawReload, sawEnableVgpud, sawEnableMgr bool
+		for _, sc := range systemctlCalls {
+			s := strings.Join(sc, " ")
+			if s == "daemon-reload" {
+				sawReload = true
+			}
+			if s == "enable nvidia-vgpud.service" {
+				sawEnableVgpud = true
+			}
+			if s == "enable nvidia-vgpu-mgr.service" {
+				sawEnableMgr = true
+			}
+		}
+		if !sawReload || !sawEnableVgpud || !sawEnableMgr {
+			t.Fatalf("expected daemon-reload + enable vgpud + enable vgpu-mgr, got: %v", systemctlCalls)
+		}
+	})
+
+	t.Run("pre_uninstall_failure_aborts_before_new_installer", func(t *testing.T) {
+		fh := newHostWithVFs([]string{"nvidia", "nvidia"}, true)
+		var sawNewInstaller bool
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			if strings.HasSuffix(name, "/nvidia-uninstall") || name == "nvidia-uninstall" {
+				return sys.ExecResult{ExitCode: 1, Stderr: "mock uninstall failure"}, nil
+			}
+			if strings.HasSuffix(name, "/nvidia-installer") || name == "sh" {
+				sawNewInstaller = true
+			}
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		_, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "safe pre-uninstall") {
+			t.Fatalf("expected safe pre-uninstall failure, got: %v", err)
+		}
+		if sawNewInstaller {
+			t.Fatalf("must NOT invoke new nvidia-installer when safe pre-uninstall failed")
+		}
+	})
+
+	t.Run("clean_host_zero_vfs_no_loaded_nvidia_preserves_normal_run_path", func(t *testing.T) {
+		fh := newHostWithVFs(nil, false)
+		var bareRunArgs []string
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			if name == "sh" && len(args) > 0 && args[0] == hostRun {
+				bareRunArgs = append([]string(nil), args...)
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/Makefile", "modules:\n")
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/Kbuild", "obj-m := nvidia.o\n")
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia/nv-kernel.o_binary", "STOCK620")
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia/nv.c", sampleNVC)
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia/nv-pci.c", sampleNVPciC)
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia/os-interface.c", sampleOSInterfaceC)
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+				fh.AddFile("/usr/src/nvidia-"+newVer+"/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
+				fh.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+newVer, "PLUGIN620")
+				fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+newVer)
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+			if name == "make" {
+				scratch := "/var/lib/geforce-sriov/build/" + kver + ".work"
+				fh.AddFile(scratch+"/nvidia.ko", "BUILT_NV_620")
+				fh.AddFile(scratch+"/nvidia-vgpu-vfio.ko", "BUILT_VFIO_620")
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		res, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err != nil {
+			t.Fatalf("Prepare(clean host) failed: %v", err)
+		}
+		if res.DriverVersion != newVer {
+			t.Fatalf("unexpected version %q", res.DriverVersion)
+		}
+		joined := strings.Join(bareRunArgs, " ")
+		if !strings.Contains(joined, "--dkms") || strings.Contains(joined, "--extract-only") {
+			t.Fatalf("clean host should preserve normal bare .run --dkms path, got: %v", bareRunArgs)
+		}
+	})
+
+	t.Run("nvidia_installer_uninstall_fallback_and_dropin_preserved", func(t *testing.T) {
+		fh := newHostWithVFs([]string{"nvidia", "nvidia"}, true)
+		// Remove nvidia-uninstall so Step A must fall back to nvidia-installer --uninstall.
+		_ = fh.Remove("/usr/bin/nvidia-uninstall")
+		delete(fh.LookPaths, "nvidia-uninstall")
+		fh.LookPaths["nvidia-installer"] = "/usr/bin/nvidia-installer"
+		fh.AddFile("/usr/bin/nvidia-installer", "#!/bin/sh\n")
+		// Add a non-NVIDIA SR-IOV NIC with a vfio-pci VF to ensure it is ignored.
+		nicDir := "/sys/bus/pci/devices/0000:08:00.0"
+		fh.AddFile(nicDir+"/vendor", "0x8086\n")
+		fh.AddFile(nicDir+"/sriov_numvfs", "1\n")
+		fh.AddSymlink(nicDir+"/virtfn0", "../0000:08:10.0")
+		_ = fh.MkdirAll("/sys/bus/pci/devices/0000:08:10.0", 0o755)
+		fh.AddSymlink("/sys/bus/pci/devices/0000:08:10.0/driver", "../../../../bus/pci/drivers/vfio-pci")
+		// Existing drop-in must remain intact after syncNvidiaSystemdUnits.
+		const dropIn = "/etc/systemd/system/nvidia-vgpud.service.d/geforce-sriov.conf"
+		fh.AddFile(dropIn, "[Service]\nEnvironment=LD_PRELOAD=/usr/local/lib/geforce-sriov/libgeforce_sriov_hook.so\n")
+
+		var sawFallbackUninstall bool
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			switch {
+			case name == "/usr/bin/nvidia-installer" && len(args) > 0 && args[0] == "--uninstall":
+				sawFallbackUninstall = true
+				_ = fh.Remove("/var/lib/nvidia/log")
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "sh" && len(args) >= 4 && args[1] == "--extract-only":
+				targetDir := args[3]
+				fh.AddFile(targetDir+"/nvidia-installer", "#!/bin/sh\n")
+				fh.AddFile(targetDir+"/kernel/Makefile", "modules:\n")
+				fh.AddFile(targetDir+"/kernel/Kbuild", "obj-m := nvidia.o\n")
+				fh.AddFile(targetDir+"/kernel/dkms.conf", dkmsTmpl)
+				fh.AddFile(targetDir+"/kernel/nvidia/nv-kernel.o_binary", "STOCK620")
+				fh.AddFile(targetDir+"/kernel/nvidia/nv.c", sampleNVC)
+				fh.AddFile(targetDir+"/kernel/nvidia/nv-pci.c", sampleNVPciC)
+				fh.AddFile(targetDir+"/kernel/nvidia/os-interface.c", sampleOSInterfaceC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", sampleVGPUVFIOH)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
+				fh.AddFile(targetDir+"/kernel/nvidia-vgpu-vfio/vgpu-devices.c", sampleVGPUDevicesC)
+				return sys.ExecResult{ExitCode: 0}, nil
+			case strings.HasSuffix(name, "/nvidia-installer"):
+				fh.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+newVer, "PLUGIN620")
+				fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+newVer)
+				fh.AddFile("/usr/lib/nvidia/systemd/nvidia-vgpud.service", "[Unit]\nDescription=vgpud 620\n")
+				return sys.ExecResult{ExitCode: 0}, nil
+			case name == "make":
+				scratch := "/var/lib/geforce-sriov/build/" + kver + ".work"
+				fh.AddFile(scratch+"/nvidia.ko", "BUILT_NV_620")
+				fh.AddFile(scratch+"/nvidia-vgpu-vfio.ko", "BUILT_VFIO_620")
+				return sys.ExecResult{ExitCode: 0}, nil
+			default:
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+		}
+
+		res, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err != nil {
+			t.Fatalf("Prepare(fallback uninstall + non-NVIDIA NIC VF) failed: %v", err)
+		}
+		if res.DriverVersion != newVer || !sawFallbackUninstall {
+			t.Fatalf("expected fallback nvidia-installer --uninstall for %s, got ver=%s fallback=%v", newVer, res.DriverVersion, sawFallbackUninstall)
+		}
+		if got, err := fh.ReadFile(dropIn); err != nil || !strings.Contains(string(got), "LD_PRELOAD") {
+			t.Fatalf("expected drop-in %s to be preserved, got err=%v content=%q", dropIn, err, string(got))
+		}
+	})
+
+	t.Run("pre_uninstall_leaving_var_lib_nvidia_log_aborts_before_step_b", func(t *testing.T) {
+		fh := newHostWithVFs([]string{"nvidia", "nvidia"}, true)
+		var sawNewInstaller bool
+		fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			if strings.HasSuffix(name, "/nvidia-uninstall") || name == "nvidia-uninstall" {
+				// Simulate removing binary but failing to clear /var/lib/nvidia/log.
+				_ = fh.Remove("/usr/bin/nvidia-uninstall")
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+			if strings.HasSuffix(name, "/nvidia-installer") || name == "sh" {
+				sawNewInstaller = true
+			}
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		_, err := Prepare(context.Background(), fh, PrepareOptions{
+			Config:        cfg,
+			Cards:         cards,
+			Kernel:        kver,
+			DriverVersion: newVer,
+			HostRunPath:   hostRun,
+			Patcher:       &fakePatcher{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "/var/lib/nvidia/log") {
+			t.Fatalf("expected abort when /var/lib/nvidia/log remains after Step A, got: %v", err)
+		}
+		if sawNewInstaller {
+			t.Fatalf("must NOT invoke Step B when /var/lib/nvidia/log still exists")
+		}
+	})
+
+	t.Run("sync_nvidia_systemd_units_skips_non_systemd_and_missing_dir", func(t *testing.T) {
+		fh := sys.NewFakeHost()
+		fh.AddFile("/usr/lib/nvidia/systemd/nvidia-vgpud.service", "[Unit]\n")
+		if err := syncNvidiaSystemdUnits(context.Background(), fh); err != nil {
+			t.Fatalf("non-systemd syncNvidiaSystemdUnits failed: %v", err)
+		}
+		if _, err := fh.Stat("/usr/lib/systemd/system/nvidia-vgpud.service"); err == nil {
+			t.Fatalf("must not install systemd units on non-systemd host")
+		}
+		_ = fh.MkdirAll("/run/systemd/system", 0o755)
+		_ = fh.RemoveAll("/usr/lib/nvidia/systemd")
+		if err := syncNvidiaSystemdUnits(context.Background(), fh); err != nil {
+			t.Fatalf("missing systemd src dir should skip cleanly, got: %v", err)
+		}
+	})
 }

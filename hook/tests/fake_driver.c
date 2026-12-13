@@ -6,7 +6,7 @@
  *    caller has already put "the driver's reply" into its params; this only sets the RM status
  *    from the hObject word or fails the call (fixture.h);
  *  - the hook's two attribution queries: answered from the object table (fixture.h), with
- *    the injected faults, after checking every rule a query must keep. Each query and each
+ *    the simulated faults, after checking every rule a query must keep. Each query and each
  *    broken rule is recorded per thread for gs_fake_take_queries().
  * Any other request goes to libc.
  */

@@ -6,7 +6,7 @@
 #include <linux/errno.h>
 
 #include "diagnostic.h"
-#include "payload.h"
+#include "dmem_frame.h"
 
 static void put_le32(u8 *image, u32 offset, u32 value)
 {

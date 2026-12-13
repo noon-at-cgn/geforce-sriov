@@ -2,10 +2,13 @@ package driver
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
@@ -18,8 +21,12 @@ const (
 	ModprobeNvidiaPath   = "/etc/modprobe.d/geforce-sriov-nvidia.conf"
 	ModprobeRegistryPath = "/etc/modprobe.d/geforce-sriov-registry.conf"
 	ModprobeAutoloadPath = "/etc/modprobe.d/geforce-sriov-autoload.conf"
+	ModprobeDisplayPath  = "/etc/modprobe.d/geforce-sriov.conf"
+	UnraidBootConfigDir  = "/boot/config"
+	UnraidModprobeDir    = "/boot/config/modprobe.d"
 
 	NvidiaCPUModprobeLine           = "options nvidia NVreg_EnableGpuFirmware=0\n"
+	NvidiaDisableDPMLine            = "options nvidia NVreg_DynamicPowerManagement=0\n"
 	NvidiaResizableBarLine          = "options nvidia NVreg_EnableResizableBar=1\n"
 	NvidiaUnprivilegedProfilingLine = "options nvidia NVreg_RestrictProfilingToAdminUsers=0\n"
 	NvidiaUVMDisableHMMLine         = "options nvidia_uvm uvm_disable_hmm=1\n"
@@ -82,6 +89,72 @@ func ComputeStaticBar1RsvdMB(bar1Bytes uint64, fbTotalMiB int) int {
 	return rsvd
 }
 
+// ResolvePersistedFBTotalMiB returns a GPU's persisted VRAM in MiB from
+// /var/lib/geforce-sriov/type-table or /var/lib/geforce-sriov/vgpud.env,
+// or 0 when neither record carries an entry for bdf.
+func ResolvePersistedFBTotalMiB(h sys.Host, bdf devices.BDF) int {
+	if h == nil {
+		return 0
+	}
+	if ttData, err := h.ReadFile(h.RootPath(strings.TrimPrefix(config.TypeTableRecordPath, "/"))); err == nil {
+		if rec, err := config.ParseTypeTableRecord(ttData); err == nil {
+			if gib := rec.CardMemoryGiB[bdf]; gib > 0 {
+				return gib * 1024
+			}
+		}
+	}
+	if envData, err := h.ReadFile(h.RootPath(strings.TrimPrefix(config.VGPUDEnvPath, "/"))); err == nil {
+		wantKey := "GEFORCE_SRIOV_SUBSYSTEM_" + bdf.EnvSuffix() + "="
+		for _, line := range strings.Split(string(envData), "\n") {
+			if strings.HasPrefix(line, wantKey) {
+				vStr := strings.TrimSpace(strings.TrimPrefix(line, wantKey))
+				if sub, err := strconv.ParseUint(vStr, 0, 16); err == nil && sub > devices.PresentedSubBase {
+					return int(sub-devices.PresentedSubBase) * 1024
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// PopulateCardsFBTotalMiB fills missing FBTotalMiB entries on cards using the
+// cascade: existing FBTotalMiB -> live nvidia-smi (when ctx != nil) ->
+// persisted type-table / vgpud.env -> catalog VRAM (devices.CatalogVRAMMiB).
+func PopulateCardsFBTotalMiB(ctx context.Context, h sys.Host, cards []CardInfo) {
+	needSMI := false
+	for _, c := range cards {
+		if c.FBTotalMiB <= 0 {
+			needSMI = true
+			break
+		}
+	}
+	if !needSMI {
+		return
+	}
+	var smiMem map[devices.BDF]int
+	if ctx != nil && h != nil {
+		if res, err := h.Run(ctx, "nvidia-smi", "--query-gpu=pci.bus_id,memory.total", "--format=csv,noheader,nounits"); err == nil && res.ExitCode == 0 {
+			smiMem = ParseNvidiaSMIMemory(res.Stdout)
+		}
+	}
+	for i := range cards {
+		if cards[i].FBTotalMiB > 0 {
+			continue
+		}
+		if mib := smiMem[cards[i].BDF]; mib > 0 {
+			cards[i].FBTotalMiB = mib
+			continue
+		}
+		if mib := ResolvePersistedFBTotalMiB(h, cards[i].BDF); mib > 0 {
+			cards[i].FBTotalMiB = mib
+			continue
+		}
+		if mib := devices.CatalogVRAMMiB(cards[i].Device.ID, cards[i].BAR1Size); mib > 0 {
+			cards[i].FBTotalMiB = mib
+		}
+	}
+}
+
 // FormatPerDeviceRegistryOption builds the merged NVreg_RegistryDwordsPerDevice
 // line combining per-device scheduler (RmPVMRL) and P2P static-BAR1 reservation
 // keys on a single `pci=<bdf>;...` clause per GPU, or "" if none apply.
@@ -92,7 +165,7 @@ func FormatPerDeviceRegistryOption(cfg config.Config, cards ...CardInfo) string 
 	for _, c := range cards {
 		cardsByBDF[c.BDF] = c
 	}
-	p2pOn := cfg.P2PEnabled() && len(cfg.BDFs) >= 2
+	p2pOn := EffectiveP2PMode(0, cfg) != config.P2POff
 
 	var clauses []string
 	for _, bdf := range cfg.BDFs {
@@ -128,34 +201,382 @@ func FormatSchedulerRegistryOption(cfg config.Config) string {
 	return FormatPerDeviceRegistryOption(cfg)
 }
 
-// SyncModprobe verifies and writes all geforce-sriov /etc/modprobe.d files:
-//   - geforce-sriov-nvidia.conf   (NVreg_EnableGpuFirmware=0, plus NVreg_EnableResizableBar=1 when DC unlocks or multi-GPU P2P is active, NVreg_RestrictProfilingToAdminUsers=0 when host CUDA or DC unlocks is active, and uvm_disable_hmm=1 when host CUDA, host display, or multi-GPU P2P is active)
-//   - geforce-sriov-registry.conf (Rm4598628=0xbf5ae9c6 + optional multi-GPU R620+ P2P dwords + optional RmEnableKvmVgpuMigration=0 + merged per-device dwords)
-//   - geforce-sriov-autoload.conf (PCI class alias mask while any GPU is selected)
-//
-// Obs #1 fix: SyncModprobe runs unconditionally on BOTH full builds and the
-// fast-path ("already prepared"), ensuring a missing/deleted modprobe.d file
-// is always recreated.
-func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeResult, error) {
-	modprobeDir := h.RootPath(strings.TrimPrefix(ModprobeDir, "/"))
-	if err := h.MkdirAll(modprobeDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create %s: %w", modprobeDir, err)
+// RMGPUID computes NVIDIA's 32-bit RM GPU ID (gpuGenerate32BitId) used by the
+// gpu_allow parameter of nvidia_modeset and nvidia_drm.
+func RMGPUID(pf devices.BDF) uint32 {
+	return ((pf.Domain & 0xffff) << 16) | (uint32(pf.Bus) << 8) | uint32(pf.Slot)
+}
+
+type modprobeDisplayGPU struct {
+	bdf           devices.BDF
+	bootVGA       bool
+	connectedDisp bool
+	driver        string
+}
+
+func probeSysfsDisplayGPUs(h sys.Host) []modprobeDisplayGPU {
+	if h == nil {
+		return nil
+	}
+	pciDevs := h.SysfsPath("bus", "pci", "devices")
+	entries, err := h.ReadDir(pciDevs)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, de := range entries {
+		names = append(names, de.Name())
+	}
+	sort.Strings(names)
+
+	var out []modprobeDisplayGPU
+	for _, name := range names {
+		bdf, err := devices.ParseBDF(name)
+		if err != nil {
+			continue
+		}
+		devDir := filepath.Join(pciDevs, name)
+		if _, err := h.Stat(filepath.Join(devDir, "physfn")); err == nil {
+			continue // skip SR-IOV VFs
+		}
+		vendor, err := sys.ReadTrimmed(h, filepath.Join(devDir, "vendor"))
+		if err != nil || !strings.EqualFold(vendor, "0x10de") {
+			continue
+		}
+		cls, err := sys.ReadTrimmed(h, filepath.Join(devDir, "class"))
+		if err != nil || len(cls) < 6 {
+			continue
+		}
+		clsLow := strings.ToLower(cls)
+		if !strings.HasPrefix(clsLow, "0x0300") && !strings.HasPrefix(clsLow, "0x0302") && !strings.HasPrefix(clsLow, "0x0680") {
+			continue
+		}
+		g := modprobeDisplayGPU{bdf: bdf}
+		if bv, err := sys.ReadTrimmed(h, filepath.Join(devDir, "boot_vga")); err == nil && bv == "1" {
+			g.bootVGA = true
+		}
+		if target, err := h.Readlink(filepath.Join(devDir, "driver")); err == nil && target != "" {
+			g.driver = filepath.Base(target)
+		}
+		drmDir := filepath.Join(devDir, "drm")
+		if drmEntries, err := h.ReadDir(drmDir); err == nil {
+			for _, de := range drmEntries {
+				if !strings.HasPrefix(de.Name(), "card") || strings.Contains(de.Name(), "-") {
+					continue
+				}
+				cardEntries, cerr := h.ReadDir(filepath.Join(drmDir, de.Name()))
+				if cerr != nil {
+					continue
+				}
+				for _, ce := range cardEntries {
+					if !strings.HasPrefix(ce.Name(), de.Name()+"-") {
+						continue
+					}
+					if st, serr := sys.ReadTrimmed(h, filepath.Join(drmDir, de.Name(), ce.Name(), "status")); serr == nil && st == "connected" {
+						g.connectedDisp = true
+						break
+					}
+				}
+				if g.connectedDisp {
+					break
+				}
+			}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+var migTypeLabelRe = regexp.MustCompile(`(?i)(?:-\d+-\d+[A-Za-z]\b|\b\d+g\.\d+gb\b|\bmig\b|gpu_instance)`)
+
+// IsMIGTypeLabel reports whether a vGPU type name or description identifies a
+// MIG-backed profile (for example "NVIDIA RTX PRO 6000-1-12Q", "1g.12gb", or
+// a description containing "MIG" / "gpu_instance").
+func IsMIGTypeLabel(label string) bool {
+	return migTypeLabelRe.MatchString(label)
+}
+
+// IsPFMIGEnabled reports whether MIG mode is currently active on PF pf via
+// nvidia-smi (best effort; returns false when nvidia is not loaded or the query
+// fails).
+func IsPFMIGEnabled(ctx context.Context, h sys.Host, pf devices.BDF) bool {
+	if h == nil || pf == (devices.BDF{}) {
+		return false
+	}
+	if _, err := h.Stat(h.SysfsPath("module", "nvidia")); err != nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := h.Run(ctx, "nvidia-smi", "--query-gpu=mig.mode.current", "--format=csv,noheader", "-i", pf.String())
+	if err != nil || res.ExitCode != 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(res.Stdout), "enabled")
+}
+
+// IsVFTypeMIG reports whether vGPU type typeID on vf/pf is a MIG-backed type
+// according to sysfs mdev_supported_types metadata.
+func IsVFTypeMIG(h sys.Host, pf, vf devices.BDF, typeID int) bool {
+	if h == nil || typeID <= 0 {
+		return false
+	}
+	typeDir := "nvidia-" + strconv.Itoa(typeID)
+	checkDev := func(bdf devices.BDF) bool {
+		if bdf == (devices.BDF{}) {
+			return false
+		}
+		for _, attr := range []string{"name", "description"} {
+			p := h.SysfsPath("bus", "pci", "devices", bdf.String(), "mdev_supported_types", typeDir, attr)
+			if raw, err := sys.ReadTrimmed(h, p); err == nil && IsMIGTypeLabel(raw) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkDev(vf) {
+		return true
+	}
+	if checkDev(pf) {
+		return true
+	}
+	// Also check PF vgpu_supported_types table if present (columns include ID and Name).
+	if pf != (devices.BDF{}) {
+		p := h.SysfsPath("bus", "pci", "devices", pf.String(), "nvidia", "vgpu_supported_types")
+		if raw, err := h.ReadFile(p); err == nil {
+			wantID := strconv.Itoa(typeID)
+			for _, line := range strings.Split(string(raw), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && fields[0] == wantID && IsMIGTypeLabel(line) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ParsePersistedGPUAllow parses the gpu_allow RM GPU IDs persisted in
+// /etc/modprobe.d/geforce-sriov.conf (ModprobeDisplayPath). Returns nil if the
+// file is absent or has no gpu_allow= options.
+func ParsePersistedGPUAllow(h sys.Host) map[uint32]bool {
+	if h == nil {
+		return nil
+	}
+	data, err := h.ReadFile(h.RootPath(strings.TrimPrefix(ModprobeDisplayPath, "/")))
+	if err != nil {
+		return nil
+	}
+	var out map[uint32]bool
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "options" {
+			continue
+		}
+		if fields[1] != "nvidia_modeset" && fields[1] != "nvidia_drm" {
+			continue
+		}
+		for _, f := range fields[2:] {
+			val, ok := strings.CutPrefix(f, "gpu_allow=")
+			if !ok {
+				continue
+			}
+			for _, tok := range strings.Split(val, ",") {
+				tok = strings.TrimSpace(tok)
+				if tok == "" {
+					continue
+				}
+				if id, perr := strconv.ParseUint(tok, 0, 32); perr == nil {
+					if out == nil {
+						out = make(map[uint32]bool)
+					}
+					out[uint32(id)] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// FormatDisplayModprobeContent renders the persistent nvidia_modeset and
+// nvidia_drm options for /etc/modprobe.d/geforce-sriov.conf so early module
+// autoload never opens headless vGPU GPUs with an empty gpu_allow list.
+// Returns "" when no display GPU allowlist applies.
+func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInfo) string {
+	merged := make(map[devices.BDF]modprobeDisplayGPU, len(cards))
+	var order []devices.BDF
+	upsert := func(g modprobeDisplayGPU) {
+		if prev, ok := merged[g.bdf]; ok {
+			prev.bootVGA = prev.bootVGA || g.bootVGA
+			prev.connectedDisp = prev.connectedDisp || g.connectedDisp
+			if prev.driver == "" {
+				prev.driver = g.driver
+			}
+			merged[g.bdf] = prev
+			return
+		}
+		merged[g.bdf] = g
+		order = append(order, g.bdf)
+	}
+	for _, c := range cards {
+		upsert(modprobeDisplayGPU{
+			bdf:     c.BDF,
+			bootVGA: c.IsBootGPU,
+		})
+	}
+	for _, g := range probeSysfsDisplayGPUs(h) {
+		upsert(g)
 	}
 
-	p2pActive := cfg.P2PEnabled() && len(cfg.BDFs) >= 2
-	if p2pActive {
-		if ver, err := DetectInstalledDriverVersion(h); err == nil {
-			if major := devices.VersionMajor(ver); major > 0 && major < 620 {
-				p2pActive = false
+	// When nvidia_drm is not currently loaded, secondary (boot_vga=0) selected
+	// NVIDIA GPUs have no DRM connectors in sysfs yet. In desktop auto mode,
+	// preserve any selected GPU already persisted in ModprobeDisplayPath so a
+	// headless re-sync does not drop secondary display GPUs.
+	if h != nil && cfg.HostDisplay == config.HostDisplayDesktop && len(cfg.HostDisplayGPU) == 0 {
+		if _, err := h.Stat(h.SysfsPath("module", "nvidia_drm")); err != nil {
+			if persisted := ParsePersistedGPUAllow(h); len(persisted) > 0 {
+				for _, bdf := range order {
+					if cfg.HasCard(bdf) && len(cfg.VFTypesFor(bdf)) == 0 && persisted[RMGPUID(bdf)] {
+						g := merged[bdf]
+						g.connectedDisp = true
+						merged[bdf] = g
+					}
+				}
 			}
 		}
 	}
 
-	res := &ModprobeResult{}
+	// Unselected NVIDIA PFs not bound to vfio-pci are outside geforce-sriov's
+	// vGPU ownership and must never be blocked by gpu-allow.patch even when
+	// boot_vga=0 and nvidia_drm has not loaded yet.
+	isUnselectedDisplay := func(g modprobeDisplayGPU) bool {
+		if cfg.HasCard(g.bdf) || g.bdf.Func != 0 || g.driver == "vfio-pci" {
+			return false
+		}
+		return true
+	}
 
-	// Inspect other /etc/modprobe.d/*.conf files for conflicts or existing settings.
-	otherDwordsCovered := false
-	if entries, err := h.ReadDir(modprobeDir); err == nil {
+	seen := make(map[uint32]bool, len(order)+len(cfg.HostDisplayGPU))
+	var ids []string
+	add := func(bdf devices.BDF) {
+		rmID := RMGPUID(bdf)
+		if seen[rmID] {
+			return
+		}
+		seen[rmID] = true
+		ids = append(ids, fmt.Sprintf("0x%x", rmID))
+	}
+
+	if !cfg.KeepBootDisplay() {
+		var persistedUnselected map[uint32]bool
+		if h != nil {
+			if _, err := h.Stat(h.SysfsPath("module", "nvidia")); err != nil {
+				persistedUnselected = ParsePersistedGPUAllow(h)
+			}
+		}
+		for _, bdf := range order {
+			g := merged[bdf]
+			if isUnselectedDisplay(g) && (g.driver == "nvidia" || persistedUnselected[RMGPUID(bdf)]) {
+				add(bdf)
+			}
+		}
+	} else if len(cfg.HostDisplayGPU) > 0 {
+		for _, bdf := range cfg.HostDisplayGPU {
+			add(bdf)
+		}
+		for _, bdf := range order {
+			if isUnselectedDisplay(merged[bdf]) {
+				add(bdf)
+			}
+		}
+	} else if cfg.HostDisplay == config.HostDisplayConsole {
+		for _, bdf := range order {
+			g := merged[bdf]
+			if (g.bootVGA && cfg.HasCard(bdf)) || isUnselectedDisplay(g) {
+				add(bdf)
+			}
+		}
+	} else {
+		// host_display=desktop with host_display_gpu=auto:
+		for _, bdf := range order {
+			g := merged[bdf]
+			if cfg.HasCard(bdf) && (g.bootVGA || g.connectedDisp) {
+				add(bdf)
+			} else if isUnselectedDisplay(g) {
+				add(bdf)
+			}
+		}
+		if len(ids) == 0 {
+			// Hybrid iGPU (boot_vga=1 Intel/AMD) + NVIDIA dGPU (boot_vga=0) PRIME offload.
+			for _, bdf := range order {
+				if (len(cfg.BDFs) == 0 || cfg.HasCard(bdf)) && len(cfg.VFTypesFor(bdf)) == 0 {
+					add(bdf)
+				}
+			}
+		}
+	}
+
+	if len(ids) == 0 {
+		return ""
+	}
+	allow := strings.Join(ids, ",")
+	fbdev := 0
+	if cfg.WantHostFBDev() {
+		fbdev = 1
+	}
+	return fmt.Sprintf("options nvidia_modeset gpu_allow=%s\noptions nvidia_drm modeset=1 fbdev=%d gpu_allow=%s\n", allow, fbdev, allow)
+}
+
+// SyncRegistryModprobe updates ONLY /etc/modprobe.d/geforce-sriov-registry.conf
+// (and its Unraid mirror on Unraid hosts) without touching geforce-sriov-nvidia.conf,
+// geforce-sriov-autoload.conf, or geforce-sriov.conf. Safe to call pre-load before
+// nvidia.ko / nvidia-vgpud are active (e.g. after PF BAR1 resize) so persisted
+// unselected-GPU gpu_allow entries and MIG default_vgpu_params are never clobbered.
+func SyncRegistryModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeResult, error) {
+	modprobeDir := h.RootPath(strings.TrimPrefix(ModprobeDir, "/"))
+	if err := h.MkdirAll(modprobeDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", modprobeDir, err)
+	}
+	res := &ModprobeResult{}
+	p2pActive := isModprobeP2PActive(h, cfg)
+	otherDwordsCovered, mirrorUnraid := scanOtherModprobeConfigs(h, modprobeDir, cfg, p2pActive, res)
+	if err := syncRegistryModprobeFile(h, cfg, cards, p2pActive, otherDwordsCovered, mirrorUnraid, res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func isModprobeP2PActive(h sys.Host, cfg config.Config) bool {
+	major := 0
+	if ver, err := DetectInstalledDriverVersion(h); err == nil {
+		major = devices.VersionMajor(ver)
+	} else if recData, rerr := h.ReadFile(h.RootPath(strings.TrimPrefix(config.DriverBuildPath, "/"))); rerr == nil {
+		if rec, perr := config.ParseBuildRecord(recData); perr == nil && rec.DriverVersion != "" {
+			major = devices.VersionMajor(rec.DriverVersion)
+		}
+	}
+	effP2P := EffectiveP2PMode(major, cfg)
+	return effP2P != config.P2POff && (major == 0 || major >= 580)
+}
+
+func scanOtherModprobeConfigs(h sys.Host, modprobeDir string, cfg config.Config, p2pActive bool, res *ModprobeResult) (otherDwordsCovered, mirrorUnraid bool) {
+	scanDirs := []string{modprobeDir}
+	if sys.IsUnraid(h) {
+		if fi, err := h.Stat(h.RootPath(strings.TrimPrefix(UnraidBootConfigDir, "/"))); err == nil && fi.IsDir() {
+			mirrorUnraid = true
+			scanDirs = append(scanDirs, h.RootPath(strings.TrimPrefix(UnraidModprobeDir, "/")))
+		}
+	}
+	for _, scanDir := range scanDirs {
+		entries, err := h.ReadDir(scanDir)
+		if err != nil {
+			continue
+		}
 		names := make([]string, 0, len(entries))
 		for _, de := range entries {
 			names = append(names, de.Name())
@@ -167,10 +588,11 @@ func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeRe
 			}
 			if name == filepath.Base(ModprobeNvidiaPath) ||
 				name == filepath.Base(ModprobeRegistryPath) ||
-				name == filepath.Base(ModprobeAutoloadPath) {
+				name == filepath.Base(ModprobeAutoloadPath) ||
+				name == filepath.Base(ModprobeDisplayPath) {
 				continue
 			}
-			full := filepath.Join(modprobeDir, name)
+			full := filepath.Join(scanDir, name)
 			data, err := h.ReadFile(full)
 			if err != nil {
 				continue
@@ -186,7 +608,7 @@ func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeRe
 						full,
 					))
 				}
-				if strings.Contains(line, "NVreg_RegistryDwords=") && !strings.Contains(line, "NVreg_RegistryDwordsPerDevice=") {
+				if lineHasOptionKey(line, "NVreg_RegistryDwords") {
 					hasBW := strings.Contains(line, BlackwellRegistryDword)
 					hasP2P := !p2pActive || strings.Contains(line, "RMPcieP2PType=1")
 					hasLiveMig := cfg.LiveMigration || strings.Contains(line, LiveMigrationDisableDword)
@@ -222,35 +644,37 @@ func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeRe
 			}
 		}
 	}
+	return otherDwordsCovered, mirrorUnraid
+}
 
-	// 1. geforce-sriov-nvidia.conf (always ensured; fixes Obs #1).
-	// Include NVreg_EnableResizableBar=1 for DC unlocks / multi-GPU P2P so host PF BAR1 expands
-	// automatically at probe when BIOS left it at 256 MiB, NVreg_RestrictProfilingToAdminUsers=0
-	// for non-root host profiling when host CUDA or DC unlocks is active, and defensive
-	// uvm_disable_hmm=1 whenever host CUDA, host display, or multi-GPU P2P uses UVM.
-	nvidiaContent := NvidiaCPUModprobeLine
-	if cfg.DCUnlocks || p2pActive {
-		nvidiaContent += NvidiaResizableBarLine
+func syncRegistryModprobeFile(h sys.Host, cfg config.Config, cards []CardInfo, p2pActive, otherDwordsCovered, mirrorUnraid bool, res *ModprobeResult) error {
+	unraidMirrorDir := h.RootPath(strings.TrimPrefix(UnraidModprobeDir, "/"))
+	mirrorWrite := func(base string, data []byte) error {
+		if !mirrorUnraid {
+			return nil
+		}
+		if err := h.MkdirAll(unraidMirrorDir, 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", unraidMirrorDir, err)
+		}
+		dst := filepath.Join(unraidMirrorDir, base)
+		if _, err := writeIfDifferent(h, dst, data, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", dst, err)
+		}
+		return nil
 	}
-	if cfg.HostCUDA || cfg.DCUnlocks {
-		nvidiaContent += NvidiaUnprivilegedProfilingLine
-	}
-	if cfg.HostCUDA || cfg.KeepBootDisplay() || p2pActive {
-		nvidiaContent += NvidiaUVMDisableHMMLine
-	}
-	if defaultVGPUParams := cfg.FormatDefaultVGPUParams(); defaultVGPUParams != "" {
-		nvidiaContent += fmt.Sprintf("options nvidia_vgpu_vfio default_vgpu_params=\"%s\"\n", defaultVGPUParams)
-	}
-	nvidiaConf := h.RootPath(strings.TrimPrefix(ModprobeNvidiaPath, "/"))
-	changed, err := writeIfDifferent(h, nvidiaConf, []byte(nvidiaContent), 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("write %s: %w", nvidiaConf, err)
-	}
-	if changed {
-		res.Changed = append(res.Changed, ModprobeNvidiaPath)
+	mirrorRemove := func(base string) error {
+		if !mirrorUnraid {
+			return nil
+		}
+		dst := filepath.Join(unraidMirrorDir, base)
+		if _, err := h.Lstat(dst); err == nil {
+			if err := h.Remove(dst); err != nil {
+				return fmt.Errorf("remove %s: %w", dst, err)
+			}
+		}
+		return nil
 	}
 
-	// 2. geforce-sriov-registry.conf (always sets Rm4598628=0xbf5ae9c6 + optional P2P/live-migration dwords + merged per-device dwords).
 	var regBuf strings.Builder
 	if !otherDwordsCovered {
 		globalDwords := BlackwellRegistryDword
@@ -266,23 +690,144 @@ func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeRe
 	if !p2pActive {
 		perDevCfg.P2P = config.P2POff
 	}
-	if perDevLine := FormatPerDeviceRegistryOption(perDevCfg, cards...); perDevLine != "" {
+	resolvedCards := make([]CardInfo, len(cards))
+	copy(resolvedCards, cards)
+	PopulateCardsFBTotalMiB(nil, h, resolvedCards)
+	if perDevLine := FormatPerDeviceRegistryOption(perDevCfg, resolvedCards...); perDevLine != "" {
 		regBuf.WriteString(perDevLine)
 	}
 	registryConf := h.RootPath(strings.TrimPrefix(ModprobeRegistryPath, "/"))
 	if regBuf.Len() > 0 {
 		changed, err := writeIfDifferent(h, registryConf, []byte(regBuf.String()), 0o644)
 		if err != nil {
-			return nil, fmt.Errorf("write %s: %w", registryConf, err)
+			return fmt.Errorf("write %s: %w", registryConf, err)
 		}
 		if changed {
 			res.Changed = append(res.Changed, ModprobeRegistryPath)
 		}
-	} else if _, err := h.Lstat(registryConf); err == nil {
-		if err := h.Remove(registryConf); err != nil {
-			return nil, fmt.Errorf("remove %s: %w", registryConf, err)
+		if err := mirrorWrite(filepath.Base(ModprobeRegistryPath), []byte(regBuf.String())); err != nil {
+			return err
 		}
-		res.Removed = append(res.Removed, ModprobeRegistryPath)
+	} else {
+		if _, err := h.Lstat(registryConf); err == nil {
+			if err := h.Remove(registryConf); err != nil {
+				return fmt.Errorf("remove %s: %w", registryConf, err)
+			}
+			res.Removed = append(res.Removed, ModprobeRegistryPath)
+		}
+		if err := mirrorRemove(filepath.Base(ModprobeRegistryPath)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncModprobe verifies and writes all geforce-sriov /etc/modprobe.d files:
+//   - geforce-sriov-nvidia.conf   (NVreg_EnableGpuFirmware=0, plus NVreg_EnableResizableBar=1 when DC features or multi-GPU P2P is active, NVreg_RestrictProfilingToAdminUsers=0 when host CUDA or DC features are active, and uvm_disable_hmm=1 when host CUDA, host display, or multi-GPU P2P is active)
+//   - geforce-sriov-registry.conf (Rm4598628=0xbf5ae9c6 + optional multi-GPU R580+/R620+ P2P dwords + optional RmEnableKvmVgpuMigration=0 + merged per-device dwords)
+//   - geforce-sriov-autoload.conf (PCI class alias mask while any GPU is selected)
+//
+// Obs #1 fix: SyncModprobe runs unconditionally on BOTH full builds and the
+// fast-path ("already prepared"), ensuring a missing/deleted modprobe.d file
+// is always recreated.
+func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeResult, error) {
+	modprobeDir := h.RootPath(strings.TrimPrefix(ModprobeDir, "/"))
+	if err := h.MkdirAll(modprobeDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", modprobeDir, err)
+	}
+
+	p2pActive := isModprobeP2PActive(h, cfg)
+	res := &ModprobeResult{}
+	otherDwordsCovered, mirrorUnraid := scanOtherModprobeConfigs(h, modprobeDir, cfg, p2pActive, res)
+
+	unraidMirrorDir := h.RootPath(strings.TrimPrefix(UnraidModprobeDir, "/"))
+	mirrorWrite := func(base string, data []byte) error {
+		if !mirrorUnraid {
+			return nil
+		}
+		if err := h.MkdirAll(unraidMirrorDir, 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", unraidMirrorDir, err)
+		}
+		dst := filepath.Join(unraidMirrorDir, base)
+		if _, err := writeIfDifferent(h, dst, data, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", dst, err)
+		}
+		return nil
+	}
+	mirrorRemove := func(base string) error {
+		if !mirrorUnraid {
+			return nil
+		}
+		dst := filepath.Join(unraidMirrorDir, base)
+		if _, err := h.Lstat(dst); err == nil {
+			if err := h.Remove(dst); err != nil {
+				return fmt.Errorf("remove %s: %w", dst, err)
+			}
+		}
+		return nil
+	}
+
+	// 1. geforce-sriov-nvidia.conf (always ensured; fixes Obs #1).
+	// Include NVreg_DynamicPowerManagement=0 when d3cold=off or any selected GPU
+	// is a laptop GPU so NVIDIA runtime D3cold cannot reset SR-IOV state on idle.
+	// Include NVreg_EnableResizableBar=1 for DC features / multi-GPU P2P so host PF BAR1 expands
+	// automatically at probe when BIOS left it at 256 MiB, NVreg_RestrictProfilingToAdminUsers=0
+	// for non-root host profiling when host CUDA or DC features are active, and defensive
+	// uvm_disable_hmm=1 whenever host CUDA, host display, or multi-GPU P2P uses UVM.
+	disableDPM := cfg.D3ColdOff || sys.IsPortableChassis(h)
+	if !disableDPM {
+		for _, c := range cards {
+			if c.Device.Laptop && (len(cfg.BDFs) == 0 || cfg.HasCard(c.BDF)) {
+				disableDPM = true
+				break
+			}
+		}
+	}
+	nvidiaContent := NvidiaCPUModprobeLine
+	if disableDPM {
+		nvidiaContent += NvidiaDisableDPMLine
+	}
+	if cfg.DCUnlocks || p2pActive {
+		nvidiaContent += NvidiaResizableBarLine
+	}
+	if cfg.HostCUDA || cfg.DCUnlocks {
+		nvidiaContent += NvidiaUnprivilegedProfilingLine
+	}
+	if cfg.HostCUDA || cfg.KeepBootDisplay() || p2pActive {
+		nvidiaContent += NvidiaUVMDisableHMMLine
+	}
+	isMIGForCard := func(pf devices.BDF) bool {
+		if !cfg.MultiGPUP2PEnabled() {
+			return false
+		}
+		if t := cfg.TypeFor(pf); t > 0 && IsVFTypeMIG(h, pf, devices.BDF{}, t) {
+			return true
+		}
+		for _, t := range cfg.VFTypesFor(pf) {
+			if t > 0 && IsVFTypeMIG(h, pf, devices.BDF{}, t) {
+				return true
+			}
+		}
+		return IsPFMIGEnabled(context.Background(), h, pf)
+	}
+	if defaultVGPUParams := cfg.FormatDefaultVGPUParamsWithMIG(isMIGForCard); defaultVGPUParams != "" {
+		nvidiaContent += fmt.Sprintf("options nvidia_vgpu_vfio default_vgpu_params=\"%s\"\n", defaultVGPUParams)
+	}
+	nvidiaConf := h.RootPath(strings.TrimPrefix(ModprobeNvidiaPath, "/"))
+	changed, err := writeIfDifferent(h, nvidiaConf, []byte(nvidiaContent), 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("write %s: %w", nvidiaConf, err)
+	}
+	if changed {
+		res.Changed = append(res.Changed, ModprobeNvidiaPath)
+	}
+	if err := mirrorWrite(filepath.Base(ModprobeNvidiaPath), []byte(nvidiaContent)); err != nil {
+		return nil, err
+	}
+
+	// 2. geforce-sriov-registry.conf (always sets Rm4598628=0xbf5ae9c6 + optional P2P/live-migration dwords + merged per-device dwords).
+	if err := syncRegistryModprobeFile(h, cfg, cards, p2pActive, otherDwordsCovered, mirrorUnraid, res); err != nil {
+		return nil, err
 	}
 
 	// 3. geforce-sriov-autoload.conf (block udev PCI class autoload while any card is selected).
@@ -295,11 +840,46 @@ func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeRe
 		if changed {
 			res.Changed = append(res.Changed, ModprobeAutoloadPath)
 		}
-	} else if _, err := h.Lstat(autoloadConf); err == nil {
-		if err := h.Remove(autoloadConf); err != nil {
-			return nil, fmt.Errorf("remove %s: %w", autoloadConf, err)
+		if err := mirrorWrite(filepath.Base(ModprobeAutoloadPath), []byte(autoloadBlockContent)); err != nil {
+			return nil, err
 		}
-		res.Removed = append(res.Removed, ModprobeAutoloadPath)
+	} else {
+		if _, err := h.Lstat(autoloadConf); err == nil {
+			if err := h.Remove(autoloadConf); err != nil {
+				return nil, fmt.Errorf("remove %s: %w", autoloadConf, err)
+			}
+			res.Removed = append(res.Removed, ModprobeAutoloadPath)
+		}
+		if err := mirrorRemove(filepath.Base(ModprobeAutoloadPath)); err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. geforce-sriov.conf (persist nvidia_modeset and nvidia_drm gpu_allow/modeset/fbdev
+	//    so early module autoload never opens headless vGPU GPUs with an empty gpu_allow).
+	displayConf := h.RootPath(strings.TrimPrefix(ModprobeDisplayPath, "/"))
+	displayContent := FormatDisplayModprobeContent(h, cfg, cards)
+	if displayContent != "" {
+		changed, err := writeIfDifferent(h, displayConf, []byte(displayContent), 0o644)
+		if err != nil {
+			return nil, fmt.Errorf("write %s: %w", displayConf, err)
+		}
+		if changed {
+			res.Changed = append(res.Changed, ModprobeDisplayPath)
+		}
+		if err := mirrorWrite(filepath.Base(ModprobeDisplayPath), []byte(displayContent)); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := h.Lstat(displayConf); err == nil {
+			if err := h.Remove(displayConf); err != nil {
+				return nil, fmt.Errorf("remove %s: %w", displayConf, err)
+			}
+			res.Removed = append(res.Removed, ModprobeDisplayPath)
+		}
+		if err := mirrorRemove(filepath.Base(ModprobeDisplayPath)); err != nil {
+			return nil, err
+		}
 	}
 
 	return res, nil
@@ -340,6 +920,16 @@ func HasGPUGSPDisabled(h sys.Host) bool {
 		}
 	}
 	return disabled
+}
+
+func lineHasOptionKey(line, key string) bool {
+	prefix := key + "="
+	for _, tok := range strings.Fields(line) {
+		if strings.HasPrefix(tok, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeIfDifferent(h sys.Host, path string, want []byte, perm uint32) (bool, error) {

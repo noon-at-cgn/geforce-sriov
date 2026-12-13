@@ -1,53 +1,72 @@
-# geforce-sriov: Blackwell GB20x PE_FIRO GFXP-to-WFI guard for vGPU HAGS.
+# geforce-sriov: Blackwell GB20x PE_FIRO tail-slicing (Real GFXP) + WFI fallback for vGPU HAGS.
 # Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
 # If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 #
 # Root cause:
-#   On Blackwell GB202/GB203/GB205/GB206/GB207 (bPeFiroBufferEnabled=NV_TRUE),
-#   3D GFXP preemption requires a 6th save buffer: GR_CTX_BUFFER_SETUP (PE_FIRO,
-#   vMemPtrs[8], ctxHeader+0x15c/+0x160). Stock Windows vGPU guest nvlddmkm.sys
-#   (R620) disables cap 0x2f (GFXP_POOL) on vGPU while keeping cap 0x2e (GFXP,
-#   mode=1), never allocates GR_CTX_BUFFER_SETUP, and sends 0x20801211
-#   (NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND) with gfxpPreemptMode=1 and
-#   vMemPtrs[8]=0. Host RM accepts vMemPtrs[8]=0 with NV_OK and writes 0x0 into
-#   ctxHeader+0x15c/+0x160, causing an immediate VF-owned GR MMU fault (Xid 31)
-#   and GPCCS[0] SAVE stall (Xid 109) on the first mid-draw HWS preemption under
-#   Windows HAGS (HwSchMode=2).
+#   On Blackwell GB202/GB203/GB205/GB206/GB207 (R595+/R620+, bPeFiroBufferEnabled=NV_TRUE),
+#   3D GFXP mid-draw preemption requires a 6th save buffer: GR_CTX_BUFFER_SETUP
+#   (PE_FIRO, engine[0x19], vMemPtrs[8], ctxHeader+0x15c/+0x160). Stock vGPU guests
+#   (Windows nvlddmkm.sys & Linux rpc.c) disable GFXP_POOL (mode=2), use
+#   non-pooled GFXP (mode=1), allocate vMemPtrs[0..4] sized from pVSI->ctxBuffInfo
+#   (0x20800a32), and send vMemPtrs[8]=0 on 0x20801211 (PREEMPTION_BIND).
+#   - Leaving vMemPtrs[8]=0 with mode=1 writes 0x0 to ctxHeader+0x15c/+0x160 ->
+#     instant Xid 31 (GR MMU fault) + Xid 109 (SAVE) under HAGS (HwSchMode=2).
+#   - Downgrading mode=1 -> WFI (mode=0) avoids Xid 31, but breaks preemption-heavy
+#     DX12/UE5 workloads (Xid 109 SWITCH after 4.295s hardware timeout).
 #
-# Fix:
-#   Intercept NV_ESC_RM_CONTROL (0x2A) for 0x20801211 before rm_ioctl() when
-#   flags has GFXP_SET (bit 1), gfxpPreemptMode == 1 (non-pooled GFXP), and
-#   vMemPtrs[8] == 0. Query NV2080_CTRL_CMD_MC_GET_ARCH_INFO (0x20801701) on
-#   (hClient, hObject) to match GB202/GB203/GB205/GB206/GB207 at runtime (zero
-#   effect on Ada/Ampere/Hopper/GB100/GB200, bare-metal GFXP_POOL mode=2, or
-#   callers supplying vMemPtrs[8] != 0). Downgrade gfxpPreemptMode to 0 (WFI),
-#   zero vMemPtrs[0..8], and let rm_ioctl() complete with NV_OK so both RM and
-#   libnvidia-vgpu.so migration state stay consistent while keeping HAGS active.
+# Fix (mode=1 default, Real GFXP via PE_FIRO tail-slicing with automatic WFI fallback):
+#   1. Post-hook 0x20800a32 (NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO):
+#      Whenever RM reports engine[0x19].size > 0 && engine[0x0b].size > 0 (true iff
+#      bPeFiroBufferEnabled==NV_TRUE; automatic no-op on Ada/Ampere/Hopper/GB100
+#      and R580 Blackwell), pad engine[0x0b].size (PREEMPT -> vMemPtrs[0]) by
+#      ALIGN_UP(setup_size, 0x1000) after ALIGN_UP(orig_preempt, setup_align), raise
+#      engine[0x0b].alignment to at least setup_align, and cache per-gpuId offsets.
+#   2. Pre-hook 0x20801211 (NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND):
+#      When flags has GFXP_SET, gfxpPreemptMode==1, vMemPtrs[8]==0, and vMemPtrs[0]!=0,
+#      supply mod.vMemPtrs[8] = orig.vMemPtrs[0] + ALIGN_UP(orig_preempt, setup_align)
+#      from the cached per-gpuId (or exact MIG per-subscriber 0x20800a32) offset and
+#      keep mod.gfxpPreemptMode = 1 (Real GFXP). Automatically falls back cleanly to
+#      WFI (mode=0) if mode==2, if a VM booted before 0x20800a32 was padded, or if
+#      bounds/alignment validation misses.
 #
 # Runtime toggle:
-#   nvidia.gs_gb20x_gfxp_wfi=1 (default ON; writable 0644 in /sys/module/nvidia/parameters/)
+#   nvidia.gs_gb20x_gfxp_wfi=1 (default: 1=Real-GFXP tail-slice + WFI fallback,
+#   2=force WFI fallback for A/B testing, 0=off; writable 0644 in /sys/module/nvidia/parameters/)
 --- a/nvidia/nv.c
 +++ b/nvidia/nv.c
-@@ -2808,7 +2808,157 @@
+@@ -2562,7 +2562,659 @@
  
-+/* geforce-sriov: Blackwell GB20x PE_FIRO GFXP->WFI guard for vGPU HAGS. */
++/* geforce-sriov: Blackwell GB20x PE_FIRO Real-GFXP tail-slice + WFI fallback. */
 +static int gs_gb20x_gfxp_wfi = 1;
 +module_param(gs_gb20x_gfxp_wfi, int, 0644);
 +MODULE_PARM_DESC(gs_gb20x_gfxp_wfi,
-+    "Downgrade GB20x non-pooled GFXP (mode=1) missing PE_FIRO SETUP buffer to WFI (1=on, 0=off)");
++    "GB20x vGPU PE_FIRO GFXP handling (1=Real-GFXP tail-slice with WFI fallback, 2=force WFI fallback, 0=off)");
 +MODULE_INFO(gs_gb20x_gfxp_wfi, "1");
 +
 +#define GS_GFXP_NV_ESC_RM_CONTROL              0x2A
-+#define GS_GFXP_NVOS54_FLAGS_IRQL_RAISED       0x00000001U
-+#define GS_GFXP_NVOS54_FLAGS_FINN_SERIALIZED   0x00000004U
++#define GS_GFXP_NV04_CONTROL                   0x00000036U
++#define GS_GFXP_CTRL_CMD_GPU_GET_ID            0x20800142U
++#define GS_GFXP_CTRL_CMD_GET_CTX_BUFS_INFO     0x20800A32U
 +#define GS_GFXP_CTRL_CMD_PREEMPTION_BIND       0x20801211U
 +#define GS_GFXP_CTRL_CMD_MC_GET_ARCH_INFO      0x20801701U
++#define GS_GFXP_CTRL_CMD_VALIDATE_PROBE        0x2080FFFFU
 +#define GS_GFXP_FLAG_GFXP_SET                  (1U << 1)
 +#define GS_GFXP_MODE_WFI                       0U
 +#define GS_GFXP_MODE_GFXP                      1U
++#define GS_GFXP_BUF_MAIN                       0U
 +#define GS_GFXP_BUF_SETUP                      8U
 +#define GS_GFXP_BUF_COUNT                      9U
 +#define GS_GFXP_ARCH_GB200                     0x000001B0U
++#define GS_GFXP_ENG_MAX_GR                     8U
++#define GS_GFXP_ENG_ID_COUNT                   0x1AU
++#define GS_GFXP_ENG_ID_PREEMPT                 0x0BU
++#define GS_GFXP_ENG_ID_SETUP                   0x19U
++#define GS_GFXP_ROUTE_TYPE_MASK                0x3U
++#define GS_GFXP_ROUTE_TYPE_NONE                0x0U
++#define GS_GFXP_ROUTE_TYPE_ENGID               0x1U
++#define GS_GFXP_ROUTE_TYPE_CHANNEL             0x2U
++#define GS_GFXP_VA_LIMIT                       0x0003FFFFFFFFFFFFULL
++#define GS_GFXP_CACHE_SLOTS                    32U
 +
 +typedef struct {
 +    NvU32 hClient;
@@ -60,14 +79,26 @@
 +} gs_gfxp_nvos54_t;
 +
 +typedef struct {
++    NvU32            op;
++    NvU32            pad;
++    gs_gfxp_nvos54_t control;
++} gs_gfxp_rmapi_op_t;
++
++typedef struct {
 +    NvU32 flags;
-+    NvU32 hClient;
-+    NvU32 hChannel;
-+    NvU32 pad0;
-+    NvU64 vMemPtrs[GS_GFXP_BUF_COUNT];
-+    NvU32 gfxpPreemptMode;
-+    NvU32 cilpPreemptMode;
-+    NvU64 grRouteInfo[2];
++    NvU32 pad;
++    NvU64 route;
++} gs_gr_route_info_t;
++
++typedef struct {
++    NvU32              flags;
++    NvU32              hClient;
++    NvU32              hChannel;
++    NvU32              pad0;
++    NvU64              vMemPtrs[GS_GFXP_BUF_COUNT];
++    NvU32              gfxpPreemptMode;
++    NvU32              cilpPreemptMode;
++    gs_gr_route_info_t grRouteInfo;
 +} gs_preempt_bind_params_t;
 +
 +typedef struct {
@@ -78,7 +109,50 @@
 +    NvU8  pad[3];
 +} gs_mc_arch_info_t;
 +
++typedef struct {
++    NvU32 gpuId;
++} gs_gpu_id_params_t;
++
++typedef struct {
++    NvU32 size;
++    NvU32 alignment;
++} gs_ctx_buf_entry_t;
++
++typedef struct {
++    gs_ctx_buf_entry_t engine[GS_GFXP_ENG_ID_COUNT];
++} gs_ctx_bufs_gr_t;
++
++typedef struct {
++    gs_ctx_bufs_gr_t gr[GS_GFXP_ENG_MAX_GR];
++} gs_ctx_bufs_info_t;
++
++typedef struct {
++    NvU32  gpu_id;
++    NvBool valid;
++    NvBool uniform;
++    NvU32  pe_firo_offset[GS_GFXP_ENG_MAX_GR];
++    NvU32  setup_align[GS_GFXP_ENG_MAX_GR];
++} gs_pe_firo_cache_entry_t;
++
++static DEFINE_SPINLOCK(gs_pe_firo_cache_lock);
++static gs_pe_firo_cache_entry_t gs_pe_firo_cache[GS_GFXP_CACHE_SLOTS];
++static atomic_long_t gs_gb20x_gfxp_slice_hits = ATOMIC_LONG_INIT(0);
 +static atomic_long_t gs_gb20x_gfxp_wfi_hits = ATOMIC_LONG_INIT(0);
++
++static inline NvU32 gs_sanitize_setup_align(NvU32 align)
++{
++    if (align < 0x1000U || (align & (align - 1U)) != 0U)
++        return 0x1000U;
++    return align;
++}
++
++static inline NvU64 gs_align_up_u64(NvU64 val, NvU64 align)
++{
++    NvU64 mask = align - 1ULL;
++    if (val > (~0ULL - mask))
++        return 0ULL;
++    return (val + mask) & ~mask;
++}
 +
 +static inline NvBool gs_is_gb20x_pe_firo_impl(NvU32 arch, NvU32 impl)
 +{
@@ -96,24 +170,375 @@
 +    }
 +}
 +
-+static void gs_sanitize_gb20x_gfxp_bind(
++static NvBool gs_host_has_blackwell_gpu(void)
++{
++    nv_linux_state_t *nvl;
++    NvBool found = NV_FALSE;
++
++    if (down_trylock(&nv_linux_devices_lock) != 0)
++        return NV_TRUE;
++    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++    {
++        nv_state_t *dev_nv = NV_STATE_PTR(nvl);
++        if (dev_nv->pci_info.device_id >= 0x2900U)
++        {
++            found = NV_TRUE;
++            break;
++        }
++    }
++    UNLOCK_NV_LINUX_DEVICES();
++    return found;
++}
++
++static NvBool gs_validate_caller_handle(
++    nvidia_stack_t *sp,
++    nv_state_t *nv,
++    nv_file_private_t *nvfp,
++    NvU32 hClient,
++    NvU32 hObject
++)
++{
++    gs_gfxp_nvos54_t probe;
++
++    memset(&probe, 0, sizeof(probe));
++    probe.hClient = hClient;
++    probe.hObject = hObject;
++    probe.cmd     = GS_GFXP_CTRL_CMD_VALIDATE_PROBE;
++
++    if (rm_ioctl(sp, nv, nvfp, GS_GFXP_NV_ESC_RM_CONTROL, &probe, sizeof(probe)) != NV_OK)
++        return NV_FALSE;
++    /* Strict allowlist: RM returns NV_ERR_NOT_SUPPORTED only after client,
++     * subdevice object, ownership, and privilege validation succeed on nvfp. */
++    return (probe.status == NV_ERR_NOT_SUPPORTED) ? NV_TRUE : NV_FALSE;
++}
++
++static NvBool gs_query_gpu_id(
++    nvidia_stack_t *sp,
++    NvU32 hClient,
++    NvU32 hObject,
++    NvU32 *out_gpu_id
++)
++{
++    gs_gpu_id_params_t idp;
++    gs_gfxp_rmapi_op_t op;
++
++    memset(&idp, 0, sizeof(idp));
++    memset(&op, 0, sizeof(op));
++    op.op                 = GS_GFXP_NV04_CONTROL;
++    op.control.hClient    = hClient;
++    op.control.hObject    = hObject;
++    op.control.cmd        = GS_GFXP_CTRL_CMD_GPU_GET_ID;
++    op.control.params     = (NvU64)(uintptr_t)&idp;
++    op.control.paramsSize = sizeof(idp);
++    rm_kernel_rmapi_op(sp, &op);
++
++    if (op.control.status != NV_OK)
++        return NV_FALSE;
++    *out_gpu_id = idp.gpuId;
++    return NV_TRUE;
++}
++
++static NvBool gs_query_is_gb20x_pe_firo(
++    nvidia_stack_t *sp,
++    NvU32 hClient,
++    NvU32 hObject,
++    gs_mc_arch_info_t *out_arch
++)
++{
++    gs_mc_arch_info_t arch;
++    gs_gfxp_rmapi_op_t op;
++
++    memset(&arch, 0, sizeof(arch));
++    memset(&op, 0, sizeof(op));
++    op.op                 = GS_GFXP_NV04_CONTROL;
++    op.control.hClient    = hClient;
++    op.control.hObject    = hObject;
++    op.control.cmd        = GS_GFXP_CTRL_CMD_MC_GET_ARCH_INFO;
++    op.control.params     = (NvU64)(uintptr_t)&arch;
++    op.control.paramsSize = sizeof(arch);
++    rm_kernel_rmapi_op(sp, &op);
++
++    if (op.control.status != NV_OK ||
++        !gs_is_gb20x_pe_firo_impl(arch.architecture, arch.implementation))
++        return NV_FALSE;
++    if (out_arch)
++        *out_arch = arch;
++    return NV_TRUE;
++}
++
++static void gs_pe_firo_cache_store(
++    NvU32 gpu_id,
++    const NvU32 off[GS_GFXP_ENG_MAX_GR],
++    const NvU32 align[GS_GFXP_ENG_MAX_GR]
++)
++{
++    unsigned long flags;
++    NvU32 i;
++    int free_idx = -1;
++
++    spin_lock_irqsave(&gs_pe_firo_cache_lock, flags);
++    for (i = 0; i < GS_GFXP_CACHE_SLOTS; i++)
++    {
++        if (gs_pe_firo_cache[i].valid && gs_pe_firo_cache[i].gpu_id == gpu_id)
++        {
++            if (memcmp(gs_pe_firo_cache[i].pe_firo_offset, off, sizeof(gs_pe_firo_cache[i].pe_firo_offset)) != 0 ||
++                memcmp(gs_pe_firo_cache[i].setup_align, align, sizeof(gs_pe_firo_cache[i].setup_align)) != 0)
++            {
++                /* Heterogeneous MIG slices observed on this GPU; use live per-subscriber query. */
++                gs_pe_firo_cache[i].uniform = NV_FALSE;
++            }
++            spin_unlock_irqrestore(&gs_pe_firo_cache_lock, flags);
++            return;
++        }
++        if (!gs_pe_firo_cache[i].valid && free_idx < 0)
++            free_idx = (int)i;
++    }
++    if (free_idx >= 0)
++    {
++        gs_pe_firo_cache[free_idx].gpu_id  = gpu_id;
++        gs_pe_firo_cache[free_idx].valid   = NV_TRUE;
++        gs_pe_firo_cache[free_idx].uniform = NV_TRUE;
++        memcpy(gs_pe_firo_cache[free_idx].pe_firo_offset, off, sizeof(gs_pe_firo_cache[free_idx].pe_firo_offset));
++        memcpy(gs_pe_firo_cache[free_idx].setup_align, align, sizeof(gs_pe_firo_cache[free_idx].setup_align));
++    }
++    spin_unlock_irqrestore(&gs_pe_firo_cache_lock, flags);
++}
++
++static NvBool gs_pe_firo_cache_lookup(NvU32 gpu_id, gs_pe_firo_cache_entry_t *out)
++{
++    unsigned long flags;
++    NvU32 i;
++
++    spin_lock_irqsave(&gs_pe_firo_cache_lock, flags);
++    for (i = 0; i < GS_GFXP_CACHE_SLOTS; i++)
++    {
++        if (gs_pe_firo_cache[i].valid && gs_pe_firo_cache[i].gpu_id == gpu_id)
++        {
++            *out = gs_pe_firo_cache[i];
++            spin_unlock_irqrestore(&gs_pe_firo_cache_lock, flags);
++            return NV_TRUE;
++        }
++    }
++    spin_unlock_irqrestore(&gs_pe_firo_cache_lock, flags);
++    return NV_FALSE;
++}
++
++static NvBool gs_resolve_pe_firo_live(
++    nvidia_stack_t *sp,
++    NvU32 hClient,
++    NvU32 hObject,
++    const gs_gr_route_info_t *route,
++    NvU32 *out_off,
++    NvU32 *out_align
++)
++{
++    gs_ctx_bufs_info_t *info;
++    gs_gfxp_rmapi_op_t op;
++    NvU32 rtype = route->flags & GS_GFXP_ROUTE_TYPE_MASK;
++    NvU32 g, cand_off = 0U, cand_align = 0U;
++    NvBool found = NV_FALSE;
++
++    info = kzalloc(sizeof(*info), GFP_KERNEL);
++    if (!info)
++        return NV_FALSE;
++
++    memset(&op, 0, sizeof(op));
++    op.op                 = GS_GFXP_NV04_CONTROL;
++    op.control.hClient    = hClient;
++    op.control.hObject    = hObject;
++    op.control.cmd        = GS_GFXP_CTRL_CMD_GET_CTX_BUFS_INFO;
++    op.control.params     = (NvU64)(uintptr_t)info;
++    op.control.paramsSize = sizeof(*info);
++    rm_kernel_rmapi_op(sp, &op);
++
++    if (op.control.status != NV_OK)
++    {
++        kfree(info);
++        return NV_FALSE;
++    }
++
++    if (rtype == GS_GFXP_ROUTE_TYPE_NONE || rtype == GS_GFXP_ROUTE_TYPE_ENGID)
++    {
++        NvU32 idx = (rtype == GS_GFXP_ROUTE_TYPE_ENGID) ? (NvU32)(route->route & 0xFFFFFFFFULL) : 0U;
++        if (idx < GS_GFXP_ENG_MAX_GR)
++        {
++            NvU32 p_sz = info->gr[idx].engine[GS_GFXP_ENG_ID_PREEMPT].size;
++            NvU32 s_sz = info->gr[idx].engine[GS_GFXP_ENG_ID_SETUP].size;
++            if (p_sz > 0U && s_sz > 0U)
++            {
++                NvU32 al = gs_sanitize_setup_align(info->gr[idx].engine[GS_GFXP_ENG_ID_SETUP].alignment);
++                NvU64 o64 = gs_align_up_u64((NvU64)p_sz, (NvU64)al);
++                if (o64 >= p_sz && o64 <= 0xFFFFFFFFULL)
++                {
++                    *out_off   = (NvU32)o64;
++                    *out_align = al;
++                    found = NV_TRUE;
++                }
++            }
++        }
++    }
++    else if (rtype == GS_GFXP_ROUTE_TYPE_CHANNEL)
++    {
++        /* Unambiguous iff all populated GR engines for this subscriber share identical offset+align. */
++        for (g = 0; g < GS_GFXP_ENG_MAX_GR; g++)
++        {
++            NvU32 p_sz = info->gr[g].engine[GS_GFXP_ENG_ID_PREEMPT].size;
++            NvU32 s_sz = info->gr[g].engine[GS_GFXP_ENG_ID_SETUP].size;
++            NvU32 al, off32;
++            NvU64 o64;
++            if (p_sz == 0U || s_sz == 0U)
++                continue;
++            al = gs_sanitize_setup_align(info->gr[g].engine[GS_GFXP_ENG_ID_SETUP].alignment);
++            o64 = gs_align_up_u64((NvU64)p_sz, (NvU64)al);
++            if (o64 < p_sz || o64 > 0xFFFFFFFFULL)
++            {
++                found = NV_FALSE;
++                break;
++            }
++            off32 = (NvU32)o64;
++            if (!found)
++            {
++                cand_off = off32;
++                cand_align = al;
++                found = NV_TRUE;
++            }
++            else if (cand_off != off32 || cand_align != al)
++            {
++                found = NV_FALSE;
++                break;
++            }
++        }
++        if (found)
++        {
++            *out_off   = cand_off;
++            *out_align = cand_align;
++        }
++    }
++
++    kfree(info);
++    return found;
++}
++
++static NvBool gs_handle_gb20x_ctxbuf_pad(
 +    nvidia_stack_t *sp,
 +    nv_state_t *nv,
 +    nv_file_private_t *nvfp,
 +    void *arg_copy,
-+    size_t arg_size
++    size_t arg_size,
++    int *out_status
 +)
 +{
-+    const gs_gfxp_nvos54_t *ctl = arg_copy;
++    gs_gfxp_nvos54_t *ctl = arg_copy;
++    gs_ctx_bufs_info_t *info;
++    void __user *up;
++    NV_STATUS rmStatus;
++    NvU32 g, gpu_id = 0U;
++    NvU32 local_off[GS_GFXP_ENG_MAX_GR] = { 0 };
++    NvU32 local_align[GS_GFXP_ENG_MAX_GR] = { 0 };
++    NvU32 log_orig_p = 0U, log_pad_p = 0U, log_s = 0U, log_off = 0U, log_al = 0U;
++    NvBool padded_any = NV_FALSE;
++
++    if (READ_ONCE(gs_gb20x_gfxp_wfi) != 1 || !NV_IS_SUSER())
++        return NV_FALSE;
++    if (ctl->flags != 0U)
++        return NV_FALSE;
++    if (ctl->paramsSize != sizeof(*info) || ctl->params == 0ULL)
++        return NV_FALSE;
++    if (!gs_host_has_blackwell_gpu())
++        return NV_FALSE;
++
++    rmStatus = rm_ioctl(sp, nv, nvfp, GS_GFXP_NV_ESC_RM_CONTROL, arg_copy, arg_size);
++    *out_status = (rmStatus == NV_OK) ? 0 : -EINVAL;
++    if (rmStatus != NV_OK || ctl->status != NV_OK)
++        return NV_TRUE;
++    if (!gs_query_is_gb20x_pe_firo(sp, ctl->hClient, ctl->hObject, NULL))
++        return NV_TRUE;
++
++    up = (void __user *)(unsigned long)ctl->params;
++    if (!access_ok(up, sizeof(*info)))
++        return NV_TRUE;
++
++    info = kzalloc(sizeof(*info), GFP_KERNEL);
++    if (!info)
++        return NV_TRUE;
++
++    if (copy_from_user(info, up, sizeof(*info)) != 0)
++    {
++        kfree(info);
++        return NV_TRUE;
++    }
++
++    for (g = 0; g < GS_GFXP_ENG_MAX_GR; g++)
++    {
++        NvU32 orig_p = info->gr[g].engine[GS_GFXP_ENG_ID_PREEMPT].size;
++        NvU32 s_sz   = info->gr[g].engine[GS_GFXP_ENG_ID_SETUP].size;
++        NvU32 s_al;
++        NvU64 off64, pad64, s_sz_aligned;
++
++        if (orig_p == 0U || s_sz == 0U)
++            continue;
++
++        s_al         = gs_sanitize_setup_align(info->gr[g].engine[GS_GFXP_ENG_ID_SETUP].alignment);
++        off64        = gs_align_up_u64((NvU64)orig_p, (NvU64)s_al);
++        s_sz_aligned = gs_align_up_u64((NvU64)s_sz, 0x1000ULL);
++        if (off64 < orig_p || s_sz_aligned < s_sz || off64 > (0xFFFFFFFFULL - s_sz_aligned))
++            continue;
++        pad64 = off64 + s_sz_aligned;
++
++        info->gr[g].engine[GS_GFXP_ENG_ID_PREEMPT].size = (NvU32)pad64;
++        if (info->gr[g].engine[GS_GFXP_ENG_ID_PREEMPT].alignment < s_al)
++            info->gr[g].engine[GS_GFXP_ENG_ID_PREEMPT].alignment = s_al;
++
++        local_off[g]   = (NvU32)off64;
++        local_align[g] = s_al;
++        if (!padded_any)
++        {
++            log_orig_p = orig_p;
++            log_pad_p  = (NvU32)pad64;
++            log_s      = s_sz;
++            log_off    = (NvU32)off64;
++            log_al     = s_al;
++        }
++        padded_any = NV_TRUE;
++    }
++
++    if (padded_any && copy_to_user(up, info, sizeof(*info)) == 0)
++    {
++        if (gs_query_gpu_id(sp, ctl->hClient, ctl->hObject, &gpu_id))
++            gs_pe_firo_cache_store(gpu_id, local_off, local_align);
++        printk_ratelimited(KERN_INFO
++            "NVRM: gs_gb20x_gfxp_wfi: padded 0x20800a32 gpuId=0x%x preempt 0x%x -> 0x%x "
++            "(+PE_FIRO setup 0x%x @ +0x%x, align 0x%x)\n",
++            gpu_id, log_orig_p, log_pad_p, log_s, log_off, log_al);
++    }
++
++    kfree(info);
++    return NV_TRUE;
++}
++
++static NvBool gs_handle_gb20x_gfxp_ctl(
++    nvidia_stack_t *sp,
++    nv_state_t *nv,
++    nv_file_private_t *nvfp,
++    void *arg_copy,
++    size_t arg_size,
++    int *out_status
++)
++{
++    gs_gfxp_nvos54_t *ctl = arg_copy;
 +    gs_preempt_bind_params_t orig, mod;
 +    gs_mc_arch_info_t arch;
-+    gs_gfxp_nvos54_t arch_ctl;
-+    void __user *up;
++    gs_gfxp_rmapi_op_t rmapi_op;
++    const void __user *up;
++    int mode;
 +
 +    BUILD_BUG_ON(sizeof(gs_gfxp_nvos54_t) != 0x20U);
 +    BUILD_BUG_ON(offsetof(gs_gfxp_nvos54_t, params) != 0x10U);
 +    BUILD_BUG_ON(offsetof(gs_gfxp_nvos54_t, paramsSize) != 0x18U);
 +    BUILD_BUG_ON(offsetof(gs_gfxp_nvos54_t, status) != 0x1cU);
++    BUILD_BUG_ON(offsetof(gs_gfxp_rmapi_op_t, control) != 0x08U);
++    BUILD_BUG_ON(sizeof(gs_gr_route_info_t) != 0x10U);
++    BUILD_BUG_ON(offsetof(gs_gr_route_info_t, route) != 0x08U);
 +    BUILD_BUG_ON(sizeof(gs_preempt_bind_params_t) != 0x70U);
 +    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, vMemPtrs) != 0x10U);
 +    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, vMemPtrs) + GS_GFXP_BUF_SETUP * sizeof(NvU64) != 0x50U);
@@ -121,63 +546,146 @@
 +    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, cilpPreemptMode) != 0x5cU);
 +    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, grRouteInfo) != 0x60U);
 +    BUILD_BUG_ON(sizeof(gs_mc_arch_info_t) != 0x10U);
-+    BUILD_BUG_ON(sizeof(gs_mc_arch_info_t) > sizeof(gs_preempt_bind_params_t));
++    BUILD_BUG_ON(sizeof(gs_gpu_id_params_t) != 0x04U);
++    BUILD_BUG_ON(sizeof(gs_ctx_buf_entry_t) != 0x08U);
++    BUILD_BUG_ON(sizeof(gs_ctx_bufs_gr_t) != 0xd0U);
++    BUILD_BUG_ON(sizeof(gs_ctx_bufs_info_t) != 0x680U);
 +
-+    if (!READ_ONCE(gs_gb20x_gfxp_wfi) || !NV_IS_CTL_DEVICE(nv))
-+        return;
-+    if (arg_size != sizeof(*ctl) || ctl->cmd != GS_GFXP_CTRL_CMD_PREEMPTION_BIND)
-+        return;
-+    if ((ctl->flags & (GS_GFXP_NVOS54_FLAGS_IRQL_RAISED | GS_GFXP_NVOS54_FLAGS_FINN_SERIALIZED)) != 0U)
-+        return;
++    mode = READ_ONCE(gs_gb20x_gfxp_wfi);
++    if (!mode || !NV_IS_CTL_DEVICE(nv) || arg_size != sizeof(*ctl))
++        return NV_FALSE;
++
++    if (ctl->cmd == GS_GFXP_CTRL_CMD_GET_CTX_BUFS_INFO)
++        return gs_handle_gb20x_ctxbuf_pad(sp, nv, nvfp, arg_copy, arg_size, out_status);
++
++    if (ctl->cmd != GS_GFXP_CTRL_CMD_PREEMPTION_BIND)
++        return NV_FALSE;
++    if (ctl->flags != 0U)
++        return NV_FALSE;
 +    if (ctl->paramsSize != sizeof(orig) || ctl->params == 0ULL)
-+        return;
++        return NV_FALSE;
++    if (!gs_host_has_blackwell_gpu())
++        return NV_FALSE;
 +
-+    up = (void __user *)(unsigned long)ctl->params;
++    up = (const void __user *)(unsigned long)ctl->params;
 +    if (!access_ok(up, sizeof(orig)) || copy_from_user(&orig, up, sizeof(orig)) != 0)
-+        return;
++        return NV_FALSE;
 +
 +    /* Fast path: only non-pooled GFXP (mode=1) with missing PE_FIRO SETUP buffer */
 +    if ((orig.flags & GS_GFXP_FLAG_GFXP_SET) == 0U ||
 +        orig.gfxpPreemptMode != GS_GFXP_MODE_GFXP ||
 +        orig.vMemPtrs[GS_GFXP_BUF_SETUP] != 0ULL)
-+        return;
++        return NV_FALSE;
 +
-+    /* Runtime per-GPU check via NV2080_CTRL_CMD_MC_GET_ARCH_INFO (0x20801701),
-+     * temporarily reusing the calling thread's 0x70-B writable user buffer
-+     * (saved in orig and always restored on non-GB20x or error). */
-+    memset(&arch_ctl, 0, sizeof(arch_ctl));
-+    arch_ctl.hClient    = ctl->hClient;
-+    arch_ctl.hObject    = ctl->hObject;
-+    arch_ctl.cmd        = GS_GFXP_CTRL_CMD_MC_GET_ARCH_INFO;
-+    arch_ctl.params     = ctl->params;
-+    arch_ctl.paramsSize = sizeof(arch);
++    /* Validate (ctl->hClient, ctl->hObject) on ctl's own nvfp BEFORE any
++     * kernel-level RMAPI call. For cross-client binds (orig.hClient != ctl->hClient),
++     * allow privileged callers (NV_IS_SUSER(), e.g. nvidia-vgpu-mgr forwarding a
++     * guest client allocated on another /dev/nvidiactl fd under Linux's default
++     * VALIDATE_CLIENT_HANDLE_STRICT=NV_TRUE) without probing orig.hClient on nvfp;
++     * unprivileged cross-client calls fall through to stock rm_ioctl(). */
++    if (!gs_validate_caller_handle(sp, nv, nvfp, ctl->hClient, ctl->hObject))
++        return NV_FALSE;
++    if (orig.hClient != 0U && orig.hClient != ctl->hClient && !NV_IS_SUSER())
++        return NV_FALSE;
++    if (!gs_query_is_gb20x_pe_firo(sp, ctl->hClient, ctl->hObject, &arch))
++        return NV_FALSE;
 +
-+    memset(&arch, 0, sizeof(arch));
-+    if (rm_ioctl(sp, nv, nvfp, GS_GFXP_NV_ESC_RM_CONTROL, &arch_ctl, sizeof(arch_ctl)) == NV_OK &&
-+        arch_ctl.status == NV_OK &&
-+        copy_from_user(&arch, up, sizeof(arch)) == 0 &&
-+        gs_is_gb20x_pe_firo_impl(arch.architecture, arch.implementation))
++    /* Mode 1 (default, Real GFXP): tail-slice PE_FIRO SETUP from padded vMemPtrs[0] */
++    if (mode == 1 && orig.vMemPtrs[GS_GFXP_BUF_MAIN] != 0ULL)
 +    {
-+        mod = orig;
-+        mod.gfxpPreemptMode = GS_GFXP_MODE_WFI;
-+        memset(mod.vMemPtrs, 0, sizeof(mod.vMemPtrs));
-+        if (copy_to_user(up, &mod, sizeof(mod)) == 0)
++        NvU32 gpu_id = 0U, pe_off = 0U, pe_al = 0U;
++        gs_pe_firo_cache_entry_t slot;
++        NvBool have_slice = NV_FALSE;
++
++        if (gs_query_gpu_id(sp, ctl->hClient, ctl->hObject, &gpu_id) &&
++            gs_pe_firo_cache_lookup(gpu_id, &slot))
 +        {
-+            long hits = atomic_long_inc_return(&gs_gb20x_gfxp_wfi_hits);
-+            printk_ratelimited(KERN_INFO
-+                "NVRM: gs_gb20x_gfxp_wfi: downgraded GB20x (arch=0x%x impl=0x%x) "
-+                "0x20801211 GFXP mode=1 (vMemPtrs[8]=0) -> WFI "
-+                "(hits=%ld, hClient=0x%x, hChannel=0x%x)\n",
-+                arch.architecture, arch.implementation, hits,
-+                orig.hClient, orig.hChannel);
-+            return;
++            NvU32 rtype = orig.grRouteInfo.flags & GS_GFXP_ROUTE_TYPE_MASK;
++            if (slot.uniform && (rtype == GS_GFXP_ROUTE_TYPE_NONE || rtype == GS_GFXP_ROUTE_TYPE_ENGID))
++            {
++                NvU32 idx = (rtype == GS_GFXP_ROUTE_TYPE_ENGID) ?
++                            (NvU32)(orig.grRouteInfo.route & 0xFFFFFFFFULL) : 0U;
++                if (idx < GS_GFXP_ENG_MAX_GR && slot.pe_firo_offset[idx] != 0U)
++                {
++                    pe_off     = slot.pe_firo_offset[idx];
++                    pe_al      = slot.setup_align[idx];
++                    have_slice = NV_TRUE;
++                }
++            }
++            else
++            {
++                have_slice = gs_resolve_pe_firo_live(sp, ctl->hClient, ctl->hObject,
++                                                     &orig.grRouteInfo, &pe_off, &pe_al);
++            }
++        }
++
++        if (have_slice && pe_off != 0U && pe_al >= 0x1000U && (pe_al & (pe_al - 1U)) == 0U)
++        {
++            NvU64 setup_va = orig.vMemPtrs[GS_GFXP_BUF_MAIN] + (NvU64)pe_off;
++            if (setup_va > orig.vMemPtrs[GS_GFXP_BUF_MAIN] &&
++                setup_va <= GS_GFXP_VA_LIMIT &&
++                (setup_va & ((NvU64)pe_al - 1ULL)) == 0ULL)
++            {
++                mod = orig;
++                mod.vMemPtrs[GS_GFXP_BUF_SETUP] = setup_va;
++                /* Keep mod.gfxpPreemptMode = GS_GFXP_MODE_GFXP (1). */
++
++                memset(&rmapi_op, 0, sizeof(rmapi_op));
++                rmapi_op.op                 = GS_GFXP_NV04_CONTROL;
++                rmapi_op.control.hClient    = ctl->hClient;
++                rmapi_op.control.hObject    = ctl->hObject;
++                rmapi_op.control.cmd        = ctl->cmd;
++                rmapi_op.control.flags      = 0U;
++                rmapi_op.control.params     = (NvU64)(uintptr_t)&mod;
++                rmapi_op.control.paramsSize = sizeof(mod);
++                rm_kernel_rmapi_op(sp, &rmapi_op);
++
++                ctl->status = rmapi_op.control.status;
++                *out_status = 0;
++                {
++                    long hits = atomic_long_inc_return(&gs_gb20x_gfxp_slice_hits);
++                    printk_ratelimited(KERN_INFO
++                        "NVRM: gs_gb20x_gfxp_wfi: real_gfxp tail-sliced PE_FIRO vMemPtrs[8]=0x%llx "
++                        "(vMemPtrs[0]=0x%llx + 0x%x) keeping GFXP mode=1 "
++                        "(real_gfxp=%ld, wfi_fallback=%ld, gpuId=0x%x, hClient=0x%x, hChannel=0x%x, status=0x%x)\n",
++                        (unsigned long long)setup_va,
++                        (unsigned long long)orig.vMemPtrs[GS_GFXP_BUF_MAIN], pe_off,
++                        hits, atomic_long_read(&gs_gb20x_gfxp_wfi_hits),
++                        gpu_id, orig.hClient, orig.hChannel, ctl->status);
++                }
++                return NV_TRUE;
++            }
 +        }
 +    }
 +
-+    /* Non-GB20x (Ada/Ampere/Hopper/GB100/GB200) or query/copy failure: restore verbatim */
-+    if (copy_to_user(up, &orig, sizeof(orig)) != 0)
-+        printk_ratelimited(KERN_WARNING
-+            "NVRM: gs_gb20x_gfxp_wfi: failed to restore 0x20801211 user buffer\n");
++    /* Fallback (mode=2 forced WFI, unpadded pre-existing VM, or validation miss): WFI downgrade on GB20x */
++    mod = orig;
++    mod.gfxpPreemptMode = GS_GFXP_MODE_WFI;
++    memset(mod.vMemPtrs, 0, sizeof(mod.vMemPtrs));
++
++    memset(&rmapi_op, 0, sizeof(rmapi_op));
++    rmapi_op.op                 = GS_GFXP_NV04_CONTROL;
++    rmapi_op.control.hClient    = ctl->hClient;
++    rmapi_op.control.hObject    = ctl->hObject;
++    rmapi_op.control.cmd        = ctl->cmd;
++    rmapi_op.control.flags      = 0U;
++    rmapi_op.control.params     = (NvU64)(uintptr_t)&mod;
++    rmapi_op.control.paramsSize = sizeof(mod);
++    rm_kernel_rmapi_op(sp, &rmapi_op);
++
++    ctl->status = rmapi_op.control.status;
++    *out_status = 0;
++    {
++        long hits = atomic_long_inc_return(&gs_gb20x_gfxp_wfi_hits);
++        printk_ratelimited(KERN_INFO
++            "NVRM: gs_gb20x_gfxp_wfi: wfi_fallback downgraded GB20x (arch=0x%x impl=0x%x) "
++            "0x20801211 GFXP mode=1 (vMemPtrs[8]=0) -> WFI "
++            "(wfi_fallback=%ld, real_gfxp=%ld, hClient=0x%x, hChannel=0x%x, status=0x%x)\n",
++            arch.architecture, arch.implementation, hits,
++            atomic_long_read(&gs_gb20x_gfxp_slice_hits),
++            orig.hClient, orig.hChannel, ctl->status);
++    }
++    return NV_TRUE;
 +}
 +
  int
@@ -186,12 +694,15 @@
      struct file *file,
      unsigned int cmd,
      unsigned long i_arg)
-@@ -2932,6 +3082,9 @@
+@@ -2684,6 +3336,12 @@
          goto done;
      }
  
-+    if (arg_cmd == GS_GFXP_NV_ESC_RM_CONTROL)
-+        gs_sanitize_gb20x_gfxp_bind(sp, nv, &nvlfp->nvfp, arg_copy, arg_size);
++    if (arg_cmd == GS_GFXP_NV_ESC_RM_CONTROL &&
++        gs_handle_gb20x_gfxp_ctl(sp, nv, &nvlfp->nvfp, arg_copy, arg_size, &status))
++    {
++        goto done;
++    }
 +
      switch (arg_cmd)
      {

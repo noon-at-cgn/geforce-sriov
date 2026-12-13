@@ -15,11 +15,18 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/vm"
 )
 
+func stripTestVirshConnect(args []string) []string {
+	if len(args) >= 2 && args[0] == "-c" && args[1] == "qemu:///system" {
+		return args[2:]
+	}
+	return args
+}
+
 func TestStatusWindowsVM_LibvirtGuestAgent(t *testing.T) {
 	h := newHealthyTwoGPUHost()
 	h.LookPaths["virsh"] = "/usr/bin/virsh"
 
-	payload := strings.Join([]string{
+	body := strings.Join([]string{
 		"HwSchMode=2",
 		"HwSchModeManaged=1",
 		"HwSchModeTarget=2",
@@ -29,17 +36,20 @@ func TestStatusWindowsVM_LibvirtGuestAgent(t *testing.T) {
 		"BlackwellMig=0",
 		"AdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4Q",
 	}, "\n") + "\n"
-	b64 := base64.StdEncoding.EncodeToString([]byte(payload))
+	b64 := base64.StdEncoding.EncodeToString([]byte(body))
 
 	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-		if name == "virsh" && len(args) >= 3 && args[0] == "qemu-agent-command" && args[1] == "win11-gpu" {
-			var req map[string]any
-			_ = json.Unmarshal([]byte(args[2]), &req)
-			if req["execute"] == "guest-exec" {
-				return sys.ExecResult{Stdout: `{"return":{"pid":77}}`}, nil
-			}
-			if req["execute"] == "guest-exec-status" {
-				return sys.ExecResult{Stdout: `{"return":{"exited":true,"exitcode":0,"out-data":"` + b64 + `"}}`}, nil
+		if name == "virsh" {
+			sub := stripTestVirshConnect(args)
+			if len(sub) >= 3 && sub[0] == "qemu-agent-command" && sub[1] == "win11-gpu" {
+				var req map[string]any
+				_ = json.Unmarshal([]byte(sub[len(sub)-1]), &req)
+				if req["execute"] == "guest-exec" {
+					return sys.ExecResult{Stdout: `{"return":{"pid":77}}`}, nil
+				}
+				if req["execute"] == "guest-exec-status" {
+					return sys.ExecResult{Stdout: `{"return":{"exited":true,"exitcode":0,"out-data":"` + b64 + `"}}`}, nil
+				}
 			}
 		}
 		return sys.ExecResult{ExitCode: 1}, nil
@@ -82,8 +92,8 @@ func TestReport_ModuleParamsHostEnvVMSummaryAndWFICollapsing(t *testing.T) {
 	h.AddFile("/sys/bus/pci/devices/0000:04:00.2/nvidia/vgpu_params", "override_bar1_size=1\n")
 	h.AddFile("/sys/bus/pci/devices/0000:04:00.2/resource", "0x00000000fb000000 0x00000000fbffffff 0x0000000000040200\n0x00000000c0000000 0x00000000cfffffff 0x000000000014220c\n")
 
-	secretDomainXML := `<domain type='kvm'>
-  <name>top-secret-finance-win11</name>
+	privateDomainXML := `<domain type='kvm'>
+  <name>finance-vm-win11</name>
   <metadata>
     <geforce-sriov:vgpu xmlns:geforce-sriov="https://github.com/noon-at-cgn/geforce-sriov/ns/1" vf="0000:04:00.2" type="1519"/>
   </metadata>
@@ -109,11 +119,12 @@ func TestReport_ModuleParamsHostEnvVMSummaryAndWFICollapsing(t *testing.T) {
 	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 		switch name {
 		case "virsh":
-			switch args[0] {
+			sub := stripTestVirshConnect(args)
+			switch sub[0] {
 			case "list":
-				return sys.ExecResult{Stdout: " Id Name State\n - top-secret-finance-win11 shut off\n"}, nil
+				return sys.ExecResult{Stdout: "finance-vm-win11\n"}, nil
 			case "dumpxml":
-				return sys.ExecResult{Stdout: secretDomainXML}, nil
+				return sys.ExecResult{Stdout: privateDomainXML}, nil
 			case "domstate":
 				return sys.ExecResult{Stdout: "shut off\n"}, nil
 			}
@@ -154,7 +165,7 @@ func TestReport_ModuleParamsHostEnvVMSummaryAndWFICollapsing(t *testing.T) {
 
 	// Must NOT leak real domain name, misleading mdev=0, or omitted middle WFI line #10!
 	for _, forbidden := range []string{
-		"top-secret-finance-win11",
+		"finance-vm-win11",
 		"mdev=0",
 		"downgraded ctx #10",
 	} {
@@ -169,8 +180,8 @@ func TestReport_GuestProbePermissionPromptAndSanitization(t *testing.T) {
 		h := newHealthyTwoGPUHost()
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 
-		winXML := `<domain type='kvm'><name>secret-win</name><os firmware='efi'><type machine='pc-q35-9.0'>hvm</type></os><features><hyperv/></features><devices><hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x04' slot='0x00' function='0x2'/></source></hostdev><channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel></devices></domain>`
-		linXML := `<domain type='kvm'><name>secret-lin</name><os firmware='efi'><type machine='pc-q35-9.0'>hvm</type></os><devices><hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x04' slot='0x00' function='0x3'/></source></hostdev><channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel></devices></domain>`
+		winXML := `<domain type='kvm'><name>guest-win</name><os firmware='efi'><type machine='pc-q35-9.0'>hvm</type></os><features><hyperv/></features><devices><hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x04' slot='0x00' function='0x2'/></source></hostdev><channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel></devices></domain>`
+		linXML := `<domain type='kvm'><name>guest-lin</name><os firmware='efi'><type machine='pc-q35-9.0'>hvm</type></os><devices><hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x04' slot='0x00' function='0x3'/></source></hostdev><channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel></devices></domain>`
 
 		winOut := strings.Join([]string{
 			"guest_os=windows",
@@ -183,8 +194,8 @@ func TestReport_GuestProbePermissionPromptAndSanitization(t *testing.T) {
 			"HiberbootEnabled=0",
 			"adapter=NVIDIA RTX PRO 6000 | pci=VEN_10DE&DEV_2BB1 | status=OK | err=0 | drv=32.0.15.8253 | inf=oem4.inf",
 			"event=2026-12-05T05:00:00Z | provider=nvlddmkm | id=153 | level=Warning",
-			"LicenseServer=https://10.0.0.99/token-secret-xyz",
-			"leak_ip=192.168.1.55 leak_host=lab-node01 leak_uuid=11111111-2222-3333-4444-555555555555",
+			"LicenseServer=https://203.0.113.99/sample-redact-token",
+			"leak_ip=198.51.100.55 leak_host=test-node01 leak_uuid=11111111-2222-3333-4444-555555555555",
 		}, "\n")
 		linOut := strings.Join([]string{
 			"guest_os=linux",
@@ -196,7 +207,7 @@ func TestReport_GuestProbePermissionPromptAndSanitization(t *testing.T) {
 			"drm_display_helper=yes",
 			"dri_cards=/dev/dri/card0",
 			"session_type=wayland",
-			"user_path=/home/alice/secrets",
+			"user_path=/home/example/private",
 			"LicenseStatus=Licensed",
 		}, "\n")
 
@@ -204,33 +215,34 @@ func TestReport_GuestProbePermissionPromptAndSanitization(t *testing.T) {
 			if name != "virsh" {
 				return sys.ExecResult{ExitCode: 1}, nil
 			}
-			switch args[0] {
+			sub := stripTestVirshConnect(args)
+			switch sub[0] {
 			case "list":
-				return sys.ExecResult{Stdout: " Id Name State\n 1 secret-lin running\n 2 secret-win running\n"}, nil
+				return sys.ExecResult{Stdout: "guest-lin\nguest-win\n"}, nil
 			case "domstate":
 				return sys.ExecResult{Stdout: "running\n"}, nil
 			case "dumpxml":
-				if args[1] == "secret-win" {
+				if sub[1] == "guest-win" {
 					return sys.ExecResult{Stdout: winXML}, nil
 				}
 				return sys.ExecResult{Stdout: linXML}, nil
 			case "qemu-agent-command":
 				var req map[string]any
-				_ = json.Unmarshal([]byte(args[2]), &req)
+				_ = json.Unmarshal([]byte(sub[len(sub)-1]), &req)
 				if req["execute"] == "guest-exec" {
 					*guestExecCalls++
 					pid := 101
-					if args[1] == "secret-win" {
+					if sub[1] == "guest-win" {
 						pid = 102
 					}
 					return sys.ExecResult{Stdout: fmt.Sprintf(`{"return":{"pid":%d}}`, pid)}, nil
 				}
 				if req["execute"] == "guest-exec-status" {
-					payload := linOut
-					if args[1] == "secret-win" {
-						payload = winOut
+					outData := linOut
+					if sub[1] == "guest-win" {
+						outData = winOut
 					}
-					return sys.ExecResult{Stdout: `{"return":{"exited":true,"exitcode":0,"out-data":"` + base64.StdEncoding.EncodeToString([]byte(payload)) + `"}}`}, nil
+					return sys.ExecResult{Stdout: `{"return":{"exited":true,"exitcode":0,"out-data":"` + base64.StdEncoding.EncodeToString([]byte(outData)) + `"}}`}, nil
 				}
 			}
 			return sys.ExecResult{ExitCode: 1}, nil
@@ -275,7 +287,7 @@ func TestReport_GuestProbePermissionPromptAndSanitization(t *testing.T) {
 			"nvidia_version=580.159.03",
 			"drm_display_helper=yes",
 			"session_type=wayland",
-			"/home/<user>/secrets",
+			"/home/<user>/private",
 			"<ip>",
 			"<uuid>",
 		} {
@@ -286,15 +298,15 @@ func TestReport_GuestProbePermissionPromptAndSanitization(t *testing.T) {
 		// Zero leaks of license lines, IPs, hostnames, UUIDs, real VM names, or usernames!
 		for _, forbidden := range []string{
 			"LicenseServer",
-			"token-secret-xyz",
+			"sample-redact-token",
 			"LicenseStatus",
-			"192.168.1.55",
-			"10.0.0.99",
-			"lab-node01",
+			"198.51.100.55",
+			"203.0.113.99",
+			"test-node01",
 			"11111111-2222-3333-4444-555555555555",
-			"secret-win",
-			"secret-lin",
-			"/home/alice",
+			"guest-win",
+			"guest-lin",
+			"/home/example",
 		} {
 			if strings.Contains(body, forbidden) {
 				t.Errorf("report leaked sensitive token %q:\n%s", forbidden, body)
@@ -402,4 +414,243 @@ func TestUninstall_RemovesOnlyManagedLibvirtHook(t *testing.T) {
 			t.Fatalf("custom user libvirt hook must be preserved, got %q (err=%v)", string(got), err)
 		}
 	})
+}
+
+func TestReport_DmesgJournalctlFallbackAndWindowsProbeTimeout(t *testing.T) {
+	t.Run("journalctl-kb-fallback-when-dmesg-fails", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		sawJournalctlKB := false
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			switch name {
+			case "dmesg":
+				return sys.ExecResult{ExitCode: 1, Stderr: "dmesg: read kernel buffer failed: Operation not permitted\n"}, nil
+			case "journalctl":
+				if len(args) >= 3 && args[0] == "-k" && args[1] == "-b" && args[2] == "--no-pager" {
+					sawJournalctlKB = true
+					return sys.ExecResult{
+						ExitCode: 0,
+						Stdout:   "Dec 09 12:00:00 host kernel: NVRM: loading NVIDIA UNIX x86_64 Kernel Module  620.70.04\nDec 09 12:00:01 host kernel: unrelated line\n",
+					}, nil
+				}
+			}
+			return sys.ExecResult{ExitCode: 1}, nil
+		}
+
+		var out, errBuf bytes.Buffer
+		rc := RunReportArgs(context.Background(), h, "0.6.4", []string{"--no-guest-probe"}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("report rc=%d stderr=%s", rc, errBuf.String())
+		}
+		if !sawJournalctlKB {
+			t.Fatalf("expected journalctl -k -b --no-pager fallback when dmesg fails")
+		}
+		body := out.String()
+		if !strings.Contains(body, "NVRM: loading NVIDIA UNIX x86_64 Kernel Module  620.70.04") {
+			t.Fatalf("expected filtered kernel log from journalctl -k -b:\n%s", body)
+		}
+		if strings.Contains(body, "(dmesg unavailable)") {
+			t.Fatalf("must not report (dmesg unavailable) when journalctl -k -b succeeded:\n%s", body)
+		}
+	})
+
+	t.Run("windows-guest-probe-uses-10s-timeout-and-linux-uses-5s", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.LookPaths["qm"] = "/usr/sbin/qm"
+		h.AddFile("/etc/pve/qemu-server/101.conf", "name: win11\nostype: win11\nhostpci0: 0000:04:00.2,pcie=1\n")
+		h.AddFile("/etc/pve/qemu-server/102.conf", "name: ubuntu\nostype: l26\nhostpci0: 0000:04:00.3,pcie=1\n")
+
+		timeouts := make(map[string]string)
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			if name == "qm" && len(args) >= 1 && args[0] == "list" {
+				return sys.ExecResult{Stdout: "VMID NAME STATUS\n101 win11 running\n102 ubuntu running\n"}, nil
+			}
+			if name == "qm" && len(args) >= 5 && args[0] == "guest" && args[1] == "exec" {
+				vmid := args[2]
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "--timeout" {
+						timeouts[vmid] = args[i+1]
+					}
+				}
+				if vmid == "101" {
+					return sys.ExecResult{Stdout: `{"exitcode":0,"exited":1,"out-data":"guest_os=windows\n"}`}, nil
+				}
+				return sys.ExecResult{Stdout: `{"exitcode":0,"exited":1,"out-data":"guest_os=linux\n"}`}, nil
+			}
+			return sys.ExecResult{ExitCode: 1}, nil
+		}
+
+		var out, errBuf bytes.Buffer
+		rc := RunReportArgs(context.Background(), h, "0.6.4", []string{"--probe-guests"}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("report rc=%d stderr=%s", rc, errBuf.String())
+		}
+		if timeouts["101"] != "10" {
+			t.Fatalf("Windows guest probe timeout = %q, want 10", timeouts["101"])
+		}
+		if timeouts["102"] != "5" {
+			t.Fatalf("Linux guest probe timeout = %q, want 5", timeouts["102"])
+		}
+	})
+}
+
+func TestFilterRelevantLogs_RetainsModuleDecompressionAndSymbolErrors(t *testing.T) {
+	raw := strings.Join([]string{
+		"[   1.000000] systemd[1]: Started foo.service.",
+		"[  12.345678] module: x86/modules: decompression failed with status 5",
+		"[  12.400000] module_foo: Unknown symbol bar_baz (err -2)",
+		"[  12.500000] module_foo: disagrees about version of symbol qux_sym",
+		"[  12.600000] completely unrelated kernel message",
+	}, "\n")
+
+	got := filterRelevantLogs(raw, 50)
+	for _, want := range []string{
+		"decompression failed with status 5",
+		"Unknown symbol bar_baz",
+		"disagrees about version of symbol qux_sym",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("filterRelevantLogs stripped required diagnostic line %q:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{
+		"Started foo.service",
+		"completely unrelated kernel message",
+	} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("filterRelevantLogs kept unrelated line %q:\n%s", unwanted, got)
+		}
+	}
+}
+
+func TestReport_WindowsProbeQueriesServiceRootKey(t *testing.T) {
+	// Bug 3 regression: install.ps1 / driver-setting.ps1 writes RMSetVgpuGspPluginOffloadMode
+	// to HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm (not only \Parameters).
+	for _, want := range []string{
+		`Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm' -Name 'RMSetVgpuGspPluginOffloadMode'`,
+		`Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters' -Name 'RmDisableVgpuHwsBypass','RMSetVgpuGspPluginOffloadMode'`,
+		`service_RMSetVgpuGspPluginOffloadMode=$offVal`,
+	} {
+		if !strings.Contains(reportWindowsProbePS, want) {
+			t.Errorf("reportWindowsProbePS missing %q:\n%s", want, reportWindowsProbePS)
+		}
+	}
+}
+
+func TestSanitize_ShortHostnameBoundaryAndCustomShmemAndWinHAGS(t *testing.T) {
+	raw := strings.Join([]string{
+		"kernel:  7.0.14-16-pve",
+		"warn:    7.0.14-12-pve (build record mismatch)",
+		"vm#1: state=stopped os=win11 machine=pc-q35-11.0+pve2 bios=ovmf video=none shmem=custom-vm104-ring:256M hyperv=true",
+		"vm#2: state=stopped os=win11 machine=pc-q35-9.0 bios=ovmf video=none shmem=looking-glass:64M hyperv=true",
+		"path:    /etc/pve/qemu-server/100.conf",
+		"pkg:     pve-manager 8.3",
+		"Hostname: pve",
+		"ssh:     root@pve",
+		"fqdn:    pve.local and pve.example.lan",
+		"Dec 12 17:44:21 pve nvidia-vgpud[1234]: started",
+		"Windows guest HAGS (VM 9642):",
+		"Windows guest HAGS (vm#2):",
+	}, "\n")
+
+	clean := Sanitize(raw, "pve.example.lan", "pve")
+
+	for _, preserved := range []string{
+		"kernel:  7.0.14-16-pve",
+		"7.0.14-12-pve (build record mismatch)",
+		"machine=pc-q35-11.0+pve2",
+		"shmem=<redacted>:256M",
+		"shmem=looking-glass:64M",
+		"/etc/pve/qemu-server/100.conf",
+		"pve-manager 8.3",
+		"Hostname: <redacted>",
+		"ssh:     root@<redacted>",
+		"fqdn:    <redacted>.local and <redacted>",
+		"Dec 12 17:44:21 <redacted> nvidia-vgpud[1234]: started",
+		"Windows guest HAGS (<redacted>):",
+		"Windows guest HAGS (vm#2):",
+	} {
+		if !strings.Contains(clean, preserved) {
+			t.Errorf("Sanitize missing expected output %q:\n%s", preserved, clean)
+		}
+	}
+	for _, forbidden := range []string{
+		"7.0.14-16-<redacted>",
+		"+<redacted>2",
+		"custom-vm104-ring",
+		"Hostname: pve",
+		"root@pve",
+		"pve.local",
+		"pve.example.lan",
+		"Dec 12 17:44:21 pve ",
+		"VM 9642",
+	} {
+		if strings.Contains(clean, forbidden) {
+			t.Errorf("Sanitize leaked or clobbered %q:\n%s", forbidden, clean)
+		}
+	}
+}
+
+func TestReport_AnonymizesWindowsVMIDAndCustomShmem(t *testing.T) {
+	h := newHealthyTwoGPUHost()
+	h.HostName = "pve"
+	h.Kernel = "7.0.14-16-pve"
+	h.LookPaths["qm"] = "/usr/sbin/qm"
+	h.AddFile("/etc/pve/qemu-server/104.conf", strings.Join([]string{
+		"name: desktop-104",
+		"machine: pc-q35-11.0+pve2",
+		"bios: ovmf",
+		"ostype: win11",
+		"hostpci0: 0000:04:00.2,pcie=1,mdev=nvidia-1521",
+		"args: -device ivshmem-plain,memdev=ivshmem -object memory-backend-file,id=ivshmem,share=on,mem-path=/dev/shm/custom-vm104-ring,size=256M",
+	}, "\n")+"\n")
+	h.AddFile("/etc/pve/qemu-server/9642.conf", strings.Join([]string{
+		"name: win11-test-9642",
+		"machine: pc-q35-11.0+pve2",
+		"bios: ovmf",
+		"ostype: win11",
+		"hostpci0: 0000:04:00.3,pcie=1,mdev=nvidia-1521",
+	}, "\n")+"\n")
+
+	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+		if name == "qm" && len(args) >= 1 && args[0] == "list" {
+			return sys.ExecResult{Stdout: "VMID NAME STATUS\n104 desktop-104 stopped\n9642 win11-test-9642 running\n"}, nil
+		}
+		if name == "qm" && len(args) >= 3 && args[0] == "guest" && args[1] == "exec" && args[2] == "9642" {
+			return sys.ExecResult{
+				ExitCode: 0,
+				Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=1\nHwSchModeTarget=2\nRmDisableVgpuHwsBypass=1\nRmDisableVgpuHwsBypassManaged=1\nBlackwell=1\nBlackwellMig=0\nAdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4Q\n"}`,
+			}, nil
+		}
+		return sys.ExecResult{ExitCode: 1}, nil
+	}
+
+	var out, errBuf bytes.Buffer
+	rc := RunReportArgs(context.Background(), h, "0.6.4", []string{"--no-guest-probe", "--windows-vm", "9642"}, &out, &errBuf)
+	if rc != ExitOK {
+		t.Fatalf("report rc=%d stderr=%s", rc, errBuf.String())
+	}
+	body := out.String()
+	for _, want := range []string{
+		"kernel:  7.0.14-16-pve",
+		"Windows guest HAGS (vm#2):",
+		"vm#1: state=stopped os=win11 machine=pc-q35-11.0+pve2",
+		"shmem=<redacted>:256M",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("report missing %q:\n%s", want, body)
+		}
+	}
+	for _, forbidden := range []string{
+		"VM 9642",
+		"9642",
+		"custom-vm104-ring",
+		"desktop-104",
+		"win11-test-9642",
+		"7.0.14-16-<redacted>",
+		"pc-q35-11.0+<redacted>2",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("report leaked or clobbered %q:\n%s", forbidden, body)
+		}
+	}
 }

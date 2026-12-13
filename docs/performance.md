@@ -8,7 +8,7 @@ Bare-metal host vs. vGPU VM benchmarks measured across compute, AI, media, high-
 
 **Test setup:** RTX 5060 Ti 16 GB (Blackwell) on a Proxmox VE host (dual Xeon E5-2696 v4), 8 vCPUs / 16 GB RAM per side, NVIDIA host `580.159.01` / guest `580.159.03`, vsync off, median of 3 runs. Host ran on the full 16 GB card; VM was Debian 12 on an 8 GB `RTX PRO 6000 Blackwell DC-8Q` vGPU (second VM powered off).
 
-| Benchmark | Host | VM (default 60 FPS cap) | VM (`--fps-cap=off`) | VM % of host (cap on / off) |
+| Benchmark | Host | VM (60 FPS cap on) | VM (`--fps-cap=off`, default) | VM % of host (cap on / off) |
 |---|---:|---:|---:|---|
 | Blender OptiX `monster` (samples/min) | 2095.5 | 2120.4 | - | 101% |
 | Blender OptiX `junkshop` (samples/min) | 1208.6 | 1212.4 | - | 100% |
@@ -23,7 +23,7 @@ Bare-metal host vs. vGPU VM benchmarks measured across compute, AI, media, high-
 | Superposition 1080p Extreme, OpenGL (FPS) | 60.4 | 58.4 | 60.0 | 97% / 99% |
 
 - **Compute, AI, transcoding, and heavy 3D match bare metal** (99% to 101%, within run-to-run noise).
-- **Default 60 FPS cap:** NVIDIA's `best-effort` limiter holds OpenGL apps at 60 FPS (45 FPS on B profiles). Disable it with `sudo geforce-sriov setup --fps-cap=off` ([Schedulers and FPS cap](configuration.md#schedulers-and-fps-cap)).
+- **60 FPS frame-rate cap off by default:** NVIDIA's stock `best-effort` limiter caps all Direct3D, Vulkan, OpenGL, and desktop/compositor rendering to 60 FPS (45 FPS on B profiles). `geforce-sriov` defaults `frame_rate_cap=off` (`frame_rate_limiter=0`) under `best-effort` so VMs run uncapped; re-enable NVIDIA's cap with `sudo geforce-sriov setup --fps-cap=default` ([Schedulers and FPS cap](configuration.md#schedulers-and-fps-cap)).
 
 ## High-FPS present latency and frame pacing
 

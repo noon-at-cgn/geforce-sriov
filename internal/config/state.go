@@ -19,6 +19,8 @@ const (
 	LockPath                = "/run/geforce-sriov/lock"
 	ActivatingPath          = "/run/geforce-sriov/activating"
 	TypeTableBootPath       = "/run/geforce-sriov/type-table-boot"
+	VGPUDOKPath             = "/run/geforce-sriov/vgpud.ok"
+	VGPUMgrPIDPath          = "/run/geforce-sriov/nvidia-vgpu-mgr.pid"
 	DriverBuildPath         = "/var/lib/geforce-sriov/driver-build"
 	DriverBuildsDir         = "/var/lib/geforce-sriov/driver-builds"
 	StockDir                = "/var/lib/geforce-sriov/stock"
@@ -28,6 +30,7 @@ const (
 	TypeTableXMLPath        = "/var/lib/geforce-sriov/vgpuConfig.xml"
 	TypeTableRecordPath     = "/var/lib/geforce-sriov/type-table"
 	VGPUDEnvPath            = "/var/lib/geforce-sriov/vgpud-type-table.env"
+	VGPUDLaunchEnvPath      = "/var/lib/geforce-sriov/vgpud-launch.env"
 	VMBackupsDir            = "/var/lib/geforce-sriov/vm-backups"
 	InputsDir               = "/var/lib/geforce-sriov/inputs"
 	BackupDir               = "/var/lib/geforce-sriov/backup"
@@ -39,7 +42,7 @@ const (
 	DefaultSRIOVTool        = "/usr/lib/nvidia/sriov-manage"
 	DefaultStorage          = "local"
 	MaxConfigBytes          = 65536
-	MaxConfigKeys           = 128
+	MaxConfigKeys           = 512
 )
 
 // DriverBuildPathForKernel returns /var/lib/geforce-sriov/driver-builds/<kernel>.
@@ -538,4 +541,16 @@ func ParsePrepareAttempt(data []byte) PrepareAttempt {
 // FormatPrepareAttempt serializes PrepareAttempt as key=value.
 func FormatPrepareAttempt(p PrepareAttempt) []byte {
 	return []byte(fmt.Sprintf("boot_id=%s\nreason=%s\n", p.BootID, p.Reason))
+}
+
+// PLMPinnedReasonPrefix marks a prepare-attempt lock written when
+// geforce_sriov_plm remains pinned in the kernel (unquiesced firmware/DMA).
+// Such locks require a cold power cycle and cannot be safely bypassed with
+// --clear-lock or --force.
+const PLMPinnedReasonPrefix = "plm-pinned:"
+
+// IsPLMPinnedReason reports whether a prepare-attempt reason records a
+// kernel-pinned geforce_sriov_plm module.
+func IsPLMPinnedReason(reason string) bool {
+	return strings.HasPrefix(strings.TrimSpace(reason), PLMPinnedReasonPrefix)
 }

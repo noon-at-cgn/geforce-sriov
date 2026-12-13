@@ -3,12 +3,13 @@
 # /etc/geforce-sriov/config, and on a host that is set up setup refuses another file.
 #
 # Format (shared by the CLI and the hook in nvidia-vgpud):
-# - at most 65536 bytes
+# - at most 65536 bytes and 512 keys
 # - one key=value per line
 # - keys match [a-z0-9_.:]+ (lowercase letters, digits, _ . and :)
-# - a line whose first byte is '#' is a comment
+# - full-line and inline '#' comments are ignored
 # - empty lines are ignored
-# - no spaces, tabs or '\r' anywhere in a line (required by the hook; the CLI normalizes on write)
+# - leading/trailing spaces or tabs, spaces/tabs around '=', and trailing '\r' (CRLF) are trimmed
+# - whitespace inside keys or values and control characters ('\v', '\f', '\0', embedded '\r') are rejected
 # - values cannot be empty
 # - a duplicate key makes the whole file invalid
 # The CLI warns and ignores unknown keys. The hook ignores keys it does not use.
@@ -16,9 +17,9 @@
 # `geforce-sriov setup` writes this file with bdfs= set. This example lists
 # every key. It selects no GPU, so nothing would be activated with it as is.
 #
-# d3cold: optional override (`off` is the only value). `geforce-sriov activate`
-# disables D3cold automatically on listed laptop GPUs without this key. Set
-# d3cold=off by hand only to force the same protection on an unlisted laptop GPU.
+# d3cold: optional override (`auto`, `on`, or `off`). `geforce-sriov activate`
+# disables D3cold automatically on listed laptop GPUs when set to `auto` or absent.
+# Set d3cold=off by hand to force the same protection on an unlisted laptop GPU.
 # Absent: automatic detection for listed laptops.
 #d3cold=off
 #
@@ -46,41 +47,60 @@
 # does not complete. pci=noari on the kernel command line also forces it off.
 ari=on
 #
-# host_display: host display mode on the boot display GPU (off|console|desktop).
+# host_display: host display mode on the host display GPU(s) (off|console|desktop).
 # - off (default): build no display modules, matching NVIDIA's vGPU host. A monitor
 #   on the boot GPU goes dark or stays on startup text once geforce-sriov takes it;
 #   reach the host over SSH or the Proxmox VE web interface.
 # - console: build nvidia-modeset and nvidia-drm for the boot GPU so the host TTY
 #   and framebuffer console keep working. Other selected GPUs serve VMs only.
 # - desktop: same as console, plus install NVIDIA's host X11/Wayland/OpenGL/Vulkan
-#   libraries from the Linux guest package so a host desktop can run on the boot GPU.
+#   libraries from the Linux guest package so a host desktop or PRIME render offload
+#   can run on the NVIDIA GPU(s).
 # NVIDIA does not officially support a host display on a vGPU card. A host display
 # uses VRAM, so the largest vGPU types can fail to start while it runs. Changing
 # between off and console/desktop rebuilds NVIDIA's modules and needs a cold power
-# cycle when the boot display GPU is selected. Changing between console and desktop
-# installs or removes host libraries with `sudo geforce-sriov setup --host-display=...`
-# (restart your display manager afterwards).
+# cycle when the boot display GPU is selected. Changing between console (fbdev=1)
+# and desktop (fbdev=0 under host_fbdev=auto) installs or removes host libraries with
+# `sudo geforce-sriov setup --host-display=...` and requires a reboot when
+# nvidia_drm is already loaded with the opposite fbdev parameter.
 host_display=off
+#
+# host_display_gpu: optional override selecting which NVIDIA PF BDF(s) are allowed
+# into nvidia-modeset and nvidia-drm (auto, a single BDF, or comma-separated BDFs).
+# Absent / auto: includes boot_vga=1 NVIDIA GPUs, unselected desktop NVIDIA GPUs,
+# secondary NVIDIA GPUs with connected monitors, and on hybrid iGPU + NVIDIA dGPU
+# hosts under host_display=desktop, the selected NVIDIA PRIME PF(s).
+#host_display_gpu=auto
+#host_display_gpu=0000:01:00.0
+#
+# host_fbdev: control nvidia_drm's fbdev=0|1 parameter when host_display is console
+# or desktop (auto|on|off).
+# - auto (default): console uses fbdev=1 (TTY framebuffer); desktop uses fbdev=0
+#   to avoid fbcon VT-switch lockups on affected kernels.
+# - on: force fbdev=1 (enables /dev/fb0 and text TTYs in desktop mode).
+# - off: force fbdev=0.
+#host_fbdev=auto
 #
 # host_cuda: build nvidia-uvm and install NVIDIA's CUDA library, its NVENC and
 # NVDEC libraries and its CUDA programs (MPS, nvidia-persistenced, which is not
 # started), so that CUDA and video programs (ffmpeg) can run on the host
 # (on|off). Orthogonal to host_display (works with off, console, or desktop).
 # Needs the Linux driver package. The files go where NVIDIA's installer puts them
-# (such as /usr/lib/x86_64-linux-gnu and /usr/bin). Off unless set. NVIDIA does not
-# officially support host CUDA on a vGPU card. Turning it on or off builds NVIDIA's
-# modules again and takes effect at the next boot.
+# (such as /usr/lib/x86_64-linux-gnu and /usr/bin). Off by default (auto-enabled by
+# setup when host_display=desktop unless --host-cuda=off or mixed vf_types is set).
+# NVIDIA does not officially support host CUDA on a vGPU card. Turning it on or off
+# builds NVIDIA's modules again and takes effect at the next boot.
 # For host_cuda and host_display=desktop alike: a file of another package in the
 # way is set aside first (dpkg-divert for a Debian package, else a move to
 # /var/lib/geforce-sriov/backup). Turning off or uninstalling restores each file.
 host_cuda=off
 #
 # p2p: host Type 2 BAR1 GPU-to-GPU peer-to-peer support (off|on|cross).
-# Per D-DEFAULT-DC-WS, defaults to on (workstation/datacenter default).
-# Requires host driver R620 (620.x+) and at least two selected GPUs with
-# Resizable BAR (BAR1 >= 1 GiB). Type-2 BAR1 P2P works with stock BIOS ACS
-# enabled via the root complex; disabling ACS in BIOS is optional for direct
-# switch or peer routing.
+# Defaults to on on multi-GPU R580 and R620+ hosts when at least two selected
+# GPUs have Resizable BAR (BAR1 >= 1 GiB). Explicit CUDA P2P (cuMemcpyPeer) and
+# UVM Managed Memory BAR1 P2P work on both R580 and R620+. Type 2
+# BAR1 P2P works with stock BIOS ACS enabled via the root complex; disabling
+# ACS in BIOS is optional for direct switch or peer routing.
 # - on (default): same-generation BAR1 P2P kernel patches and RMPcieP2PType=1;
 #   RMForceStaticBar1=1 (no libcuda changes).
 # - off: disable P2P patches and registry dwords (stock driver and stock libcuda.so).
@@ -91,31 +111,33 @@ p2p=on
 #
 # vf_bar1 / vf_bar1.ADDRESS: zero-patch VF Resizable BAR (ReBAR) aperture size
 # (auto|off|64m|128m|256m|512m|1g|2g|4g|8g|16g|32g, or raw MiB 64..32768).
-# Per D-DEFAULT-DC-WS, defaults to auto (sizes each VF BAR1 cleanly up to the
-# host PCIe root-port window and sets override_bar1_size=1 in vgpu_params).
+# Defaults to auto (sizes each VF BAR1 cleanly up to the host PCIe root-port
+# window and sets override_bar1_size=1 in vgpu_params).
 # Set off to keep stock 256M VF BAR1. Per-card vf_bar1.ADDRESS overrides global.
 vf_bar1=auto
 #vf_bar1.0000:01:00.0=4g
 #
 # live_migration: vGPU live migration and suspend/resume support (on|off).
-# Per D-DEFAULT-DC-WS, defaults to on (2-byte vgpu-live-migration patch;
-# runtime kill-switch RmEnableKvmVgpuMigration=0 remains available).
+# Defaults to on (2-byte vgpu-live-migration patch; runtime kill-switch
+# RmEnableKvmVgpuMigration=0 remains available).
 live_migration=on
 #
-# dc_unlocks: bare-metal datacenter & workstation RM unlocks (on|off).
-# Per D-DEFAULT-DC-WS, defaults to on (dc-info-tesla, dc-bw-atomics, dc-brand-quadro).
+# dc_unlocks: bare-metal datacenter & workstation RM feature set (on|off).
+# Defaults to on (dc-info-tesla, dc-bw-atomics, dc-brand-quadro,
+# dc-nvenc-unlimited, dc-cuda-p0-clocks, dc-gr-ws-caps-nocaps4,
+# dc-w2-present-pace, and related workstation/datacenter rows).
 dc_unlocks=on
 #
-# tensor_fp32: unlock full 2x FP32-accumulate Tensor Core throughput on Ampere
+# tensor_fp32: enable full 2x FP32-accumulate Tensor Core throughput on Ampere
 # (GA10x) and Ada (AD10x) GPUs before the NVIDIA driver loads (on|off).
 # Defaults to on. Writes SM Speed-Select registers 0x0082381c and 0x00823820
-# once the 4-slot booter PLM unlock opens 0x00823804; survives PF FLR and
+# once the 4-slot booter PLM permission update opens 0x00823804; survives PF FLR and
 # applies to the host and all vGPU VMs with no driver edits. No effect on Blackwell.
 tensor_fp32=on
 #
-# mig: Blackwell Universal MIG / SMG unlock rows (on|off).
-# Per D-DEFAULT-DC-WS, defaults to on (applied only on R620+ hosts with a
-# selected Blackwell GB202..GB207 GPU; zero MIG rows on R580 or Ampere/Ada).
+# mig: Blackwell Universal MIG / SMG feature rows (on|off).
+# Defaults to on (applied only on R620+ hosts with a selected Blackwell
+# GB202..GB207 GPU; zero MIG rows on R580 or Ampere/Ada).
 # Set mig=off to opt out.
 mig=on
 #
@@ -151,18 +173,18 @@ msix=on
 # `geforce-sriov status` names the limit.
 #vfs=4
 #
-# sriov_manage: the NVIDIA tool that `geforce-sriov activate` uses to enable the VFs
-# of a selected GPU that has none.
+# sriov_manage: optional custom override path for NVIDIA's sriov-manage helper.
+# By default, `geforce-sriov activate` enables SR-IOV VFs natively via sysfs
+# unless sriov_manage is explicitly overridden to a custom path.
 #sriov_manage=/usr/lib/nvidia/sriov-manage
 #
 # type.ADDRESS: the vGPU type ID of one GPU, by the address of its physical
-# function as in bdfs. `geforce-sriov vm attach` gives it to a VF of that GPU.
-# A VF has no type until a VM is attached to it, as on NVIDIA's vGPU host; each
-# boot gives the type again to every VF that a VM names, and `vm detach` sets it
-# back to 0. `geforce-sriov check` expects the same ID on a VF that a VM names.
-# Absent: the GPU's default type, the largest Q (CUDA) type that lets all of its
-# VFs run at the same time (for example 943 on a 12 GB Ada, 1521 on a 16 GB
-# Blackwell).
+# function as in bdfs. When set explicitly (`type=N` or `type.ADDRESS=N`),
+# `geforce-sriov activate` pre-types VFs on boot and the retype watcher restores
+# them; with `type=auto` (or absent), VFs stay untyped until a VM attaches them
+# and `geforce-sriov vm attach` assigns the GPU's default type (the largest Q
+# type that lets all of its VFs run at the same time, for example 943 on a 12 GB
+# Ada or 1521 on a 16 GB Blackwell).
 # A type whose instances in the GPU's memory are fewer than a VF count you set
 # is refused, naming the count that fits.
 # `sudo geforce-sriov setup --type N` writes `type=N` globally; `--type ADDRESS=N`
@@ -175,25 +197,29 @@ msix=on
 # as in bdfs. It wins over vfs.
 #vfs.0000:01:00.0=2
 #
-# frame_rate_cap / frame_rate_cap.ADDRESS: the frame-rate cap of VFs under the
+# frame_rate_cap / frame_rate_cap.ADDRESS: the frame-rate limiter of VFs under the
 # best-effort scheduler, globally or by physical function address as in bdfs
-# (default|off). With NVIDIA's default, OpenGL programs in a VM can be held to
-# 60 FPS (45 FPS on B types); off holds no program. default keeps NVIDIA's
-# limit, the same as no key. It is applied before the VM starts. off is refused
-# on a GPU whose scheduler is equal-share or fixed-share, which have no cap.
-# `setup --fps-cap default|off` sets the global key; `--fps-cap ADDRESS=default|off`
-# sets one GPU (default removes the key).
+# (off|on|default). NVIDIA's frame-rate limiter caps ALL Direct3D (DX11/DX12),
+# Vulkan, OpenGL, and desktop/compositor rendering in a VM to 60 FPS (45 FPS on B
+# types). geforce-sriov defaults frame_rate_cap to off (frame_rate_limiter=0) under
+# best-effort so VMs run uncapped; set on or default to re-enable NVIDIA's limit.
+# It is applied before the VM starts. Explicit off is refused on a GPU whose
+# scheduler is equal-share or fixed-share, which do not apply a frame-rate cap.
+# `setup --fps-cap off|default` sets the global key; `--fps-cap ADDRESS=off|default`
+# sets one GPU.
 #frame_rate_cap=off
-#frame_rate_cap.0000:01:00.0=off
+#frame_rate_cap.0000:01:00.0=default
 #
 # vf_types.ADDRESS: one type ID for each VF of one GPU (mixed sizes), for
 # example vf_types.0000:01:00.0=1519,1519,1521,1521. Different types are refused
-# on a GPU the host uses (the host display on it, or host_cuda=on).
+# on a GPU the host uses (the host display on it, or host_cuda=on) and with
+# scheduler=fixed-share.
 #
 # scheduler: how a card shares its time between its vGPUs
 # (best-effort|equal-share|fixed-share), with NVIDIA's own scheduling frequency
-# and averaging factor. best-effort is NVIDIA's default and keeps the frame-rate
-# limit of a vGPU. equal-share gives every running vGPU the same share,
+# and averaging factor. best-effort is NVIDIA's default (NVIDIA applies a 60/45 FPS
+# limit under best-effort, which geforce-sriov disables by default via
+# frame_rate_cap=off). equal-share gives every running vGPU the same share,
 # fixed-share the share its vGPU type sets; both remove that limit. setup
 # writes it as NVIDIA's registry setting RmPVMRL for each card whose scheduler is
 # not best effort (/etc/modprobe.d/geforce-sriov-registry.conf); NVIDIA's driver
@@ -220,6 +246,8 @@ msix=on
 #guest_tools=off
 #
 # guest_tools_storage: the Proxmox storage that holds the ISO. It must have the
-# content type ISO image. Other hosts keep the file at /var/lib/geforce-sriov/guest-tools.iso.
+# content type ISO image. Unraid OS keeps the ISO in its configured MEDIADIR
+# (default /mnt/user/isos/geforce-sriov-guest-tools.iso); other Linux hosts keep
+# it at /var/lib/geforce-sriov/guest-tools.iso.
 # Absent: local.
 #guest_tools_storage=local

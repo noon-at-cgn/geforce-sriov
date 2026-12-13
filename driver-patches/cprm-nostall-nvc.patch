@@ -60,7 +60,7 @@
              break;
      }
  
-@@ -3134,6 +3144,562 @@
+@@ -3134,6 +3144,566 @@
      return ret;
  }
  
@@ -242,6 +242,8 @@
 +    else
 +    {
 +        cap_pos = nv_gs_find_sriov_cap(pdev);
++        WRITE_ONCE(slot->sriov_cap_valid, 0);
++        smp_wmb();
 +        WRITE_ONCE(slot->sriov_cap_pos, cap_pos);
 +        WRITE_ONCE(slot->sriov_gpu_id, gpu_id);
 +        smp_wmb();
@@ -408,6 +410,8 @@
 +            preempt_off = rl_base + 0x14U;
 +        }
 +
++        WRITE_ONCE(slot->ptop_valid, 0);
++        smp_wmb();
 +        WRITE_ONCE(slot->sched_off, sched_off);
 +        WRITE_ONCE(slot->preempt_off, preempt_off);
 +        WRITE_ONCE(slot->ptop_gpu_id, gpu_id);

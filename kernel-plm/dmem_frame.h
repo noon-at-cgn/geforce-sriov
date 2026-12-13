@@ -3,8 +3,8 @@
  * SEC2 Booter DMEM parameter image builder for GA10x/AD10x PLM configuration.
  * Adapted from Zagitta/gpu-unlock (GPL-2.0-only).
  */
-#ifndef GS_PLM_PAYLOAD_H
-#define GS_PLM_PAYLOAD_H
+#ifndef GS_PLM_DMEM_FRAME_H
+#define GS_PLM_DMEM_FRAME_H
 
 #include <linux/types.h>
 

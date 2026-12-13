@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,6 +74,7 @@ func (b *ProxmoxBackend) ListVMs(ctx context.Context) ([]VMInfo, error) {
 		return ids[i] < ids[j]
 	})
 
+	pciMappings := ReadProxmoxPCIMappings(b.h)
 	out := make([]VMInfo, 0, len(ids))
 	for _, id := range ids {
 		raw, err := b.readConfigRaw(ctx, id)
@@ -95,6 +97,10 @@ func (b *ProxmoxBackend) ListVMs(ctx context.Context) ([]VMInfo, error) {
 		} else {
 			detail.Running = b.isRunning(ctx, id)
 		}
+		resolveDetailPCIMappings(b.h, detail, pciMappings)
+		if !detail.HasPending {
+			detail.HasPending = b.hasPendingChanges(ctx, id)
+		}
 		out = append(out, detail.VMInfo)
 	}
 	return out, nil
@@ -107,20 +113,22 @@ func (b *ProxmoxBackend) GetVM(ctx context.Context, ref string) (*VMDetail, erro
 		return nil, &ErrVMNotFound{Ref: ref}
 	}
 
-	// If ref is not numeric, resolve by VM name via ListVMs.
+	// If ref is not numeric, resolve by VM name via ListVMs (refusing ambiguous duplicates).
 	if !isAllDigits(vmid) {
 		vms, _ := b.ListVMs(ctx)
-		resolved := ""
+		var matches []string
 		for _, v := range vms {
 			if v.Name == vmid {
-				resolved = v.ID
-				break
+				matches = append(matches, v.ID)
 			}
 		}
-		if resolved == "" {
+		if len(matches) == 0 {
 			return nil, &ErrVMNotFound{Ref: ref}
 		}
-		vmid = resolved
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("VM name %q is ambiguous (matches VMIDs: %s); specify the numeric VMID", ref, strings.Join(matches, ", "))
+		}
+		vmid = matches[0]
 	}
 
 	raw, err := b.readConfigRaw(ctx, vmid)
@@ -129,6 +137,10 @@ func (b *ProxmoxBackend) GetVM(ctx context.Context, ref string) (*VMDetail, erro
 	}
 	detail := ParseProxmoxConfig(vmid, raw)
 	detail.Running = b.isRunning(ctx, vmid)
+	resolveDetailPCIMappings(b.h, detail, ReadProxmoxPCIMappings(b.h))
+	if !detail.HasPending {
+		detail.HasPending = b.hasPendingChanges(ctx, vmid)
+	}
 	return detail, nil
 }
 
@@ -149,6 +161,9 @@ func (b *ProxmoxBackend) AttachVF(ctx context.Context, id string, opts AttachOpt
 	if detail.HasPending {
 		return nil, fmt.Errorf("VM '%s' has pending changes (run 'qm pending %s'); apply or revert them first", detail.ID, detail.ID)
 	}
+	if detail.Lock != "" {
+		return nil, fmt.Errorf("VM '%s' is locked (%s); wait for the operation to finish or clear the VM lock first", detail.ID, detail.Lock)
+	}
 	if opts.VGPU <= 0 {
 		return nil, fmt.Errorf("vGPU type ID is required for Proxmox hostpci mdev=nvidia-<type>")
 	}
@@ -164,7 +179,7 @@ func (b *ProxmoxBackend) AttachVF(ctx context.Context, id string, opts AttachOpt
 		if idx, ok := parseHostPCISlotIndex(a.Slot); ok {
 			usedSlots[idx] = true
 		}
-		if !a.ViaArgs && a.VF == opts.VF {
+		if !a.ViaArgs && a.VF == opts.VF && existing == nil {
 			existing = a
 			targetSlot = a.Slot
 		}
@@ -180,7 +195,8 @@ func (b *ProxmoxBackend) AttachVF(ctx context.Context, id string, opts AttachOpt
 			// Exact same VF + type already configured: idempotent no-op for PCI.
 			needPCIWrite = false
 		} else {
-			// Update the same slot in place rather than duplicating the VF.
+			// Update the same slot in place while preserving user options (e.g. x-vga=1, rombar=0).
+			wantVal = mergeProxmoxHostPCIOptions(existing.RawValue, opts.VF, opts.VGPU)
 			result.Updated = true
 		}
 	} else {
@@ -199,13 +215,17 @@ func (b *ProxmoxBackend) AttachVF(ctx context.Context, id string, opts AttachOpt
 	result.Slot = targetSlot
 
 	// Windows localtime handling (D189: never write localtime: 0).
+	// Proxmox VE defaults localtime to enabled when omitted on Windows ostypes;
+	// only explicit localtime: 0 disables it. Explicit --localtime still writes
+	// --localtime 1 when not already set to 1; omitting --localtime only emits a
+	// hint when localtime is actually disabled (localtime: 0).
 	setLocaltime := false
 	if detail.IsWindows {
 		if opts.SetLocaltime && (detail.Localtime == nil || !*detail.Localtime) {
 			setLocaltime = true
-		} else if detail.Localtime == nil || !*detail.Localtime {
+		} else if !detail.EffectiveLocaltime() {
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
-				"hint: Windows VM '%s' does not have localtime: 1 set; pass --localtime or run 'qm set %s --localtime 1' to avoid guest clock windback",
+				"hint: Windows VM '%s' has localtime: 0 set; pass --localtime or run 'qm set %s --delete localtime' to avoid guest clock windback",
 				detail.ID, detail.ID,
 			))
 		}
@@ -279,25 +299,20 @@ func (b *ProxmoxBackend) DetachVF(ctx context.Context, id string, opts DetachOpt
 	if detail.IsTemplate {
 		return nil, fmt.Errorf("VM '%s' is a template", detail.ID)
 	}
+	if detail.HasPending {
+		return nil, fmt.Errorf("VM '%s' has pending changes (run 'qm pending %s'); apply or revert them first", detail.ID, detail.ID)
+	}
+	if detail.Lock != "" {
+		return nil, fmt.Errorf("VM '%s' is locked (%s); wait for the operation to finish or clear the VM lock first", detail.ID, detail.Lock)
+	}
 
 	var result DetachResult
 	var delSlots []string
 	var remaining int
 
 	for _, a := range detail.HostPCIs {
-		matches := false
-		if opts.VF != nil {
-			matches = a.VF == *opts.VF
-		} else if opts.All {
-			matches = len(opts.OwnedVFs) == 0 || opts.OwnedVFs[a.VF]
-		} else if len(opts.OwnedVFs) > 0 {
-			matches = opts.OwnedVFs[a.VF]
-		} else {
-			matches = true
-		}
-
-		if !matches {
-			if len(opts.OwnedVFs) == 0 || opts.OwnedVFs[a.VF] {
+		if !attachmentMatchesDetach(b.h, a, opts) {
+			if attachmentIsOwnedVGPU(b.h, a, opts) {
 				remaining++
 			}
 			continue
@@ -367,6 +382,15 @@ func (b *ProxmoxBackend) AttachISO(ctx context.Context, id string, isoPath strin
 	if err != nil {
 		return nil, err
 	}
+	if detail.IsTemplate {
+		return nil, fmt.Errorf("VM '%s' is a template; clone it first", detail.ID)
+	}
+	if detail.HasPending {
+		return nil, fmt.Errorf("VM '%s' has pending changes (run 'qm pending %s'); apply or revert them first", detail.ID, detail.ID)
+	}
+	if detail.Lock != "" {
+		return nil, fmt.Errorf("VM '%s' is locked (%s); wait for the operation to finish or clear the VM lock first", detail.ID, detail.Lock)
+	}
 	slot, added, already, err := PickProxmoxCDSlot(detail, isoPath)
 	if err != nil {
 		return nil, err
@@ -416,6 +440,15 @@ func (b *ProxmoxBackend) DetachISO(ctx context.Context, id string) (*ISOResult, 
 	detail, err := b.GetVM(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if detail.IsTemplate {
+		return nil, fmt.Errorf("VM '%s' is a template", detail.ID)
+	}
+	if detail.HasPending {
+		return nil, fmt.Errorf("VM '%s' has pending changes (run 'qm pending %s'); apply or revert them first", detail.ID, detail.ID)
+	}
+	if detail.Lock != "" {
+		return nil, fmt.Errorf("VM '%s' is locked (%s); wait for the operation to finish or clear the VM lock first", detail.ID, detail.Lock)
 	}
 	var slots []string
 	for _, d := range detail.Drives {
@@ -492,8 +525,8 @@ func (b *ProxmoxBackend) PrintAttachSnippet(vm *VMInfo, vf devices.BDF, vgpuType
 		fmt.Fprintf(&sb, " --ide2 %s,media=cdrom", isoPath)
 	}
 	sb.WriteByte('\n')
-	if vm != nil && vm.IsWindows {
-		fmt.Fprintf(&sb, "# Windows clock hint: qm set %s --localtime 1\n", vmid)
+	if vm != nil && vm.IsWindows && !vm.EffectiveLocaltime() {
+		fmt.Fprintf(&sb, "# Windows clock hint: qm set %s --delete localtime\n", vmid)
 	}
 	if (vm == nil || !vm.HasOVMFMMIO64) && (ReadVFBAR1Size(b.h, vf) >= ovmfMMIO64ThresholdBytes || vmHasMultipleVFsAfter(vm, vf)) {
 		sb.WriteString(FormatOVMFMMIO64Snippet(HypervisorProxmox, vm))
@@ -528,7 +561,40 @@ func (b *ProxmoxBackend) readBackupSource(detail *VMDetail) []byte {
 	if data, err := b.h.ReadFile(confPath); err == nil && len(data) > 0 {
 		return data
 	}
-	return []byte(detail.RawConfig)
+	// Strip synthetic `digest:` emitted by `qm config` so a fallback backup never
+	// corrupts /etc/pve/qemu-server/<vmid>.conf if restored manually.
+	var kept []string
+	for _, line := range strings.Split(detail.RawConfig, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "digest:") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return []byte(strings.Join(kept, "\n"))
+}
+
+func (b *ProxmoxBackend) hasPendingChanges(ctx context.Context, vmid string) bool {
+	// 1. Check /etc/pve/qemu-server/<vmid>.conf directly for a [PENDING] section.
+	confPath := b.h.RootPath("etc", "pve", "qemu-server", vmid+".conf")
+	if data, err := b.h.ReadFile(confPath); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(strings.TrimRight(line, "\r"), "[PENDING]") {
+				return true
+			}
+		}
+		return false
+	}
+	// 2. Fallback to `qm pending <vmid>` when .conf is not directly readable.
+	if res, err := b.h.Run(ctx, "qm", "pending", vmid); err == nil && res.ExitCode == 0 {
+		for _, raw := range strings.Split(res.Stdout, "\n") {
+			line := strings.TrimSpace(raw)
+			if strings.HasPrefix(line, "pending ") || strings.HasPrefix(line, "delete ") || strings.HasPrefix(line, "[PENDING]") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *ProxmoxBackend) isRunning(ctx context.Context, vmid string) bool {
@@ -577,6 +643,14 @@ type qmListRow struct {
 	running bool
 }
 
+func isQMListStatus(s string) bool {
+	switch strings.ToLower(s) {
+	case "running", "stopped", "paused":
+		return true
+	}
+	return false
+}
+
 func parseQMList(out string) []qmListRow {
 	var rows []qmListRow
 	for i, raw := range strings.Split(out, "\n") {
@@ -588,13 +662,26 @@ func parseQMList(out string) []qmListRow {
 		if i == 0 && len(fields) > 0 && strings.EqualFold(fields[0], "VMID") {
 			continue
 		}
-		if len(fields) < 3 || !isAllDigits(fields[0]) {
+		if len(fields) < 2 || !isAllDigits(fields[0]) {
 			continue
+		}
+		var name, status string
+		if len(fields) == 2 {
+			if !isQMListStatus(fields[1]) {
+				continue
+			}
+			status = fields[1]
+		} else if isQMListStatus(fields[1]) && !isQMListStatus(fields[2]) {
+			// Nameless Proxmox VM: `qm list` omits the NAME token, shifting STATUS into fields[1].
+			status = fields[1]
+		} else {
+			name = fields[1]
+			status = fields[2]
 		}
 		rows = append(rows, qmListRow{
 			id:      fields[0],
-			name:    fields[1],
-			running: strings.EqualFold(fields[2], "running"),
+			name:    name,
+			running: strings.EqualFold(status, "running") || strings.EqualFold(status, "paused"),
 		})
 	}
 	return rows
@@ -660,10 +747,15 @@ func ParseProxmoxConfig(vmid, raw string) *VMDetail {
 				d.KVMHidden = true
 			}
 		case key == "localtime":
+			// Proxmox omits localtime: by default and enables localtime automatically
+			// for Windows ostypes (see VMInfo.EffectiveLocaltime); record explicit values
+			// so explicit localtime: 0 is distinguished from omitted.
 			lt := val == "1" || strings.EqualFold(val, "true") || strings.EqualFold(val, "on")
 			d.Localtime = &lt
 		case key == "template":
 			d.IsTemplate = val == "1" || strings.EqualFold(val, "true")
+		case key == "lock":
+			d.Lock = val
 		case key == "boot":
 			d.BootOrder = val
 		case key == "scsihw":
@@ -706,7 +798,7 @@ func ParseProxmoxConfig(vmid, raw string) *VMDetail {
 }
 
 func parseProxmoxHostPCI(slot, val string) (Attachment, bool) {
-	att := Attachment{Slot: slot}
+	att := Attachment{Slot: slot, RawValue: val}
 	hasVF := false
 	for _, tok := range strings.Split(val, ",") {
 		tok = strings.TrimSpace(tok)
@@ -744,6 +836,309 @@ func parseProxmoxHostPCI(slot, val string) (Attachment, bool) {
 		}
 	}
 	return att, hasVF || att.ViaMapping
+}
+
+// mergeProxmoxHostPCIOptions builds the updated hostpciN value for an in-place
+// update while preserving unrecognized user options (e.g. x-vga=1, rombar=0, romfile=...).
+func mergeProxmoxHostPCIOptions(existingRaw string, vf devices.BDF, vgpuType int) string {
+	parts := []string{
+		vf.String(),
+		"pcie=1",
+		fmt.Sprintf("mdev=nvidia-%d", vgpuType),
+	}
+	if strings.TrimSpace(existingRaw) == "" {
+		return strings.Join(parts, ",")
+	}
+	for _, tok := range strings.Split(existingRaw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		k, _, hasEq := strings.Cut(tok, "=")
+		if !hasEq {
+			first, _, _ := strings.Cut(k, ";")
+			if _, err := devices.ParseBDF(first); err == nil {
+				continue
+			}
+			parts = append(parts, tok)
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "host", "mapping", "pcie", "mdev":
+			continue
+		default:
+			parts = append(parts, tok)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// ProxmoxPCIMapEntry describes one `map` line inside a pci:<name> stanza.
+type ProxmoxPCIMapEntry struct {
+	Node string
+	BDFs []devices.BDF
+}
+
+// ProxmoxPCIMapping describes one pci:<name> stanza from /etc/pve/mapping/pci.cfg.
+type ProxmoxPCIMapping struct {
+	Name    string
+	BDFs    []devices.BDF
+	Vendors []uint16
+	Entries []ProxmoxPCIMapEntry
+}
+
+// ReadProxmoxPCIMappings parses /etc/pve/mapping/pci.cfg when present,
+// returning a map from mapping name to its configured PCI BDFs and vendor IDs.
+func ReadProxmoxPCIMappings(h sys.Host) map[string]ProxmoxPCIMapping {
+	if h == nil {
+		return nil
+	}
+	data, err := h.ReadFile(h.RootPath("etc", "pve", "mapping", "pci.cfg"))
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	return parseProxmoxPCIMappings(string(data))
+}
+
+func localHostShortName(h sys.Host) string {
+	if h == nil {
+		return ""
+	}
+	hn, err := h.Hostname()
+	if err != nil {
+		return ""
+	}
+	localNode := strings.TrimSpace(hn)
+	if dot := strings.IndexByte(localNode, '.'); dot > 0 {
+		localNode = localNode[:dot]
+	}
+	return localNode
+}
+
+// localMappingBDFs returns the PCI BDFs from m that belong to localNode.
+// When localNode is known and m.Entries is non-empty, only entries with an empty
+// node or matching localNode are returned; remote nodes' BDFs are never borrowed.
+func localMappingBDFs(m ProxmoxPCIMapping, localNode string) []devices.BDF {
+	if localNode == "" || len(m.Entries) == 0 {
+		return m.BDFs
+	}
+	var out []devices.BDF
+	for _, ent := range m.Entries {
+		if ent.Node == "" || strings.EqualFold(ent.Node, localNode) {
+			out = append(out, ent.BDFs...)
+		}
+	}
+	return out
+}
+
+// resolveDetailPCIMappings populates Attachment.VF for Proxmox PCI resource
+// mappings (hostpciN: mapping=<name>) that resolve to a local BDF on this host.
+func resolveDetailPCIMappings(h sys.Host, detail *VMDetail, mappings map[string]ProxmoxPCIMapping) {
+	if detail == nil || len(mappings) == 0 {
+		return
+	}
+	localNode := localHostShortName(h)
+	var (
+		liveLoaded bool
+		liveBySlot map[string]devices.BDF
+		liveList   []devices.BDF
+		claimed    = make(map[devices.BDF]bool)
+	)
+	for _, a := range detail.HostPCIs {
+		if a.VF != (devices.BDF{}) {
+			claimed[a.VF] = true
+		}
+	}
+	for i := range detail.HostPCIs {
+		a := &detail.HostPCIs[i]
+		if !a.ViaMapping || a.VF != (devices.BDF{}) {
+			continue
+		}
+		m, ok := mappings[a.MappingName]
+		if !ok {
+			continue
+		}
+		cand := localMappingBDFs(m, localNode)
+		if len(cand) > 0 {
+			a.MappingBDFs = append([]devices.BDF(nil), cand...)
+		}
+		if len(cand) == 1 {
+			a.VF = cand[0]
+		} else if len(cand) > 1 && detail.Running && h != nil {
+			// Multi-VF PCI resource mapping: resolve the live VF actually held by this
+			// running QEMU process rather than collapsing every pooled VM onto cand[0].
+			if !liveLoaded {
+				liveBySlot, liveList = resolveProxmoxLiveMappingVFs(h, detail.ID)
+				liveLoaded = true
+			}
+			candSet := make(map[devices.BDF]bool, len(cand))
+			for _, bdf := range cand {
+				candSet[bdf] = true
+			}
+			if bdf, ok := liveBySlot[a.Slot]; ok && candSet[bdf] && !claimed[bdf] {
+				a.VF = bdf
+				claimed[bdf] = true
+				continue
+			}
+			for _, bdf := range liveList {
+				if candSet[bdf] && !claimed[bdf] {
+					a.VF = bdf
+					claimed[bdf] = true
+					break
+				}
+			}
+		}
+	}
+}
+
+func resolveProxmoxLiveMappingVFs(h sys.Host, vmid string) (map[string]devices.BDF, []devices.BDF) {
+	if h == nil || vmid == "" {
+		return nil, nil
+	}
+	var pidRaw []byte
+	for _, pidPath := range []string{
+		h.RootPath("run", "qemu-server", vmid+".pid"),
+		h.RootPath("var", "run", "qemu-server", vmid+".pid"),
+	} {
+		if data, err := h.ReadFile(pidPath); err == nil && len(data) > 0 {
+			pidRaw = data
+			break
+		}
+	}
+	pid := strings.TrimSpace(string(pidRaw))
+	if !isAllDigits(pid) {
+		return nil, nil
+	}
+	cmdline, err := h.ReadFile(h.ProcPath(pid, "cmdline"))
+	if err != nil || len(cmdline) == 0 {
+		return nil, nil
+	}
+	bySlot := make(map[string]devices.BDF)
+	var list []devices.BDF
+	for _, arg := range splitNulArgs(cmdline) {
+		var rest string
+		switch {
+		case strings.HasPrefix(arg, "vfio-pci,"):
+			rest = arg[len("vfio-pci,"):]
+		case strings.HasPrefix(arg, "driver=vfio-pci,"):
+			rest = arg[len("driver=vfio-pci,"):]
+		default:
+			continue
+		}
+		var (
+			slotID   string
+			bdf      devices.BDF
+			sysfsDev string
+		)
+		for _, tok := range strings.Split(rest, ",") {
+			k, v, ok := strings.Cut(tok, "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "id":
+				slotID = v
+			case "host":
+				if parsed, err := devices.ParseBDF(v); err == nil {
+					bdf = parsed
+				}
+			case "sysfsdev":
+				sysfsDev = v
+			}
+		}
+		if bdf == (devices.BDF{}) && sysfsDev != "" {
+			bdf = resolveProxmoxSysfsDevBDF(h, sysfsDev)
+		}
+		if bdf == (devices.BDF{}) {
+			continue
+		}
+		if slotID != "" {
+			bySlot[slotID] = bdf
+		}
+		list = append(list, bdf)
+	}
+	return bySlot, list
+}
+
+func resolveProxmoxSysfsDevBDF(h sys.Host, sysfsDev string) devices.BDF {
+	clean := filepath.Clean(sysfsDev)
+	if strings.HasPrefix(clean, "/sys/bus/mdev/devices/") {
+		uuid := filepath.Base(clean)
+		if vf, _ := resolveLibvirtMdevSysfs(h, uuid); vf != (devices.BDF{}) {
+			return vf
+		}
+	}
+	if bdf, err := devices.ParseBDF(filepath.Base(filepath.Dir(clean))); err == nil {
+		return bdf
+	}
+	if h != nil && strings.HasPrefix(clean, "/sys/") {
+		rel := strings.TrimPrefix(clean, "/sys/")
+		if target, err := h.Readlink(h.SysfsPath(rel)); err == nil && target != "" {
+			if bdf, err := devices.ParseBDF(filepath.Base(filepath.Dir(filepath.Clean(target)))); err == nil {
+				return bdf
+			}
+		}
+	}
+	return devices.BDF{}
+}
+
+func parseProxmoxPCIMappings(raw string) map[string]ProxmoxPCIMapping {
+	out := make(map[string]ProxmoxPCIMapping)
+	var curName string
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			if strings.HasPrefix(trimmed, "pci:") {
+				curName = strings.TrimSpace(strings.TrimPrefix(trimmed, "pci:"))
+				if curName != "" {
+					if _, exists := out[curName]; !exists {
+						out[curName] = ProxmoxPCIMapping{Name: curName}
+					}
+				}
+			} else {
+				curName = ""
+			}
+			continue
+		}
+		if curName == "" || !strings.HasPrefix(trimmed, "map ") {
+			continue
+		}
+		m := out[curName]
+		var entry ProxmoxPCIMapEntry
+		spec := strings.TrimSpace(strings.TrimPrefix(trimmed, "map "))
+		for _, tok := range strings.Split(spec, ",") {
+			k, v, ok := strings.Cut(strings.TrimSpace(tok), "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "node":
+				entry.Node = strings.TrimSpace(v)
+			case "path":
+				for _, p := range strings.Split(v, ";") {
+					if bdf, err := devices.ParseBDF(strings.TrimSpace(p)); err == nil {
+						m.BDFs = append(m.BDFs, bdf)
+						entry.BDFs = append(entry.BDFs, bdf)
+					}
+				}
+			case "id":
+				vendorStr, _, hasColon := strings.Cut(strings.TrimSpace(v), ":")
+				if hasColon {
+					if vID, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(vendorStr), "0x"), 16, 16); err == nil {
+						m.Vendors = append(m.Vendors, uint16(vID))
+					}
+				}
+			}
+		}
+		if len(entry.BDFs) > 0 {
+			m.Entries = append(m.Entries, entry)
+		}
+		out[curName] = m
+	}
+	return out
 }
 
 func parseProxmoxArgsVFs(argsLine string) []Attachment {
@@ -888,6 +1283,8 @@ func driveBusOf(slot string) string {
 func parseProxmoxDrive(slot, val string) DriveSlot {
 	isCD := strings.Contains(val, "media=cdrom")
 	vol, _, _ := strings.Cut(val, ",")
+	vol = strings.TrimSpace(vol)
+	vol = strings.TrimPrefix(vol, "file=")
 	isEmpty := isCD && strings.TrimSpace(vol) == "none"
 	return DriveSlot{
 		Slot:            slot,

@@ -18,23 +18,23 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
 )
 
-// Helper: compress raw payload using raw DEFLATE + 8-byte LE (CRC32, ISIZE).
-func compressBindata(t *testing.T, payload []byte) []byte {
+// Helper: compress raw data using raw DEFLATE + 8-byte LE (CRC32, ISIZE).
+func compressBindata(t *testing.T, raw []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
 	if err != nil {
 		t.Fatalf("flate.NewWriter: %v", err)
 	}
-	if _, err := fw.Write(payload); err != nil {
+	if _, err := fw.Write(raw); err != nil {
 		t.Fatalf("flate write: %v", err)
 	}
 	if err := fw.Close(); err != nil {
 		t.Fatalf("flate close: %v", err)
 	}
 	var trailer [8]byte
-	binary.LittleEndian.PutUint32(trailer[0:4], crc32.ChecksumIEEE(payload))
-	binary.LittleEndian.PutUint32(trailer[4:8], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(trailer[0:4], crc32.ChecksumIEEE(raw))
+	binary.LittleEndian.PutUint32(trailer[4:8], uint32(len(raw)))
 	buf.Write(trailer[:])
 	return buf.Bytes()
 }
@@ -156,7 +156,7 @@ func buildSyntheticBooterSources(t *testing.T, imageSize int, asU64 bool) (boote
 }
 
 func TestParseBindataArray_CompressedAndUncompressed(t *testing.T) {
-	payload := []byte("geforce-sriov booter bindata synthetic payload 0123456789abcdef")
+	raw := []byte("geforce-sriov booter bindata synthetic bytes 0123456789abcdef")
 
 	for _, asU64 := range []bool{false, true} {
 		name := "NvU8"
@@ -164,37 +164,37 @@ func TestParseBindataArray_CompressedAndUncompressed(t *testing.T) {
 			name = "NvU64"
 		}
 		t.Run(name+"/uncompressed", func(t *testing.T) {
-			src := formatBindataCArray("TEST_RAW", payload, len(payload), false, asU64)
+			src := formatBindataCArray("TEST_RAW", raw, len(raw), false, asU64)
 			got, err := ParseBindataArray(src, "TEST_RAW")
 			if err != nil {
 				t.Fatalf("ParseBindataArray failed: %v", err)
 			}
-			if !bytes.Equal(got, payload) {
-				t.Fatalf("payload mismatch: got %q, want %q", got, payload)
+			if !bytes.Equal(got, raw) {
+				t.Fatalf("data mismatch: got %q, want %q", got, raw)
 			}
 		})
 		t.Run(name+"/compressed", func(t *testing.T) {
-			comp := compressBindata(t, payload)
-			src := formatBindataCArray("TEST_COMP", comp, len(payload), true, asU64)
+			comp := compressBindata(t, raw)
+			src := formatBindataCArray("TEST_COMP", comp, len(raw), true, asU64)
 			got, err := ParseBindataArray(src, "TEST_COMP")
 			if err != nil {
 				t.Fatalf("ParseBindataArray failed: %v", err)
 			}
-			if !bytes.Equal(got, payload) {
-				t.Fatalf("payload mismatch: got %q, want %q", got, payload)
+			if !bytes.Equal(got, raw) {
+				t.Fatalf("data mismatch: got %q, want %q", got, raw)
 			}
 		})
 	}
 }
 
 func TestParseBindataArray_RejectsCorruptStreams(t *testing.T) {
-	payload := []byte("strict CRC32 and ISIZE trailer verification test payload")
-	validComp := compressBindata(t, payload)
+	raw := []byte("strict CRC32 and ISIZE trailer verification test bytes")
+	validComp := compressBindata(t, raw)
 
 	t.Run("bad_crc32", func(t *testing.T) {
 		bad := append([]byte(nil), validComp...)
 		bad[len(bad)-8] ^= 0x01 // flip bit in CRC32
-		src := formatBindataCArray("BAD_CRC", bad, len(payload), true, false)
+		src := formatBindataCArray("BAD_CRC", bad, len(raw), true, false)
 		_, err := ParseBindataArray(src, "BAD_CRC")
 		if err == nil || !strings.Contains(err.Error(), "CRC32") {
 			t.Fatalf("expected CRC32 mismatch error, got %v", err)
@@ -204,7 +204,7 @@ func TestParseBindataArray_RejectsCorruptStreams(t *testing.T) {
 	t.Run("bad_isize", func(t *testing.T) {
 		bad := append([]byte(nil), validComp...)
 		bad[len(bad)-4] ^= 0x01 // flip bit in ISIZE
-		src := formatBindataCArray("BAD_ISIZE", bad, len(payload), true, false)
+		src := formatBindataCArray("BAD_ISIZE", bad, len(raw), true, false)
 		_, err := ParseBindataArray(src, "BAD_ISIZE")
 		if err == nil || !strings.Contains(err.Error(), "ISIZE") {
 			t.Fatalf("expected ISIZE mismatch error, got %v", err)
@@ -213,7 +213,7 @@ func TestParseBindataArray_RejectsCorruptStreams(t *testing.T) {
 
 	t.Run("truncated_trailer", func(t *testing.T) {
 		bad := append([]byte(nil), validComp[:len(validComp)-2]...)
-		src := formatBindataCArray("TRUNC", bad, len(payload), true, false)
+		src := formatBindataCArray("TRUNC", bad, len(raw), true, false)
 		_, err := ParseBindataArray(src, "TRUNC")
 		if err == nil || !strings.Contains(err.Error(), "trailer") {
 			t.Fatalf("expected trailer error, got %v", err)
@@ -222,7 +222,7 @@ func TestParseBindataArray_RejectsCorruptStreams(t *testing.T) {
 
 	t.Run("trailing_garbage", func(t *testing.T) {
 		bad := append(append([]byte(nil), validComp...), 0x00)
-		src := formatBindataCArray("EXTRA", bad, len(payload), true, false)
+		src := formatBindataCArray("EXTRA", bad, len(raw), true, false)
 		_, err := ParseBindataArray(src, "EXTRA")
 		if err == nil || !strings.Contains(err.Error(), "trailer") {
 			t.Fatalf("expected trailer error, got %v", err)
@@ -237,7 +237,7 @@ func TestParseBindataArray_RejectsCorruptStreams(t *testing.T) {
 	})
 
 	t.Run("duplicate_label", func(t *testing.T) {
-		one := formatBindataCArray("DUP", payload, len(payload), false, false)
+		one := formatBindataCArray("DUP", raw, len(raw), false, false)
 		_, err := ParseBindataArray(one+one, "DUP")
 		if err == nil || !strings.Contains(err.Error(), "duplicate") {
 			t.Fatalf("expected duplicate label error, got %v", err)
@@ -397,17 +397,17 @@ func TestARIPLMSlotsAndConstants(t *testing.T) {
 	if RegVFBAR1Size != 0x00088CE0 || VFBAR1Base != 0x02100000 {
 		t.Fatalf("unexpected VF BAR1 constants: 0x%08x base 0x%08x", RegVFBAR1Size, VFBAR1Base)
 	}
-	if PLMSriovARI != 0x00088FEC || PLMVFBAR1 != 0x00088FE8 || PLMUnlocked != 0xffffffff {
+	if PLMSriovARI != 0x00088FEC || PLMVFBAR1 != 0x00088FE8 || PLMOpen != 0xffffffff {
 		t.Fatalf("unexpected PLM constants")
 	}
 	if CfgMSIXHideReg != 0x41C || CfgMSIXHideMask != 0x20000000 {
 		t.Fatalf("unexpected MSI-X hide constants")
 	}
-	if !PLMsUnlocked(0xffffffff, 0xffffffff) {
-		t.Error("PLMsUnlocked(0xffffffff, 0xffffffff) = false, want true")
+	if !PLMsOpen(0xffffffff, 0xffffffff) {
+		t.Error("PLMsOpen(0xffffffff, 0xffffffff) = false, want true")
 	}
-	if PLMsUnlocked(0xffffffcf, 0xffffffff) || PLMsUnlocked(0xffffffff, 0xffffffcf) {
-		t.Error("PLMsUnlocked should be false when either PLM is cold-locked")
+	if PLMsOpen(0xffffffcf, 0xffffffff) || PLMsOpen(0xffffffff, 0xffffffcf) {
+		t.Error("PLMsOpen should be false when either PLM is cold-locked")
 	}
 }
 
@@ -459,16 +459,15 @@ func TestVFBAR1RegValue(t *testing.T) {
 // ---- Real MIT/GPL source integration tests (skipped cleanly in CI when local sources are absent) ----
 
 func findLocalMITSourceDirs() []string {
-	candidates := []string{
-		"/home/nathan/vgpu-work/public-src/open-gpu-kernel-modules-610.43.03",
-		"/home/nathan/vgpu-work/public-src/ogkm-610.43.03",
-		"/home/nathan/vgpu-work/public-src/open-gpu-kernel-modules-595.91.07",
-		"/home/nathan/vgpu-work/public-src/ogkm-595.91.07",
-		"/home/nathan/vgpu-work/public-src/ogkm-580.159.03",
-		"/ssd/k4d/src",
+	raw := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_OGKM_SRC_DIR"))
+	if raw == "" {
+		return nil
 	}
 	var found []string
-	for _, dir := range candidates {
+	for _, dir := range filepath.SplitList(raw) {
+		if dir == "" {
+			continue
+		}
 		probe := filepath.Join(dir, "src", "nvidia", "generated", "g_bindata_kgspGetBinArchiveBooterLoadUcode_AD102.c")
 		if _, err := os.Stat(probe); err == nil {
 			found = append(found, dir)
@@ -480,7 +479,7 @@ func findLocalMITSourceDirs() []string {
 func TestRealMITSources_DirExtractionAndPinnedSHA256(t *testing.T) {
 	dirs := findLocalMITSourceDirs()
 	if len(dirs) == 0 {
-		t.Skip("no local MIT/GPL open-gpu-kernel-modules source tree present")
+		t.Skip("set GEFORCE_SRIOV_OGKM_SRC_DIR to run integration test against local MIT/GPL open-gpu-kernel-modules source trees")
 	}
 
 	for _, srcDir := range dirs {
@@ -525,7 +524,18 @@ func TestRealMITSources_DirExtractionAndPinnedSHA256(t *testing.T) {
 }
 
 func TestRealMITSource_TarGZArchive(t *testing.T) {
-	const tgzPath = "/home/nathan/vgpu-work/public-src/ogkm-595.91.07.tar.gz"
+	tgzPath := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_OGKM_SRC_TARGZ"))
+	if tgzPath == "" {
+		if root := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_OGKM_SRC_DIR")); root != "" {
+			matches, _ := filepath.Glob(filepath.Join(filepath.SplitList(root)[0], "*.tar.gz"))
+			if len(matches) > 0 {
+				tgzPath = matches[0]
+			}
+		}
+	}
+	if tgzPath == "" {
+		t.Skip("set GEFORCE_SRIOV_OGKM_SRC_TARGZ (or place a .tar.gz in GEFORCE_SRIOV_OGKM_SRC_DIR) to run archive extraction test")
+	}
 	if _, err := os.Stat(tgzPath); err != nil {
 		t.Skipf("local tar.gz archive %s not present", tgzPath)
 	}

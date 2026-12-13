@@ -217,6 +217,116 @@ func TestBootHealGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("crc32-ko-xz-takes-fast-path", func(t *testing.T) {
+		kver := "7.3.6-200.fc44.x86_64"
+		h := setupHost(kver)
+		crc32KO := append([]byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x01}, []byte("crc32-patched-ko")...)
+		h.AddFileBytes("/lib/modules/"+kver+"/updates/dkms/nvidia.ko.xz", crc32KO, 0o644)
+		rec := config.BuildRecord{
+			Kernel:        kver,
+			DriverVersion: "620.70.04",
+			ModuleSHA256:  sha256Str(string(crc32KO)),
+		}
+		h.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(rec), 0o644)
+		h.AddFileBytes(config.DriverBuildPathForKernel(kver), config.FormatBuildRecord(rec), 0o644)
+
+		cfg, _ := loadConfigOptional(h, "")
+		sp := &stubPatcher{}
+		var out, errBuf bytes.Buffer
+		rebuilt, err := bootHealIfNeeded(context.Background(), h, cfg, sp, &out, &errBuf)
+		if err != nil || rebuilt || sp.patchCalls != 0 {
+			t.Fatalf("expected CRC32 .ko.xz to fast-path, got rebuilt=%t err=%v calls=%d", rebuilt, err, sp.patchCalls)
+		}
+	})
+
+	t.Run("crc64-ko-xz-triggers-boot-heal-rebuild", func(t *testing.T) {
+		kver := "7.3.6-200.fc44.x86_64"
+		h := setupHost(kver)
+		crc64KO := append([]byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x04}, []byte("old-crc64-ko")...)
+		xzPath := "/lib/modules/" + kver + "/updates/dkms/nvidia.ko.xz"
+		h.AddFileBytes(xzPath, crc64KO, 0o644)
+		// BuildRecord SHA matches the CRC64 file (exact 0.6.2/0.6.3 upgrade state).
+		rec := config.BuildRecord{
+			Kernel:        kver,
+			DriverVersion: "620.70.04",
+			ModuleSHA256:  sha256Str(string(crc64KO)),
+		}
+		h.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(rec), 0o644)
+		h.AddFileBytes(config.DriverBuildPathForKernel(kver), config.FormatBuildRecord(rec), 0o644)
+
+		h.AddFile("/lib/modules/"+kver+"/build/Makefile", "all:\n")
+		h.AddFile("/usr/src/nvidia-620.70.04/Makefile", "modules:\n")
+		h.AddFile("/usr/src/nvidia-620.70.04/Kbuild", "obj-m := nvidia.o\n")
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-kernel.o_binary", "fake-elf-object")
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeMainNVC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeMainNVPciC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeMainOSInterfaceC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", fakeMainVGPUVFIOH)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeMainVGPUVFIOC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeMainVGPUVFIOPciCoreC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-devices.c", fakeMainVGPUDevicesC)
+		h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", "stock-plugin")
+		h.AddFile("/proc/modules", "")
+
+		sawCRC32Flag := false
+		h.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+			switch name {
+			case "make":
+				h.AddFile(filepath.Join(dir, "nvidia.ko"), "newly-rebuilt-patched-ko")
+				h.AddFile(filepath.Join(dir, "nvidia-vgpu-vfio.ko"), "newly-rebuilt-patched-vfio-ko")
+				return sys.ExecResult{}, nil
+			case "xz":
+				decompress := false
+				checkCRC32 := false
+				var target string
+				for _, a := range args {
+					switch {
+					case a == "-d":
+						decompress = true
+					case a == "--check=crc32":
+						checkCRC32 = true
+					case !strings.HasPrefix(a, "-"):
+						target = a
+					}
+				}
+				if decompress {
+					h.AddFile(strings.TrimSuffix(target, ".xz"), "decompressed-stock-ko")
+					_ = h.Remove(target)
+				} else {
+					if checkCRC32 {
+						sawCRC32Flag = true
+					}
+					checkID := byte(0x04)
+					if checkCRC32 {
+						checkID = 0x01
+					}
+					h.AddFileBytes(target+".xz", append([]byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, checkID}, []byte("rebuilt-xz")...), 0o644)
+					_ = h.Remove(target)
+				}
+				return sys.ExecResult{}, nil
+			case "modinfo":
+				return sys.ExecResult{Stdout: "NVIDIA\n"}, nil
+			default:
+				return sys.ExecResult{}, nil
+			}
+		}
+
+		cfg, _ := loadConfigOptional(h, "")
+		sp := &stubPatcher{}
+		var out, errBuf bytes.Buffer
+		rebuilt, err := bootHealIfNeeded(context.Background(), h, cfg, sp, &out, &errBuf)
+		if err != nil || !rebuilt || sp.patchCalls != 1 {
+			t.Fatalf("expected CRC64 .ko.xz to trigger boot-heal rebuild, got rebuilt=%t err=%v calls=%d out=%q errOut=%q",
+				rebuilt, err, sp.patchCalls, out.String(), errBuf.String())
+		}
+		if !sawCRC32Flag {
+			t.Fatalf("expected boot-heal rebuild to invoke xz with --check=crc32")
+		}
+		if ok, okErr := driver.IsInstalledModuleXZCompatible(h, xzPath); okErr != nil || !ok {
+			t.Fatalf("healed %s must be CRC32 XZ compatible (ok=%t err=%v)", xzPath, ok, okErr)
+		}
+	})
+
 	t.Run("missing-headers-logs-exact-package", func(t *testing.T) {
 		h := setupHost("7.0.14-16-pve")
 		// Module overwritten by dkms autoinstall, but kernel headers missing.
@@ -244,8 +354,10 @@ func TestBootHealGuard(t *testing.T) {
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeMainNVC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeMainNVPciC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeMainOSInterfaceC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", fakeMainVGPUVFIOH)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeMainVGPUVFIOC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeMainVGPUVFIOPciCoreC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-devices.c", fakeMainVGPUDevicesC)
 		h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", "stock-plugin")
 		h.AddFile("/proc/modules", "")
 
@@ -317,8 +429,10 @@ func TestBootHealGuard(t *testing.T) {
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeMainNVC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeMainNVPciC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeMainOSInterfaceC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", fakeMainVGPUVFIOH)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeMainVGPUVFIOC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeMainVGPUVFIOPciCoreC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-devices.c", fakeMainVGPUDevicesC)
 		h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", "stock-plugin")
 		h.AddFile("/proc/modules", "")
 		h.AddFile("/etc/modprobe.d/geforce-sriov-nvidia.conf", driver.NvidiaCPUModprobeLine)
@@ -471,15 +585,131 @@ const fakeMainOSInterfaceC = `void NV_API_CALL os_free_mem(void *address)
 
 `
 
-const fakeMainVGPUVFIOC = `#if defined(NV_VGPU_KVM_BUILD)
+const fakeMainVGPUVFIOH = `#include <linux/iommu.h>
+#include <linux/mdev.h>
+#include <linux/list.h>
+#include <linux/pci.h>
+#include <linux/sched.h>
+#include <linux/eventfd.h>
+
+typedef struct vgpu_dev_s {
+#if defined(NV_VGPU_KVM_BUILD)
+    struct notifier_block nb;
+    struct mdev_device *mdev;
+    struct cdev cdev;
+#endif
+    migration_info_t migration_info;
+    NvU8 config_params[VGPU_CONFIG_PARAMS_MAX_LENGTH];
+} vgpu_dev_t;
+`
+
+const fakeMainVGPUVFIOC = `#include <linux/kvm_host.h>
+#include <linux/err.h>
+#include <linux/dmi.h>
+#include "nvstatus.h"
+#include "nv-linux.h"
+#include "nv-vgpu-vfio-interface.h"
+
+#define VGPU_TYPE_NAME_SIZE 8
+
+static unsigned int g_waitqueue_timeout_ms = DEFAULT_WAITQUEUE_TIMEOUT_MILLISECONDS;
+
+static int waitqueue_timeout_ms_set(const char *val,
+                                    const struct kernel_param *kp)
+{
+    return 0;
+}
+
+#if defined(NV_VGPU_KVM_BUILD)
 NvBool is_driver_vm;
 
 #define IS_NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY(state)                  \
             ((state == NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY_ACTIVE) ||  \
              (state == NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY_WARM))
 
+ssize_t
+vgpu_params_store(struct device *dev, struct device_attribute *attr,
+                  const char *buf, size_t count)
+{
+    ssize_t     ret  = 0;
+    vgpu_dev_t *vgpu_dev = NULL;
+
+    if (atomic_read(&vgpu_dev->usage_count) == 0)
+        ret = snprintf(vgpu_dev->config_params, count, "%s", buf);
+    else
+        ret = -EPERM;
+
+    up(&vgpu_dev->ops_lock);
+    return ret;
+}
+
+int nv_vgpu_vfio_destroy(vgpu_dev_t *vgpu_dev, struct device *dev)
+{
+    int ret = 0;
+    const NvU8 *vgpu_name = NULL;
+
+    if (!vgpu_dev)
+        return -ENODEV;
+
+    down(&vgpu_devices.vgpu_dev_list_lock);
+
+    if (atomic_read(&vgpu_dev->usage_count) != 0)
+    {
+        up(&vgpu_devices.vgpu_dev_list_lock);
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "vGPU destroy failed due to non-zero usage count 0x%x\n", atomic_read(&vgpu_dev->usage_count));
+        return -EPERM;
+    }
+
+    up(&vgpu_devices.vgpu_dev_list_lock);
+
+    if (nv_wait_for_vgpu_task_exit(vgpu_dev) == NV_FALSE)
+    {
+        if (vgpu_dev->mdev && dev && !(dev->kobj.state_in_sysfs))
+        {
+            nv_vgpu_task_kill(vgpu_dev);
+            nv_wait_for_vgpu_task_exit(vgpu_dev);
+        }
+        else
+        {
+            ret = -EBUSY;
+            goto destroy_exit;
+        }
+    }
+
+    down(&vgpu_devices.vgpu_dev_list_lock);
+    down(&vgpu_dev->ops_lock);
+    nv_remove_vgpu_chardev(vgpu_dev);
+    list_del(&vgpu_dev->next);
+    up(&vgpu_devices.vgpu_dev_list_lock);
+
+    if (vgpu_dev->phys_dev && (vgpu_dev->phys_dev->is_unregister == NV_FALSE))
+        ret = nv_vgpu_vfio_vgpu_delete(vgpu_dev, vgpu_name, vgpu_dev->vgpu_id);
+
+    up(&vgpu_dev->ops_lock);
+    NV_KFREE(vgpu_dev->vconfig, PCI_EXTENDED_CONFIG_SPACE_SIZE);
+
+destroy_exit:
+    if (ret)
+    {
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "vGPU destroy failed: 0x%x\n", ret);
+    }
+    else
+    {
+        NV_VGPU_DEV_LOG(VGPU_INFO, vgpu_dev, "vGPU device destroyed.\n");
+    }
+
+    return 0;
+}
+
 int nv_vgpu_vfio_create(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, NvU32 vgpu_type_id)
 {
+
+    NV_INIT_MUTEX(&vgpu_dev->ops_lock);
+    NV_INIT_MUTEX(&vgpu_dev->dev_lock);
+    vgpu_dev->vgpu_type_id = vgpu_type_id;
+    vgpu_dev->vgpu_id = vgpu_id;
+    vgpu_dev->gpu_pci_id  = gpu_pci_id;
+
     vgpu_dev->phys_mappings.bar1_vma = NULL;
     vgpu_dev->gpu_instance_id = gpu_instance_id;
     vgpu_dev->placement_id = placement_id;
@@ -489,7 +719,151 @@ int nv_vgpu_vfio_create(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, NvU32 vgpu_t
     init_waitqueue_head(&vgpu_dev->wait_queue);
     return 0;
 }
+
+static int nv_get_bar2_offset(NvBool is_vf, NvBool is_bar0_64b)
+{
+    return ((is_vf && is_bar0_64b) ? PCI_BASE_ADDRESS_5 : PCI_BASE_ADDRESS_4);
+}
+
+static int nv_get_vgpu_bar_info(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev)
+{
+    NV_STATUS status = NV_ERR_GENERIC;
+    int ret = 0;
+    if (ret)
+    {
+        return ret;
+    }
+
+    return 0;
+}
+
+static NV_STATUS nv_update_sysfs_info(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, VGPU_SYSFS_OP update_mode, NvU32 *sysfs_val)
+{
+    return NV_OK;
+}
+
+static ssize_t nv_vgpu_vfio_access(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, char *buf, size_t count, loff_t pos, NvBool is_write)
+{
+    unsigned int index;
+    NvU64 offset;
+    index = DRF_VAL64(_VGPU_VFIO, _PGOFF, _PCI_INDEX, pos);
+    offset = DRF_VAL64(_VGPU_VFIO, _PGOFF, _PCI_OFFSET, pos);
+
+    down(&vgpu_dev->ops_lock);
+
+    switch (index)
+    {
+        default:
+            break;
+    }
+    up(&vgpu_dev->ops_lock);
+    return 0;
+}
+
+static int nv_vgpu_vfio_open(vgpu_dev_t *vgpu_dev)
+{
+    int ret = 0;
+    NV_STATUS status = NV_OK;
+
+    ret = init_msix_vectors_structures(vgpu_dev);
+
+    status = vgpu_dev->return_status;
+    return ret;
+}
+
+static void nv_vgpu_vfio_close(vgpu_dev_t *vgpu_dev)
+{
+    int ret = 0;
+    NV_STATUS status = NV_OK;
+
+    vgpu_dev->return_status = -1;
+    status = nv_vgpu_dev_post_event(vgpu_dev, NV_VFIO_VGPU_EVENT_VM_SHUTDOWN, NV_FALSE);
+    if (status == NV_OK)
+    {
+        ret = wait_event_interruptible_timeout(vgpu_dev->wait_queue,
+                                               (vgpu_dev->return_status >= 0),
+                                               msecs_to_jiffies(g_waitqueue_timeout_ms));
+
+        if (ret == 0 && vgpu_dev->return_status == -1)
+            vgpu_dev->return_status = NV_ERR_TIMEOUT;
+    }
+    else
+    {
+        vgpu_dev->return_status = status;
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "Failed to post VM shutdown event.\n");
+    }
+
+    status = vgpu_dev->return_status;
+
+    if (status != NV_OK)
+    {
+        if (ret == -ERESTARTSYS)
+        {
+            NV_VGPU_DEV_LOG(VGPU_INFO, vgpu_dev,
+                            "ERESTARTSYS received, waiting for %d milliseconds before sending sigkill",
+                            VGPU_EXIT_TIMEOUT_MILLISECONDS);
+            nv_wait_for_vgpu_task_exit(vgpu_dev);
+        }
+
+        nv_vgpu_task_kill(vgpu_dev);
+        if (nv_wait_for_vgpu_task_exit(vgpu_dev) == NV_TRUE)
+            vgpu_dev->vgpu_task = NULL;
+    }
+    else
+        vgpu_dev->vgpu_task = NULL;
+
+    free_msix_vectors_structures(vgpu_dev);
+    memset(&vgpu_dev->intr_info, 0, sizeof(intr_info_t));
+    atomic_set(&vgpu_dev->intr_info.ignore_interrupts, 0);
+
+    if (vgpu_dev->migration_info.staging_buffer)
+    {
+        vgpu_dev->migration_info.staging_buffer = NULL;
+    }
+}
+
+static int nv_vgpu_vfio_reset(vgpu_dev_t *vgpu_dev)
+{
+    int ret = 0;
+    NV_STATUS status = NV_OK;
+    
+    status = vgpu_dev->return_status;
+reset_exit:
+    nv_cleanup_guest_resources(vgpu_dev);
+
+#if defined(NVCPU_AARCH64)
 #endif
+    ret = do_vf_flr(vgpu_dev);
+
+    if (ret != 0)
+    {
+        NV_VGPU_DEV_LOG(VGPU_ERR, vgpu_dev, "reset failed. status: %d %s",
+                        status, (ret == -ETIMEDOUT) ? "Timeout Occured\n" : "\n");
+    }
+
+    return ret;
+}
+#endif
+`
+
+const fakeMainVGPUDevicesC = `
+NV_STATUS nv_vfio_vgpu_get_attach_device(void *cmd_params, vgpu_dev_t *vgpu_dev)
+{
+    vgpu_dev_t *vgpu_dev_temp = NULL;
+    NV_STATUS ret = NV_ERR_INVALID_STATE;
+
+    down(&vgpu_devices.vgpu_dev_list_lock);
+    list_for_each_entry(vgpu_dev_temp, &vgpu_devices.vgpu_dev_list, next)
+    {
+        if (vgpu_dev_temp->device_state == NV_VGPU_DEV_OPENED)
+        {
+            ret = NV_OK;
+            break;
+        }
+    }
+    up(&vgpu_devices.vgpu_dev_list_lock);
+    return ret;
+}
 `
 
 const fakeMainVGPUVFIOPciCoreC = `int nv_vfio_pci_get_device_state(struct vfio_device *core_vdev,
@@ -576,13 +950,31 @@ const fakeMainNVC = "" +
 	"}\n" +
 	"\n" +
 	"static NV_STATUS\n" +
+	"nv_pm_helper(void)\n" +
+	"{\n" +
+	"    NV_STATUS status = NV_OK;\n" +
+	"    return status;\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
 	"nvidia_suspend(\n" +
 	"    struct device *dev,\n" +
 	"    nv_pm_action_t pm_action,\n" +
 	"    NvBool is_procfs_suspend\n" +
 	")\n" +
 	"{\n" +
-	"    return NV_OK;\n" +
+	"    NV_STATUS status = NV_OK;\n" +
+	"    struct pci_dev *pci_dev = NULL;\n" +
+	"    nv_linux_state_t *nvl = NULL;\n" +
+	"    nv_state_t *nv = NULL;\n" +
+	"    if (nv->is_pm_unsupported)\n" +
+	"    {\n" +
+	"        status = NV_ERR_NOT_SUPPORTED;\n" +
+	"        goto done;\n" +
+	"    }\n" +
+	"\n" +
+	"done:\n" +
+	"    return status;\n" +
 	"}\n" +
 	"\n" +
 	"static NV_STATUS\n" +
@@ -592,6 +984,47 @@ const fakeMainNVC = "" +
 	")\n" +
 	"{\n" +
 	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nv_suspend_devices(\n" +
+	"    nv_pm_action_t pm_action,\n" +
+	"    nv_pm_action_depth_t pm_action_depth\n" +
+	")\n" +
+	"{\n" +
+	"    nvidia_modeset_suspend(0);\n" +
+	"\n" +
+	"    if (pm_action_depth == NV_PM_ACTION_DEPTH_MODESET)\n" +
+	"    {\n" +
+	"        return NV_OK;\n" +
+	"    }\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_suspend(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    NV_STATUS status;\n" +
+	"\n" +
+	"    status = nvidia_suspend(dev, NV_PM_ACTION_STANDBY, NV_FALSE);\n" +
+	"\n" +
+	"    if (status != NV_OK)\n" +
+	"        nvidia_resume(dev, NV_PM_ACTION_RESUME);\n" +
+	"    return (status == NV_OK) ? 0 : -EIO;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_freeze(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    NV_STATUS status;\n" +
+	"\n" +
+	"    status = nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);\n" +
+	"\n" +
+	"    if (status != NV_OK)\n" +
+	"        nvidia_resume(dev, NV_PM_ACTION_RESUME);\n" +
+	"    return (status == NV_OK) ? 0 : -EIO;\n" +
 	"}\n" +
 	"\n" +
 	"int nv_pmops_runtime_suspend(\n" +
@@ -633,8 +1066,10 @@ func TestRebuildAllAndMissingKernelList(t *testing.T) {
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeMainNVC)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeMainNVPciC)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeMainOSInterfaceC)
+	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h", fakeMainVGPUVFIOH)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeMainVGPUVFIOC)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeMainVGPUVFIOPciCoreC)
+	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-devices.c", fakeMainVGPUDevicesC)
 	h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", "stock-plugin")
 	h.AddFile("/proc/modules", "")
 
@@ -645,6 +1080,14 @@ func TestRebuildAllAndMissingKernelList(t *testing.T) {
 	h.AddFile("/lib/modules/7.0.14-16-pve/build/Makefile", "all:\n")
 	h.AddFile("/lib/modules/7.0.14-16-pve/updates/dkms/nvidia.ko", "already-built-ko")
 	h.AddFile("/lib/modules/7.0.14-16-pve/updates/dkms/nvidia-vgpu-vfio.ko", "already-built-vfio-ko")
+	rec14Plan := driver.PatchPlan{
+		Major:         620,
+		VFCountCfg:    true,
+		LiveMigration: true,
+		DCUnlocks:     true,
+		HetShortfall:  true,
+		P2P:           config.P2POff,
+	}
 	rec14 := config.BuildRecord{
 		Kernel:              "7.0.14-16-pve",
 		DriverVersion:       "620.70.04",
@@ -658,8 +1101,9 @@ func TestRebuildAllAndMissingKernelList(t *testing.T) {
 		HetShortfall:        true,
 		OpenCScheduler:      false,
 		GrCaps:              true,
+		PatchSpecHash:       driver.ComputePatchSpecHash(rec14Plan),
 		SourcePatchesSHA256: driver.ComputeSourcePatchesHash(config.Default(), "620.70.04", "", nil),
-		P2P:                 config.P2POn,
+		P2P:                 config.P2POff,
 		TypeTableRows:       driver.TypeTableRowsForMajor(620),
 	}
 	h.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(rec14), 0o644)
@@ -1085,5 +1529,54 @@ func TestCLIHelpPolish_SetupShortLineAndActivatePCIHelper(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Run boot phase 1 (PCI helper, PCI, driver, VFs, type table)") {
 		t.Errorf("expected PCI helper phrasing in activate --help:\n%s", out.String())
+	}
+}
+
+func TestUnraidSubcommandHelpAndUnknownSubcommand(t *testing.T) {
+	h := sys.NewFakeHost()
+	p := newELFPatcher()
+
+	// Top-level unraid --help.
+	var out, errBuf bytes.Buffer
+	if rc := run(context.Background(), h, p, []string{"unraid", "--help"}, strings.NewReader(""), &out, &errBuf); rc != status.ExitOK {
+		t.Fatalf("unraid --help rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Usage: geforce-sriov unraid <subcommand>") {
+		t.Fatalf("unexpected unraid --help output:\n%s", out.String())
+	}
+
+	// Subcommand --help prints subcommand-specific flags rather than top-level help.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"unraid", "build", "--help"}, "-kdir"},
+		{[]string{"unraid", "build", "--help"}, "-kernel"},
+		{[]string{"unraid", "install", "--help"}, "-bin-dir"},
+		{[]string{"unraid", "sync", "--help"}, "-kernel"},
+		{[]string{"unraid", "import", "--help"}, "-no-sync"},
+		{[]string{"unraid", "help", "build"}, "-force"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		rc := run(context.Background(), h, p, tc.args, strings.NewReader(""), &out, &errBuf)
+		if rc != status.ExitOK {
+			t.Fatalf("%v rc=%d, want 0 (stderr=%s)", tc.args, rc, errBuf.String())
+		}
+		combined := out.String() + errBuf.String()
+		if !strings.Contains(combined, tc.want) {
+			t.Fatalf("%v output missing %q:\n%s", tc.args, tc.want, combined)
+		}
+	}
+
+	// Unknown unraid subcommand with --help returns ExitUsage (non-zero).
+	out.Reset()
+	errBuf.Reset()
+	rc := run(context.Background(), h, p, []string{"unraid", "uninstall", "--help"}, strings.NewReader(""), &out, &errBuf)
+	if rc != status.ExitUsage {
+		t.Fatalf("unraid uninstall --help rc=%d, want %d", rc, status.ExitUsage)
+	}
+	if !strings.Contains(errBuf.String(), `unknown subcommand "uninstall"`) {
+		t.Fatalf("expected unknown subcommand error, got:\n%s", errBuf.String())
 	}
 }

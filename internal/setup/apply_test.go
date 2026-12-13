@@ -22,7 +22,7 @@ func TestInstallSystemdUnits_UXNit3StaticRetypeWatchSeparatedFromEnabledUnits(t 
 		h := sys.NewFakeHost()
 		var enabledUnits []string
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			if name == "systemctl" && len(args) == 2 && args[0] == "enable" {
+			if name == "systemctl" && len(args) == 2 && (args[0] == "enable" || args[0] == "reenable") {
 				enabledUnits = append(enabledUnits, args[1])
 			}
 			return sys.ExecResult{ExitCode: 0}, nil
@@ -73,6 +73,53 @@ func TestInstallSystemdUnits_UXNit3StaticRetypeWatchSeparatedFromEnabledUnits(t 
 		}
 		if strings.Contains(text, "geforce-sriov-retype.path") {
 			t.Fatalf("unexpected geforce-sriov-retype.path mention when !HasAnyExplicitVFTypes:\n%s", text)
+		}
+	})
+
+	t.Run("activate_ordered_in_sysinit_before_basic_and_migrates_legacy_multi_user_symlink", func(t *testing.T) {
+		h := sys.NewFakeHost()
+		legacyLink := "/etc/systemd/system/multi-user.target.wants/geforce-sriov-activate.service"
+		h.AddSymlink(legacyLink, "/etc/systemd/system/geforce-sriov-activate.service")
+
+		var reenables []string
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			if name == "systemctl" && len(args) == 2 && args[0] == "reenable" {
+				reenables = append(reenables, args[1])
+			}
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+
+		cfg := config.Default()
+		cfg.BDFs = []devices.BDF{bdf}
+		var out bytes.Buffer
+		if err := installSystemdUnits(ctx, h, HostSnapshot{}, cfg, activate.LivepatchPlan{AnyLivepatch: true}, "/usr/local/bin", defaultHookPath, &out); err != nil {
+			t.Fatalf("installSystemdUnits: %v", err)
+		}
+
+		if _, err := h.Lstat(legacyLink); err == nil {
+			t.Fatalf("expected legacy %s symlink to be removed on upgrade", legacyLink)
+		}
+		unitBytes, err := h.ReadFile("/etc/systemd/system/geforce-sriov-activate.service")
+		if err != nil {
+			t.Fatalf("read installed activate unit: %v", err)
+		}
+		unit := string(unitBytes)
+		for _, want := range []string{
+			"DefaultDependencies=no",
+			"After=geforce-sriov-livepatch.service local-fs.target",
+			"Before=sysinit.target basic.target multi-user.target shutdown.target",
+			"WantedBy=sysinit.target",
+		} {
+			if !strings.Contains(unit, want) {
+				t.Fatalf("installed geforce-sriov-activate.service missing %q:\n%s", want, unit)
+			}
+		}
+		if strings.Contains(unit, "WantedBy=multi-user.target") {
+			t.Fatalf("installed geforce-sriov-activate.service must not retain WantedBy=multi-user.target:\n%s", unit)
+		}
+		wantReenable := "geforce-sriov-livepatch.service,geforce-sriov-activate.service"
+		if strings.Join(reenables, ",") != wantReenable {
+			t.Fatalf("expected systemctl reenable for %s, got %v", wantReenable, reenables)
 		}
 	})
 }

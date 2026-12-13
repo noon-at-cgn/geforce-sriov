@@ -637,7 +637,7 @@ func hasModDependency(hasDeps bool, depsList, provider string) bool {
 	return false
 }
 
-func checkOneModule(im *modImage, path string, core *modImage, table map[string]modExport, expectedVermagic string, vermagicOnly, modversions bool, stdout io.Writer) (int, string, error) {
+func checkOneModule(im *modImage, path string, core *modImage, table map[string]modExport, expectedVermagic string, vermagicOnly, modversions, hasKernelSymvers bool, stdout io.Writer) (int, string, error) {
 	if im == nil {
 		var rc int
 		var err error
@@ -677,6 +677,9 @@ func checkOneModule(im *modImage, path string, core *modImage, table map[string]
 		}
 		exp, ok := table[imp.name]
 		if !ok {
+			if !hasKernelSymvers {
+				continue
+			}
 			unresolved++
 			bad = true
 			fmt.Fprintf(&details, "failure=unresolved module=%s symbol=%s\n", name, imp.name)
@@ -812,8 +815,9 @@ func runABICheck(opts abiCheckOpts, stdout io.Writer) (int, error) {
 
 	finalRC := 0
 	var failures []string
+	hasKernelSymvers := opts.symversPath != ""
 	for i, modPath := range opts.modules {
-		mrc, detail, err := checkOneModule(modImages[i], modPath, core, table, expectedVermagic, opts.vermagicOnly, modversions, stdout)
+		mrc, detail, err := checkOneModule(modImages[i], modPath, core, table, expectedVermagic, opts.vermagicOnly, modversions, hasKernelSymvers, stdout)
 		if err != nil {
 			return mrc, err
 		}

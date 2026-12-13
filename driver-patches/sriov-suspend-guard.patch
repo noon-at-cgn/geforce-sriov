@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: refuse system/runtime suspend and hibernate while SR-IOV VFs are active.
+#
+# Checks PCIe extended capability SR-IOV Control/NumVFs via non-GPL PCI config
+# space reads across managed PFs. When any PF has active SR-IOV VFs
+# (VFE set and NumVFs > 0), nv_pmops_suspend(), nv_pmops_freeze(), and
+# nv_pmops_runtime_suspend() (wired alongside this patch by ApplySRIOVSuspendGuard)
+# return -EBUSY, and nv_suspend_devices() / nvidia_suspend() return
+# NV_ERR_NOT_SUPPORTED, preventing D3cold power loss from tearing down active
+# VMs or leaving VFs wedged on resume. When sriov_numvfs == 0 on all PFs,
+# suspend and hibernate proceed normally.
+--- a/nvidia/nv.c
++++ b/nvidia/nv.c
+@@ -4467,6 +4467,78 @@
+     return status;
+ }
+ 
++#if defined(NV_PCI_SRIOV_SUPPORT) && defined(CONFIG_PCI_IOV)
++static NvU16
++gs_sriov_pm_find_cap(struct pci_dev *pdev)
++{
++    int pos = PCI_CFG_SPACE_SIZE;
++    int ttl = 48;
++    u32 header = 0;
++
++    while (ttl-- > 0 && pos >= PCI_CFG_SPACE_SIZE &&
++           pos < PCI_CFG_SPACE_EXP_SIZE && (pos & 3) == 0)
++    {
++        int next;
++
++        if (pci_read_config_dword(pdev, pos, &header) != 0)
++            return 0U;
++        if (header == 0U || header == 0xffffffffU)
++            return 0U;
++        if (PCI_EXT_CAP_ID(header) == PCI_EXT_CAP_ID_SRIOV)
++            return (NvU16)pos;
++        next = PCI_EXT_CAP_NEXT(header);
++        if (next == 0 || next == pos)
++            return 0U;
++        pos = next;
++    }
++    return 0U;
++}
++#endif
++
++static NvBool
++gs_sriov_pdev_has_active_vfs(struct pci_dev *pdev)
++{
++#if defined(NV_PCI_SRIOV_SUPPORT) && defined(CONFIG_PCI_IOV)
++    NvU16 cap_pos;
++    u16 ctrl = 0, num_vf = 0;
++
++    if (!pdev || !pdev->is_physfn || pdev->current_state != PCI_D0)
++        return NV_FALSE;
++
++    cap_pos = gs_sriov_pm_find_cap(pdev);
++    if (cap_pos != 0U &&
++        pci_read_config_word(pdev, cap_pos + PCI_SRIOV_CTRL, &ctrl) == 0 &&
++        pci_read_config_word(pdev, cap_pos + PCI_SRIOV_NUM_VF, &num_vf) == 0)
++    {
++        if (ctrl != 0xffffU && num_vf != 0xffffU &&
++            (ctrl & PCI_SRIOV_CTRL_VFE) != 0U && num_vf > 0U)
++            return NV_TRUE;
++    }
++#else
++    (void)pdev;
++#endif
++    return NV_FALSE;
++}
++
++static NvBool
++gs_sriov_any_pf_has_active_vfs(void)
++{
++    nv_linux_state_t *nvl;
++    NvBool active = NV_FALSE;
++
++    LOCK_NV_LINUX_DEVICES();
++    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++    {
++        if (gs_sriov_pdev_has_active_vfs(nvl->pci_dev))
++        {
++            active = NV_TRUE;
++            break;
++        }
++    }
++    UNLOCK_NV_LINUX_DEVICES();
++    return active;
++}
++
+ static NV_STATUS
+ nvidia_suspend(
+     struct device *dev,
+@@ -4501,6 +4565,14 @@
+     if (nv->is_pm_unsupported)
+     {
+         status = NV_ERR_NOT_SUPPORTED;
++        goto done;
++    }
++
++    if (pci_dev != NULL && gs_sriov_pdev_has_active_vfs(pci_dev))
++    {
++        NV_DEV_PRINTF(NV_DBG_WARNINGS, nv,
++                      "Refusing system suspend/hibernate while SR-IOV VFs are active.\n");
++        status = NV_ERR_NOT_SUPPORTED;
+         goto done;
+     }
+ 
+@@ -4659,6 +4731,13 @@
++    if (gs_sriov_any_pf_has_active_vfs())
++    {
++        nv_printf(NV_DBG_WARNINGS,
++                  "NVRM: Refusing system suspend/hibernate while SR-IOV VFs are active.\n");
++        return NV_ERR_NOT_SUPPORTED;
++    }
++
+     nvidia_modeset_suspend(0);
+ 
+     if (pm_action_depth == NV_PM_ACTION_DEPTH_MODESET)
+     {
+         return NV_OK;
+     }
+@@ -4797,6 +4876,14 @@
+ {
+     NV_STATUS status;
+ 
++    if ((dev_is_pci(dev) && gs_sriov_pdev_has_active_vfs(to_pci_dev(dev))) ||
++        gs_sriov_any_pf_has_active_vfs())
++    {
++        nv_printf(NV_DBG_WARNINGS,
++                  "NVRM: Refusing system suspend while SR-IOV VFs are active.\n");
++        return -EBUSY;
++    }
++
+     status = nvidia_suspend(dev, NV_PM_ACTION_STANDBY, NV_FALSE);
+ 
+     if (status != NV_OK)
+@@ -4821,6 +4908,14 @@
+ {
+     NV_STATUS status;
+ 
++    if ((dev_is_pci(dev) && gs_sriov_pdev_has_active_vfs(to_pci_dev(dev))) ||
++        gs_sriov_any_pf_has_active_vfs())
++    {
++        nv_printf(NV_DBG_WARNINGS,
++                  "NVRM: Refusing system hibernate while SR-IOV VFs are active.\n");
++        return -EBUSY;
++    }
++
+     status = nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);
+ 
+     if (status != NV_OK)

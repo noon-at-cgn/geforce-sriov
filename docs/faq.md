@@ -20,21 +20,21 @@ It lets multiple Linux KVM virtual machines share one NVIDIA Ampere, Ada, or Bla
 - **mdev:** NVIDIA's legacy mediated-device path for Maxwell, Pascal, and Turing.
 - **geforce-sriov (SR-IOV):** 1 GPU -> up to 16 native VFs on Ampere (32 with PCI helper), up to 32 on Ada via ARI, and up to 32 on Blackwell (falling back to 4 VFs in legacy non-ARI mode). Proxmox's `mdev=nvidia-<id>` syntax on a VF selects the vGPU profile; the underlying transport is still SR-IOV.
 
-### Does it bypass NVIDIA vGPU licensing?
+### Does it modify or replace NVIDIA vGPU licensing?
 No. You supply your own NVIDIA vGPU software download and license each guest through NVIDIA License System. The guest tools only adjust guest components so NVIDIA's driver works with a CPU-RM host.
 
 ## Security, signatures, and safety
 
 ### Do I have to disable Secure Boot?
 - **Inside guest VMs (Windows and Linux): No.** `geforce-sriov` does not patch guest kernel drivers, so every guest keeps original NVIDIA digital signatures. Windows 10 and 11 VMs keep Secure Boot, BitLocker, and Windows Hello enabled, and Linux guests work normally with standard MOK-signed NVIDIA DKMS modules.
-- **On the Linux host:** Only if you do not sign out-of-tree kernel modules yourself. Because `geforce-sriov` builds a patched `nvidia.ko` (and optional DKMS PCI helper) on the host, either disable **host** BIOS Secure Boot or enroll a Machine Owner Key (MOK) to sign host kernel modules.
+- **On the Linux host:** When a local Machine Owner Key (MOK) keypair is present, `geforce-sriov` automatically signs built host kernel modules via `sign-file`. Note that Linux Kernel Lockdown (`integrity` or `confidentiality`) blocks userspace PCI sysfs writes needed for ARI, VF-ReBAR, and PF BAR1 arming; disable **host** BIOS Secure Boot or boot without kernel lockdown for full PCI arming ([Host options](host.md#initramfs-secure-boot-apparmor-selinux-and-distros)).
 
 ### Do I have to turn off Driver Signature Enforcement or enable Test Signing Mode in Windows guests?
 No. On Windows R620 (`621.x`) guests, no driver files are modified: every `.sys` and `.dll` keeps its original NVIDIA WHQL/EV signature, using only reversible registry settings from `install.cmd`. On Windows R580 (`582.x`) guests, `nvlddmkm.sys` is untouched and keeps its original WHQL signature. Test Signing Mode and `bcdedit` overrides are not required.
 
 ### Does it flash firmware, run background services, patch live memory, or install runtime kernel hooks?
 - **No firmware flashing:** Everything is software-only. Pre-driver PCIe, Tensor, and Tier 2 BAR1 settings are written to volatile registers and reset on power-off; the GPU vBIOS is never modified.
-- **No extra background services or polling loops:** VFs are configured once at boot by standard oneshot systemd units, and the default CPU-RM scheduler fix is a static 2-byte (`R580`) / 6-byte (`R620`) binary patch in `nv-kernel.o_binary` with zero timers, zero sleeps, and zero background workers. (On Proxmox VE, an event-driven systemd `.path` unit handles per-VF sysfs settings such as `--fps-cap=off` or `--vf-bar1` when a VM stops or starts.)
+- **No extra background services or polling loops:** VFs are configured once at boot by standard oneshot systemd units, and the default CPU-RM scheduler fix is a static 2-byte (`R580`) / 6-byte (`R620`) binary patch in `nv-kernel.o_binary` with zero timers, zero sleeps, and zero background workers. Per-VF parameters such as `--fps-cap=off` and `--vf-bar1` are applied in-kernel via `nvidia_vgpu_vfio` `default_vgpu_params` with no daemon; on Proxmox VE and libvirt hosts with explicit VF types configured (`type=<id>` or `vf_types.<BDF>=...`), an event-driven systemd `.path` unit (`geforce-sriov-retype.path`) restores sysfs VF types when a VM stops.
 - **No live memory patching or runtime kernel hooks:** Host driver edits are applied once to `nv-kernel.o_binary` at install time before linking `nvidia.ko`. `CONFIG_LIVEPATCH`, `ftrace`, and `kprobes` are not used.
 - **Reversible:** Stock NVIDIA files are backed up on the host and restored by `sudo geforce-sriov uninstall`.
 
@@ -61,7 +61,7 @@ Any minor version in **R580** (vGPU 19.x) or **R620** (vGPU 21.x). Recommended t
 Yes. One patched host module serves all selected cards. Configure per-card counts or profiles with `--vfs <BDF>=N` and `--type <BDF>=ID`.
 
 ### Does this work on Windows hosts or Hyper-V?
-No. The host must be Linux KVM (x86_64, kernel 5.15+ with `CONFIG_PCI_IOV`; `CONFIG_LIVEPATCH` is not required), such as Proxmox VE, Debian, Ubuntu, Fedora, or Arch. Windows runs as a guest VM.
+No. The host must be Linux KVM (x86_64, kernel 5.15+ or RHEL 9 / Rocky Linux 9 / AlmaLinux 9 `5.14.0-*.el9` with `CONFIG_PCI_IOV`; `CONFIG_LIVEPATCH` is not required), such as Proxmox VE, Debian, Ubuntu, Fedora, RHEL 9 / Rocky 9, Arch, openSUSE, or Unraid OS. Windows runs as a guest VM.
 
 ## VMs and performance
 
@@ -72,7 +72,7 @@ With ARI enabled (default `--ari on`), up to **16 native** (32 with `geforce_sri
 Compute, AI (llama.cpp), OptiX, NVENC/NVDEC, and heavy 3D match bare metal (99% to 101% in Blackwell benchmarks). High-FPS graphics show no intrinsic millisecond vGPU present cost: uncomposited Xorg reaches 12,572 to 13,008 FPS in OpenGL and 5,755 to 6,376 FPS in Vulkan (within roughly 5% of bare metal), R620 Linux Wayland reaches 5,492.4 FPS, and Windows 11 Blackwell vGPU scales smoothly up to 360 FPS with D3D12 and DLSS Frame Generation. See [Performance](performance.md).
 
 ### Why is my VM capped at 60 FPS (or 45 FPS)?
-NVIDIA's default `best-effort` scheduler enables a frame-rate limiter on OpenGL workloads (60 FPS on Q/A profiles, 45 FPS on B profiles). Remove it per card or globally with:
+NVIDIA's default `best-effort` scheduler enables a frame-rate limiter (`frame_rate_limiter`) that caps all Direct3D, Vulkan, OpenGL, and desktop compositor rendering (60 FPS on Q/A profiles, 45 FPS on B profiles). Starting in `0.6.4`, `geforce-sriov` sets `frame_rate_cap=off` (`frame_rate_limiter=0`) by default under `best-effort`. To remove an inherited cap explicitly (or restore the stock cap with `default`), run:
 
 ```sh
 sudo geforce-sriov setup --fps-cap=off
@@ -93,7 +93,7 @@ Usually `RMSetVgpuGspPluginOffloadMode=0` is missing on the adapter's current PC
 Yes, optionally:
 - **Console only:** `sudo geforce-sriov setup --host-display=console`
 - **Full X11/Wayland desktop:** `sudo geforce-sriov setup --host-display=desktop`
-- **Host CUDA + NVENC/NVDEC (also in LXC containers):** `sudo geforce-sriov setup --host-cuda=on`
+- **Host CUDA + NVENC/NVDEC (also in Docker, Podman, and LXC containers):** `sudo geforce-sriov setup --host-cuda=on`
 
 All three require `best-effort` on that GPU. See [Host options](host.md).
 

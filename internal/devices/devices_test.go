@@ -110,7 +110,7 @@ func TestParityWithCHeader(t *testing.T) {
 			}
 			want = hiddenRow(id, GenAda, die, name, uint16(tvfs), laptop, true)
 		case GenBlackwell:
-			want = Device{ID: id, Generation: GenBlackwell, Laptop: laptop, Listed: true, Die: die, Name: name}
+			want = Device{ID: id, TotalVFs: 1, Generation: GenBlackwell, Laptop: laptop, Listed: true, Die: die, Name: name}
 		}
 
 		got := goEntries[i]
@@ -125,6 +125,24 @@ func TestParityWithCHeader(t *testing.T) {
 		if !ok || looked != want {
 			t.Errorf("Lookup(0x%04x) = %+v, %v; want %+v", id, looked, ok, want)
 		}
+	}
+
+	// 4b. Verify gs_generation_rows[] TotalVFs parity with Go Infer().
+	genRowBlockRe := regexp.MustCompile(`(?s)gs_generation_rows\[\]\s*=\s*\{(.*?)\};`)
+	genRowBlock := genRowBlockRe.FindStringSubmatch(devText)
+	if genRowBlock == nil {
+		t.Fatalf("gs_generation_rows[] not found in gs_devices.h")
+	}
+	if !strings.Contains(genRowBlock[1], `[GS_AMPERE] = GS_HIDDEN_ROW(0, GS_AMPERE, "unlisted", "NVIDIA GPU", 16u, 0)`) {
+		t.Errorf("gs_generation_rows[GS_AMPERE] missing 16u TotalVFs parity with Infer()")
+	}
+	if !strings.Contains(genRowBlock[1], `[GS_ADA] = GS_HIDDEN_ROW(0, GS_ADA, "unlisted", "NVIDIA GPU", 1u, 0)`) {
+		t.Errorf("gs_generation_rows[GS_ADA] missing 1u TotalVFs parity with Infer()")
+	}
+	bwMacroRe := regexp.MustCompile(`#define\s+GS_BLACKWELL_ROW\(.*?\)\s*\\\s*\n\s*\{\s*\(dev\),\s*0u,\s*0u,\s*0u,\s*0u,\s*(\d+)u,\s*GS_BLACKWELL`)
+	bwMacroMatch := bwMacroRe.FindStringSubmatch(devText)
+	if bwMacroMatch == nil || bwMacroMatch[1] != "1" {
+		t.Errorf("GS_BLACKWELL_ROW total_vfs must be 1u for C/Go parity, got %v", bwMacroMatch)
 	}
 
 	// 5. Verify gs_majors.h parity.
@@ -391,93 +409,100 @@ func TestD194PlanMechsAndB2Fix(t *testing.T) {
 	}
 }
 
-func TestARIUnlockedPlanMechs(t *testing.T) {
+func TestARIActivePlanMechs(t *testing.T) {
 	ampGeForce := Entry(0x2204) // RTX 3090 (TotalVFs=16)
 	adaGeForce := Entry(0x2783) // RTX 4070 SUPER (TotalVFs=1)
 
-	// 1. Ampere ARI unlocked: want <= 16 -> ZERO kernel hooks (UseLivepatch=false, UseVFCount=false).
+	// 1. Ampere ARI active: want <= 16 -> ZERO kernel hooks (UseLivepatch=false, UseVFCount=false).
 	for _, want := range []int{1, 4, 8, 16} {
 		p := PlanMechs(CardCaps{
 			Device:        ampGeForce,
 			ChainTotalVFs: 16,
-			ARIUnlocked:   true,
+			ARICapable:    true,
+			ARIActive:     true,
 			SRIOVOffset:   4,
 			SRIOVStride:   1,
 		}, want, 0)
 		if p.UseLivepatch || p.UseVFCount || p.LivepatchVFs != 0 || p.MaxVFs != VFsMax || !p.UseIdentity {
-			t.Fatalf("Ampere ARI unlocked want=%d: got %+v, want 0-hook MaxVFs=32", want, p)
+			t.Fatalf("Ampere ARI active want=%d: got %+v, want 0-hook MaxVFs=32", want, p)
 		}
 	}
 
-	// 2. Ampere ARI unlocked: want = 24 (> native 16) -> UseLivepatch=false, UseVFCount=true, LivepatchVFs=24.
+	// 2. Ampere ARI active: want = 24 (> native 16) -> UseLivepatch=false, UseVFCount=true, LivepatchVFs=24.
 	pAmp24 := PlanMechs(CardCaps{
 		Device:        ampGeForce,
 		ChainTotalVFs: 16,
-		ARIUnlocked:   true,
+		ARICapable:    true,
+		ARIActive:     true,
 		SRIOVOffset:   4,
 		SRIOVStride:   1,
 	}, 24, 0)
 	if pAmp24.UseLivepatch || !pAmp24.UseVFCount || pAmp24.LivepatchVFs != 24 || pAmp24.MaxVFs != VFsMax {
-		t.Fatalf("Ampere ARI unlocked want=24: got %+v", pAmp24)
+		t.Fatalf("Ampere ARI active want=24: got %+v", pAmp24)
 	}
 
-	// 2b. Ampere ARI unlocked with ChainTotalVFs=0 falls back to Device.TotalVFs (16).
+	// 2b. Ampere ARI active with ChainTotalVFs=0 falls back to Device.TotalVFs (16).
 	pAmpFallback16 := PlanMechs(CardCaps{
 		Device:      ampGeForce,
-		ARIUnlocked: true,
+		ARICapable:  true,
+		ARIActive:   true,
 		SRIOVOffset: 4,
 		SRIOVStride: 1,
 	}, 16, 0)
 	if pAmpFallback16.UseLivepatch || pAmpFallback16.UseVFCount || pAmpFallback16.LivepatchVFs != 0 || pAmpFallback16.MaxVFs != VFsMax {
-		t.Fatalf("Ampere ARI unlocked (ChainTotalVFs=0) want=16: got %+v", pAmpFallback16)
+		t.Fatalf("Ampere ARI active (ChainTotalVFs=0) want=16: got %+v", pAmpFallback16)
 	}
 	pAmpFallback24 := PlanMechs(CardCaps{
 		Device:      ampGeForce,
-		ARIUnlocked: true,
+		ARICapable:  true,
+		ARIActive:   true,
 		SRIOVOffset: 4,
 		SRIOVStride: 1,
 	}, 24, 0)
 	if pAmpFallback24.UseLivepatch || !pAmpFallback24.UseVFCount || pAmpFallback24.LivepatchVFs != 24 || pAmpFallback24.MaxVFs != VFsMax {
-		t.Fatalf("Ampere ARI unlocked (ChainTotalVFs=0) want=24: got %+v", pAmpFallback24)
+		t.Fatalf("Ampere ARI active (ChainTotalVFs=0) want=24: got %+v", pAmpFallback24)
 	}
 
-	// 3. Ada ARI unlocked (HWTotalVFs=1): want=8 and want=32 -> UseLivepatch=false, UseVFCount=true.
+	// 3. Ada ARI active (HWTotalVFs=1): want=8 and want=32 -> UseLivepatch=false, UseVFCount=true.
 	for _, want := range []int{8, 32} {
 		p := PlanMechs(CardCaps{
 			Device:        adaGeForce,
 			ChainTotalVFs: 1,
-			ARIUnlocked:   true,
+			ARICapable:    true,
+			ARIActive:     true,
 			SRIOVOffset:   4,
 			SRIOVStride:   1,
 		}, want, 0)
 		if p.UseLivepatch || !p.UseVFCount || p.LivepatchVFs != want || p.MaxVFs != VFsMax || !p.UseIdentity {
-			t.Fatalf("Ada ARI unlocked want=%d: got %+v", want, p)
+			t.Fatalf("Ada ARI active want=%d: got %+v", want, p)
 		}
 	}
 
-	// 3b. Ada ARI unlocked with want=1 (equals native HWTotalVFs=1): no vfcount unless forced.
+	// 3b. Ada ARI active with want=1 (equals native HWTotalVFs=1): no vfcount unless forced.
 	pAda1 := PlanMechs(CardCaps{
 		Device:        adaGeForce,
 		ChainTotalVFs: 1,
-		ARIUnlocked:   true,
+		ARICapable:    true,
+		ARIActive:     true,
 		SRIOVOffset:   4,
 		SRIOVStride:   1,
 	}, 1, 0)
 	if pAda1.UseLivepatch || pAda1.UseVFCount || pAda1.LivepatchVFs != 0 || pAda1.MaxVFs != VFsMax {
-		t.Fatalf("Ada ARI unlocked want=1: got %+v", pAda1)
+		t.Fatalf("Ada ARI active want=1: got %+v", pAda1)
 	}
 	pAda1Force := PlanMechs(CardCaps{
 		Device:        adaGeForce,
 		ChainTotalVFs: 1,
-		ARIUnlocked:   true,
+		ARICapable:    true,
+		ARIActive:     true,
 		SRIOVOffset:   4,
 		SRIOVStride:   1,
 	}, 1, MechVFCount)
 	if pAda1Force.UseLivepatch || !pAda1Force.UseVFCount || pAda1Force.LivepatchVFs != 1 {
-		t.Fatalf("Ada ARI unlocked want=1 + force=vfcount: got %+v", pAda1Force)
+		t.Fatalf("Ada ARI active want=1 + force=vfcount: got %+v", pAda1Force)
 	}
 
-	// 3c. Ada ARI unlocked respects ARI bus geometry collisions (occupied fn 12 -> max 8 VFs at fns 4..11).
+	// 3c. Ada ARI active respects ARI bus geometry collisions (occupied fn 12 -> max 8 VFs at fns 4..11).
 	var occ FnMask
 	occ.Set(0)
 	occ.Set(1)
@@ -485,20 +510,22 @@ func TestARIUnlockedPlanMechs(t *testing.T) {
 	pAdaGeom := PlanMechs(CardCaps{
 		Device:        adaGeForce,
 		ChainTotalVFs: 1,
-		ARIUnlocked:   true,
+		ARICapable:    true,
+		ARIActive:     true,
 		SRIOVOffset:   4,
 		SRIOVStride:   1,
 		OccupiedFns:   [4]uint64(occ),
 	}, 16, 0)
 	if pAdaGeom.UseLivepatch || !pAdaGeom.UseVFCount || pAdaGeom.MaxVFs != 8 || pAdaGeom.LivepatchVFs != 8 {
-		t.Fatalf("Ada ARI unlocked geometry clamp: got %+v, want MaxVFs=8 LivepatchVFs=8", pAdaGeom)
+		t.Fatalf("Ada ARI active geometry clamp: got %+v, want MaxVFs=8 LivepatchVFs=8", pAdaGeom)
 	}
 
-	// 4. Explicit force=livepatch on ARI-unlocked card falls back to legacy hidden-cap livepatch (MaxVFs=4).
+	// 4. Explicit force=livepatch on ARI-enabled card falls back to legacy hidden-cap livepatch (MaxVFs=4).
 	pForceLP := PlanMechs(CardCaps{
 		Device:        adaGeForce,
 		ChainTotalVFs: 1,
-		ARIUnlocked:   true,
+		ARICapable:    true,
+		ARIActive:     true,
 		SRIOVOffset:   4,
 		SRIOVStride:   1,
 	}, 8, MechLivepatch)
@@ -506,17 +533,183 @@ func TestARIUnlockedPlanMechs(t *testing.T) {
 		t.Fatalf("force=livepatch fallback: got %+v, want UseLivepatch=true MaxVFs=4", pForceLP)
 	}
 
-	// 5. Legacy locked fallback (ARIUnlocked=false): preserves exact VFsCeilingHidden=4 / SlotFns=8.
+	// 5. Legacy locked fallback (ARIActive=false): preserves exact VFsCeilingHidden=4 / SlotFns=8.
 	for _, dev := range []Device{ampGeForce, adaGeForce} {
 		pLocked := PlanMechs(CardCaps{
 			Device:        dev,
 			ChainTotalVFs: 0,
-			ARIUnlocked:   false,
+			ARIActive:     false,
 			SRIOVOffset:   4,
 			SRIOVStride:   1,
 		}, 16, 0)
 		if !pLocked.UseLivepatch || pLocked.UseVFCount || pLocked.MaxVFs != VFsCeilingHidden || pLocked.LivepatchVFs != VFsCeilingHidden {
 			t.Fatalf("legacy locked %s: got %+v, want UseLivepatch=true MaxVFs=4", dev.Name, pLocked)
 		}
+	}
+
+	// 6. P2-1 regression: ARIActive=true on a non-ARI-forwarding upstream port (ARICapable=false, e.g. pci=noari)
+	// must stay within 3-bit SlotFns (8) and VFsCeilingHidden (4) so geforce_sriov.ko never rejects with -EINVAL.
+	pAdaNoARI := PlanMechs(CardCaps{
+		Device:        adaGeForce,
+		ChainTotalVFs: 1,
+		ARICapable:    false,
+		ARIActive:     true,
+		SRIOVOffset:   4,
+		SRIOVStride:   1,
+	}, 8, 0)
+	if pAdaNoARI.UseLivepatch || !pAdaNoARI.UseVFCount || pAdaNoARI.MaxVFs != VFsCeilingHidden || pAdaNoARI.LivepatchVFs != VFsCeilingHidden {
+		t.Fatalf("Ada ARIActive without ARICapable: got %+v, want UseVFCount=true MaxVFs=4 LivepatchVFs=4", pAdaNoARI)
+	}
+
+	pAmpNoARI := PlanMechs(CardCaps{
+		Device:        ampGeForce,
+		ChainTotalVFs: 16,
+		ARICapable:    false,
+		ARIActive:     true,
+		SRIOVOffset:   4,
+		SRIOVStride:   1,
+	}, 8, 0)
+	if pAmpNoARI.UseLivepatch || pAmpNoARI.UseVFCount || pAmpNoARI.MaxVFs != VFsCeilingHidden || pAmpNoARI.LivepatchVFs != 0 {
+		t.Fatalf("Ampere ARIActive without ARICapable: got %+v, want zero-hook MaxVFs=4", pAmpNoARI)
+	}
+
+	var occSlot FnMask
+	occSlot.Set(0)
+	occSlot.Set(6)
+	pAdaNoARICollision := PlanMechs(CardCaps{
+		Device:        adaGeForce,
+		ChainTotalVFs: 1,
+		ARICapable:    false,
+		ARIActive:     true,
+		SRIOVOffset:   4,
+		SRIOVStride:   1,
+		OccupiedFns:   [4]uint64(occSlot),
+	}, 8, 0)
+	if pAdaNoARICollision.UseLivepatch || !pAdaNoARICollision.UseVFCount || pAdaNoARICollision.MaxVFs != 2 || pAdaNoARICollision.LivepatchVFs != 2 {
+		t.Fatalf("Ada ARIActive without ARICapable + slot collision at fn 6: got %+v, want MaxVFs=2 LivepatchVFs=2", pAdaNoARICollision)
+	}
+}
+
+// TestVersionParityAllFiles verifies that every versioned kernel packaging/source
+// file (kernel/dkms.conf, kernel-plm/dkms.conf, kernel-plm/main.c) stays in sync
+// with devices.Version.
+func TestVersionParityAllFiles(t *testing.T) {
+	checks := []struct {
+		relPath string
+		re      *regexp.Regexp
+		label   string
+	}{
+		{
+			relPath: filepath.Join("..", "..", "kernel", "dkms.conf"),
+			re:      regexp.MustCompile(`(?m)^PACKAGE_VERSION="([^"]+)"$`),
+			label:   "PACKAGE_VERSION",
+		},
+		{
+			relPath: filepath.Join("..", "..", "kernel-plm", "dkms.conf"),
+			re:      regexp.MustCompile(`(?m)^PACKAGE_VERSION="([^"]+)"$`),
+			label:   "PACKAGE_VERSION",
+		},
+		{
+			relPath: filepath.Join("..", "..", "kernel-plm", "main.c"),
+			re:      regexp.MustCompile(`(?m)^MODULE_VERSION\("([^"]+)"\);$`),
+			label:   "MODULE_VERSION",
+		},
+	}
+
+	for _, tc := range checks {
+		data, err := os.ReadFile(tc.relPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.relPath, err)
+		}
+		m := tc.re.FindStringSubmatch(string(data))
+		if m == nil {
+			t.Fatalf("%s: %s not found", tc.relPath, tc.label)
+		}
+		if m[1] != Version {
+			t.Errorf("%s: %s = %q, want devices.Version %q", tc.relPath, tc.label, m[1], Version)
+		}
+	}
+}
+
+func TestNativeStandardSRIOV_AmpereAllowlist(t *testing.T) {
+	nativeAmpere := []uint16{0x2230, 0x2231, 0x2233, 0x2235, 0x2236, 0x2238, 0x25b6}
+	for _, id := range nativeAmpere {
+		d := Entry(id)
+		if !d.NativeStandardSRIOV() {
+			t.Errorf("Ampere native Pro SKU 0x%04x (%s, die %s): NativeStandardSRIOV() = false, want true", id, d.Name, d.Die)
+		}
+	}
+
+	hiddenAmpereGL := []uint16{0x2232, 0x223f, 0x24b1, 0x25b0, 0x25b2, 0x2206, 0x2204, 0x24b0, 0x24b6}
+	for _, id := range hiddenAmpereGL {
+		d := Entry(id)
+		if d.NativeStandardSRIOV() {
+			t.Errorf("Ampere hidden-cap SKU 0x%04x (%s, die %s): NativeStandardSRIOV() = true, want false", id, d.Name, d.Die)
+		}
+	}
+
+	// Ada Pro native vs consumer/laptop, and Blackwell native.
+	if !Entry(0x26b1).NativeStandardSRIOV() {
+		t.Errorf("RTX 6000 Ada (0x26b1): NativeStandardSRIOV() = false, want true")
+	}
+	if Entry(0x2684).NativeStandardSRIOV() {
+		t.Errorf("RTX 4090 (0x2684): NativeStandardSRIOV() = true, want false")
+	}
+	if !Entry(0x2d04).NativeStandardSRIOV() {
+		t.Errorf("RTX 5060 Ti (0x2d04): NativeStandardSRIOV() = false, want true")
+	}
+}
+
+func TestInferUnsupportedGenerationsAndRTXPro500072G(t *testing.T) {
+	// Pre-Ampere (Kepler/Maxwell/Pascal/Turing/GA100 <= 0x21ff) and Hopper (0x2300..0x23ff)
+	// must NEVER masquerade as GenAmpere with hidden SR-IOV offsets.
+	unsupportedIDs := []uint16{
+		0x128b, // GT 710 (Kepler)
+		0x13c2, // GTX 970 (Maxwell)
+		0x1b80, // GTX 1080 (Pascal)
+		0x1c82, // GTX 1050 Ti (Pascal)
+		0x1e04, // RTX 2080 Ti (Turing)
+		0x1f08, // RTX 2060 (Turing)
+		0x20b0, // A100 (GA100)
+		0x2182, // GTX 1660 Ti (Turing)
+		0x21ff, // upper pre-Ampere bound
+		0x2300, // Hopper lower bound
+		0x2330, // H100 (GH100)
+		0x23ff, // Hopper upper bound
+	}
+	for _, id := range unsupportedIDs {
+		d := Entry(id)
+		if d.Generation != GenUnsupported {
+			t.Errorf("Entry(0x%04x).Generation = %s, want unsupported", id, d.Generation)
+		}
+		if d.Generation.Supported() || IsSupported(id) || InRange(id) {
+			t.Errorf("0x%04x must not be treated as supported", id)
+		}
+		if d.Generation.HiddenCaps() || d.SRIOVPos != 0 || d.TotalVFs != 0 || d.Generation.VFCeiling() != 0 {
+			t.Errorf("0x%04x must have zero SR-IOV metadata: %+v", id, d)
+		}
+		if d.NativeStandardSRIOV() {
+			t.Errorf("0x%04x NativeStandardSRIOV() = true, want false", id)
+		}
+		if w := UnlistedWarning(id); !strings.Contains(w, "not supported") {
+			t.Errorf("UnlistedWarning(0x%04x) = %q, want 'not supported'", id, w)
+		}
+	}
+
+	// Verify listed and in-range supported IDs still work as expected.
+	if !IsSupported(0x2204) || !IsSupported(0x2783) || !IsSupported(0x2d04) || !IsSupported(0x2699) {
+		t.Fatalf("expected Ampere/Ada/Blackwell IDs to be supported")
+	}
+
+	// Verify 0x2bb3 (RTX PRO 5000 Blackwell) 48 GiB vs 72 GiB SKU disambiguation.
+	const gib = uint64(1) << 30
+	if got := CatalogVRAMMiB(0x2bb3, 64*gib); got != 49152 {
+		t.Fatalf("CatalogVRAMMiB(0x2bb3, 64G BAR1) = %d, want 49152", got)
+	}
+	if got := CatalogVRAMMiB(0x2bb3, 256<<20); got != 49152 {
+		t.Fatalf("CatalogVRAMMiB(0x2bb3, 256M BAR1) = %d, want 49152", got)
+	}
+	if got := CatalogVRAMMiB(0x2bb3, 128*gib); got != 73728 {
+		t.Fatalf("CatalogVRAMMiB(0x2bb3, 128G BAR1) = %d, want 73728", got)
 	}
 }

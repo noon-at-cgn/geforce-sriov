@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
@@ -489,7 +490,7 @@ func TestScaleVGPUConfigXML_Gap2Tier2SynthesizedFallback(t *testing.T) {
 	}
 }
 
-func TestScaleVGPUConfigXML_ExactStockSizesSkipAnchorInjection(t *testing.T) {
+func TestScaleVGPUConfigXML_ExactStockSizesSkipAnchorInsertion(t *testing.T) {
 	pf, _ := devices.ParsePF("0000:03:00.0")
 	exactCases := []struct {
 		name  string
@@ -524,16 +525,20 @@ func TestScaleVGPUConfigXML_ExactStockSizesSkipAnchorInjection(t *testing.T) {
 			}
 			sec := res.Sections[0]
 			if sec.AnchorTypeID != 0 || sec.AnchorTier != 0 {
-				t.Fatalf("%s unexpectedly injected anchor id=%d tier=%d", tc.name, sec.AnchorTypeID, sec.AnchorTier)
+				t.Fatalf("%s unexpectedly inserted anchor id=%d tier=%d", tc.name, sec.AnchorTypeID, sec.AnchorTier)
 			}
 		})
 	}
 }
 
 func TestScaleVGPUConfigXML_RealVendorXMLIfPresent(t *testing.T) {
+	corpusDir := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_TEST_CORPUS_DIR"))
+	if corpusDir == "" {
+		t.Skip("set GEFORCE_SRIOV_TEST_CORPUS_DIR to run real vgpuConfig.xml corpus verification")
+	}
 	paths := []string{
-		"/ssd/coverage/trees/NVIDIA-Linux-x86_64-580.159.01-vgpu-kvm/vgpuConfig.xml",
-		"/ssd/coverage/trees/NVIDIA-Linux-x86_64-620.70.04-vgpu-kvm/vgpuConfig.xml",
+		filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-580.159.01-vgpu-kvm", "vgpuConfig.xml"),
+		filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-620.70.04-vgpu-kvm", "vgpuConfig.xml"),
 	}
 	pf1, _ := devices.ParsePF("0000:01:00.0")
 	pf2, _ := devices.ParsePF("0000:02:00.0")
@@ -732,7 +737,7 @@ func TestScaleVGPUConfigXML_MultiCardSameGenOddVRAMAndWrapper(t *testing.T) {
 
 func TestScaleVGPUConfigXML_OrphanMIGDropWithOddVRAMAnchor(t *testing.T) {
 	// 20G Blackwell with orphaned MIG DC-1-2Q (id=1540, group 0) whose 96Q anchor (id=1544, group 0)
-	// is dropped by VRAM filtering: orphaned MIG MUST still be dropped while Tier-2 9220 is injected.
+	// is dropped by VRAM filtering: orphaned MIG MUST still be dropped while Tier-2 9220 is inserted.
 	migXML := `<?xml version="1.0" encoding="utf-8"?>
 <vgpuconfig>
   <vgpuType id="1521" name="NVIDIA RTX Pro 6000 Blackwell DC-4Q"><profileSize>0x100000000</profileSize><framebuffer>0xf0000000</framebuffer><fbReservation>0xe000000</fbReservation><gspHeapSize>0x2000000</gspHeapSize><gpuInstanceSize>0</gpuInstanceSize><maxInstancePerGI>0</maxInstancePerGI></vgpuType>
@@ -1006,7 +1011,11 @@ func TestScaleVGPUConfigXML_BlackwellMIG_SyntheticAndMultiCard(t *testing.T) {
 }
 
 func TestScaleVGPUConfigXML_BlackwellMIG16G_Real620XML(t *testing.T) {
-	xmlPath := "/ssd/coverage/trees/NVIDIA-Linux-x86_64-620.70.04-vgpu-kvm/vgpuConfig.xml"
+	corpusDir := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_TEST_CORPUS_DIR"))
+	if corpusDir == "" {
+		t.Skip("set GEFORCE_SRIOV_TEST_CORPUS_DIR to run real 620.70.04 vgpuConfig.xml verification")
+	}
+	xmlPath := filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-620.70.04-vgpu-kvm", "vgpuConfig.xml")
 	data, err := os.ReadFile(xmlPath)
 	if err != nil {
 		t.Skipf("stock 620.70.04 XML not present: %v", err)

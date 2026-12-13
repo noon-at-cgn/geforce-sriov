@@ -1,7 +1,6 @@
 package vm
 
 import (
-	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/noon-at-cgn/geforce-sriov/internal/activate"
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
@@ -27,7 +27,52 @@ const (
 	LibvirtHookMainPath  = "/etc/libvirt/hooks/qemu"
 	LibvirtHookDropInDir = "/etc/libvirt/hooks/qemu.d"
 	LibvirtHookDropIn    = "/etc/libvirt/hooks/qemu.d/geforce-sriov"
+
+	// AppArmorLibvirtProfilePath and AppArmorLibvirtLocalPath are the upstream
+	// Ubuntu/Debian/openSUSE monolithic libvirtd AppArmor profile and local override path.
+	AppArmorLibvirtProfilePath = "/etc/apparmor.d/usr.sbin.libvirtd"
+	AppArmorLibvirtLocalPath   = "/etc/apparmor.d/local/usr.sbin.libvirtd"
+
+	// AppArmorVirtqemudProfilePath and AppArmorVirtqemudLocalPath are the
+	// modular virtqemud AppArmor profile and local override path (Ubuntu 24.04+,
+	// Debian 13+, openSUSE Tumbleweed).
+	AppArmorVirtqemudProfilePath = "/etc/apparmor.d/usr.sbin.virtqemud"
+	AppArmorVirtqemudLocalPath   = "/etc/apparmor.d/local/usr.sbin.virtqemud"
+
+	AppArmorBeginMarker = "# BEGIN geforce-sriov"
+	AppArmorEndMarker   = "# END geforce-sriov"
 )
+
+// AppArmorProfileTarget pairs a libvirt AppArmor profile with its local
+// override drop-in path.
+type AppArmorProfileTarget struct {
+	Name        string
+	ProfilePath string
+	LocalPath   string
+}
+
+// AppArmorLibvirtTargets lists both monolithic libvirtd and modular virtqemud
+// AppArmor profiles managed by geforce-sriov.
+var AppArmorLibvirtTargets = []AppArmorProfileTarget{
+	{Name: "libvirtd", ProfilePath: AppArmorLibvirtProfilePath, LocalPath: AppArmorLibvirtLocalPath},
+	{Name: "virtqemud", ProfilePath: AppArmorVirtqemudProfilePath, LocalPath: AppArmorVirtqemudLocalPath},
+}
+
+// IsAppArmorActive reports whether AppArmor is actively loaded in the running
+// kernel (/sys/kernel/security/apparmor/profiles exists or
+// /sys/module/apparmor/parameters/enabled == "Y").
+func IsAppArmorActive(h sys.Host) bool {
+	if h == nil {
+		return false
+	}
+	if _, err := h.Stat(h.SysfsPath("kernel", "security", "apparmor", "profiles")); err == nil {
+		return true
+	}
+	if val, err := sys.ReadTrimmed(h, h.SysfsPath("module", "apparmor", "parameters", "enabled")); err == nil && strings.EqualFold(val, "Y") {
+		return true
+	}
+	return false
+}
 
 // RenderLibvirtQEMUHook renders the managed libvirt QEMU prepare hook script.
 func RenderLibvirtQEMUHook(binDir string) string {
@@ -41,10 +86,126 @@ func RenderLibvirtQEMUHook(binDir string) string {
 # from domain <geforce-sriov:vgpu> metadata before QEMU starts.
 set -eu
 if [ "${2:-}" = "prepare" ] && [ "${3:-}" = "begin" ]; then
-    exec %s vm prepare-libvirt "$1"
+    exec %s vm prepare-libvirt -- "$1"
 fi
 exit 0
-`, LibvirtHookMarker, binPath)
+`, LibvirtHookMarker, shellSingleQuote(binPath))
+}
+
+// RenderAppArmorLibvirtLocalBlock renders the managed AppArmor local override
+// block for /etc/apparmor.d/local/usr.sbin.libvirtd so confined libvirtd can
+// execute the geforce-sriov QEMU prepare hook and write VF sysfs attributes.
+func RenderAppArmorLibvirtLocalBlock(binDir string) string {
+	binPath := filepath.Join(binDir, "geforce-sriov")
+	if strings.TrimSpace(binDir) == "" {
+		binPath = "/usr/local/bin/geforce-sriov"
+	}
+	var b strings.Builder
+	b.WriteString(AppArmorBeginMarker + "\n")
+	b.WriteString(binPath + " PUx,\n")
+	if binPath != "/usr/local/bin/geforce-sriov" {
+		b.WriteString("/usr/local/bin/geforce-sriov PUx,\n")
+	}
+	b.WriteString("/etc/geforce-sriov/** r,\n")
+	b.WriteString("/var/lib/geforce-sriov/** r,\n")
+	b.WriteString("/sys/devices/**/nvidia/current_vgpu_type rw,\n")
+	b.WriteString("/sys/devices/**/nvidia/placement_id rw,\n")
+	b.WriteString("/sys/devices/**/nvidia/vgpu_params rw,\n")
+	b.WriteString("/sys/devices/**/power/control rw,\n")
+	b.WriteString(AppArmorEndMarker + "\n")
+	return b.String()
+}
+
+// UpsertAppArmorManagedBlock replaces an existing # BEGIN geforce-sriov ..
+// # END geforce-sriov block or appends block cleanly while preserving all
+// user rules outside the markers.
+func UpsertAppArmorManagedBlock(existing, block string) (string, bool) {
+	stripped, had := StripAppArmorManagedBlock(existing)
+	var out strings.Builder
+	if stripped != "" {
+		out.WriteString(stripped)
+		if !strings.HasSuffix(stripped, "\n") {
+			out.WriteByte('\n')
+		}
+	}
+	out.WriteString(block)
+	updated := out.String()
+	if had && updated == existing {
+		return existing, false
+	}
+	return updated, updated != existing
+}
+
+// StripAppArmorManagedBlock removes any # BEGIN geforce-sriov .. # END geforce-sriov
+// block from existing, preserving surrounding user lines untouched.
+func StripAppArmorManagedBlock(existing string) (string, bool) {
+	if existing == "" {
+		return "", false
+	}
+	lines := strings.Split(existing, "\n")
+	var kept []string
+	inBlock := false
+	removed := false
+	for i, line := range lines {
+		// Avoid duplicating trailing empty element from final newline.
+		if i == len(lines)-1 && line == "" {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if !inBlock && trimmed == AppArmorBeginMarker {
+			inBlock = true
+			removed = true
+			continue
+		}
+		if inBlock {
+			if trimmed == AppArmorEndMarker {
+				inBlock = false
+			}
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !removed {
+		return existing, false
+	}
+	if len(kept) == 0 {
+		return "", true
+	}
+	return strings.Join(kept, "\n") + "\n", true
+}
+
+func shellSingleQuote(s string) string {
+	safe := len(s) > 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// virshArgs prepends `-c qemu:///system` unless LIBVIRT_DEFAULT_URI is explicitly set,
+// so non-root users in the libvirt group never silently query qemu:///session.
+func virshArgs(h sys.Host, args ...string) []string {
+	if h != nil && strings.TrimSpace(h.Getenv("LIBVIRT_DEFAULT_URI")) != "" {
+		return args
+	}
+	out := make([]string, 0, len(args)+2)
+	out = append(out, "-c", "qemu:///system")
+	out = append(out, args...)
+	return out
+}
+
+// isActiveLibvirtState treats any libvirt domain state other than "shut off"
+// (including running, paused, pmsuspended, in shutdown, idle, crashed) as active.
+func isActiveLibvirtState(state string) bool {
+	s := strings.ToLower(strings.TrimSpace(state))
+	return s != "" && s != "shut off"
 }
 
 // LibvirtVGPUMetadata describes one persisted VF -> vGPU type entry in a libvirt
@@ -69,25 +230,45 @@ func NewLibvirtBackend(h sys.Host) *LibvirtBackend {
 func (b *LibvirtBackend) Name() string         { return "libvirt" }
 func (b *LibvirtBackend) Kind() HypervisorKind { return HypervisorLibvirt }
 
-// ListVMs enumerates domains via `virsh list --all` (with `/etc/libvirt/qemu/*.xml` fallback).
+// ListVMs enumerates domains via `virsh -c qemu:///system list --all --name`
+// (with `/etc/libvirt/qemu/*.xml` fallback), preserving domain names with spaces.
 func (b *LibvirtBackend) ListVMs(ctx context.Context) ([]VMInfo, error) {
 	nameSet := make(map[string]bool)
+	stateByName := make(map[string]string)
 	runningByName := make(map[string]bool)
 
-	if res, err := b.h.Run(ctx, "virsh", "list", "--all"); err == nil && res.ExitCode == 0 {
-		for _, row := range parseVirshList(res.Stdout) {
-			nameSet[row.name] = true
-			runningByName[row.name] = row.running
+	virshOK := false
+	var virshErr error
+	if res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "list", "--all", "--name")...); err == nil && res.ExitCode == 0 {
+		virshOK = true
+		for _, raw := range strings.Split(res.Stdout, "\n") {
+			name := strings.TrimSpace(raw)
+			if name != "" {
+				nameSet[name] = true
+			}
 		}
+	} else if err != nil {
+		virshErr = err
+	} else {
+		virshErr = fmt.Errorf("virsh list failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 
+	dirOK := false
+	var dirErr error
 	xmlDir := b.h.RootPath("etc", "libvirt", "qemu")
 	if entries, err := b.h.ReadDir(xmlDir); err == nil {
+		dirOK = true
 		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), ".xml") {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".xml") {
 				nameSet[strings.TrimSuffix(e.Name(), ".xml")] = true
 			}
 		}
+	} else {
+		dirErr = err
+	}
+
+	if !virshOK && !dirOK {
+		return nil, fmt.Errorf("list libvirt domains: %w (and %s: %v)", virshErr, xmlDir, dirErr)
 	}
 
 	names := make([]string, 0, len(nameSet))
@@ -95,6 +276,12 @@ func (b *LibvirtBackend) ListVMs(ctx context.Context) ([]VMInfo, error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+
+	for _, name := range names {
+		st, active := b.domainState(ctx, name)
+		stateByName[name] = st
+		runningByName[name] = active
+	}
 
 	out := make([]VMInfo, 0, len(names))
 	for _, name := range names {
@@ -105,6 +292,7 @@ func (b *LibvirtBackend) ListVMs(ctx context.Context) ([]VMInfo, error) {
 				Name:       name,
 				Hypervisor: HypervisorLibvirt,
 				Running:    runningByName[name],
+				State:      stateByName[name],
 			})
 			continue
 		}
@@ -115,13 +303,20 @@ func (b *LibvirtBackend) ListVMs(ctx context.Context) ([]VMInfo, error) {
 				Name:       name,
 				Hypervisor: HypervisorLibvirt,
 				Running:    runningByName[name],
+				State:      stateByName[name],
 			})
 			continue
 		}
-		if r, ok := runningByName[name]; ok {
-			detail.Running = r
-		} else {
-			detail.Running = b.isDomainRunning(ctx, name)
+		detail.Running = runningByName[name]
+		detail.State = stateByName[name]
+		if detail.Running && !detail.ISOAttached {
+			if rawInactive, ierr := b.dumpInactiveXML(ctx, name); ierr == nil {
+				if pd, perr := ParseLibvirtDomainXMLWithHost(b.h, name, rawInactive); perr == nil && pd.ISOAttached {
+					detail.ISOAttached = true
+					detail.ISOSlot = pd.ISOSlot
+					detail.ISOPath = pd.ISOPath
+				}
+			}
 		}
 		out = append(out, detail.VMInfo)
 	}
@@ -142,19 +337,29 @@ func (b *LibvirtBackend) GetVM(ctx context.Context, name string) (*VMDetail, err
 	if err != nil {
 		return nil, fmt.Errorf("parse libvirt XML for domain '%s': %w", name, err)
 	}
-	detail.Running = b.isDomainRunning(ctx, name)
+	detail.State, detail.Running = b.domainState(ctx, name)
 	return detail, nil
 }
 
 // AttachVF attaches a vGPU VF to a libvirt domain as an unmanaged PCI hostdev
 // (`<hostdev mode='subsystem' type='pci' managed='no'>`), saving an XML backup first.
 func (b *LibvirtBackend) AttachVF(ctx context.Context, name string, opts AttachOpts) (*AttachResult, error) {
+	if opts.VGPU < 0 {
+		return nil, fmt.Errorf("invalid vGPU type ID %d (must be a positive integer)", opts.VGPU)
+	}
 	detail, err := b.GetVM(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	if detail.Running {
-		return nil, fmt.Errorf("domain '%s' is running; shut it down first", detail.ID)
+		st := detail.State
+		if st == "" {
+			st = "running"
+		}
+		return nil, fmt.Errorf("domain '%s' is active (%s); shut it down first", detail.ID, st)
+	}
+	if active, reason := activate.IsVFActiveInVM(b.h, opts.VF); active {
+		return nil, fmt.Errorf("VF %s is currently active in a running VM (%s)", opts.VF, reason)
 	}
 
 	var result AttachResult
@@ -182,52 +387,47 @@ func (b *LibvirtBackend) AttachVF(ctx context.Context, name string, opts AttachO
 	needLocaltime := detail.IsWindows && opts.SetLocaltime && (detail.Localtime == nil || !*detail.Localtime)
 	needISO := opts.ISOPath != "" && !(detail.ISOAttached && detail.ISOPath == opts.ISOPath)
 
-	// Set VF sysfs vGPU type if requested and sysfs path is present; roll back on error.
+	typePath := b.h.SysfsPath("bus", "pci", "devices", opts.VF.String(), "nvidia", "current_vgpu_type")
+	_, sysfsTypeExists := b.h.Stat(typePath)
 	prevType := ReadVFCurrentType(b.h, opts.VF)
-	typedHere := false
-	if opts.VGPU > 0 && prevType != opts.VGPU {
-		if _, statErr := b.h.Stat(b.h.SysfsPath("bus", "pci", "devices", opts.VF.String(), "nvidia", "current_vgpu_type")); statErr == nil {
-			if err := WriteVFCurrentType(b.h, opts.VF, opts.VGPU); err != nil {
-				return nil, fmt.Errorf("set vGPU type %d on VF %s: %w", opts.VGPU, opts.VF, err)
-			}
-			_ = WriteVFPowerOn(b.h, opts.VF)
-			typedHere = true
-		}
-	}
-	rollbackVF := func() {
-		if typedHere {
-			_ = WriteVFCurrentType(b.h, opts.VF, prevType)
-		}
-	}
+	needSysfsType := opts.VGPU > 0 && sysfsTypeExists == nil && prevType != opts.VGPU
 
-	// Already attached with managed='no' and matching metadata/localtime/ISO: idempotent no-op.
-	if !needPCI && !needMeta && !needLocaltime && !needISO {
+	// Already attached with managed='no' and matching metadata/localtime/ISO/sysfs: idempotent no-op.
+	if !needPCI && !needMeta && !needLocaltime && !needISO && !needSysfsType {
 		if detail.IsWindows && (detail.Localtime == nil || !*detail.Localtime) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
-				"hint: Windows domain '%s' should use <clock offset='localtime'/> (pass --localtime or run 'virsh edit %s') to avoid guest clock windback",
-				detail.ID, detail.ID,
+				`hint: Windows domain '%s' should use <clock offset='localtime'/> (pass --localtime or run "virsh edit %s") to avoid guest clock windback`,
+				detail.ID, shellSingleQuote(detail.ID),
 			))
 		}
 		result.Changed = false
 		return &result, nil
 	}
 
-	// Save XML backup before editing domain.
-	backupPath, err := SaveVMBackup(b.h, "libvirt", detail.ID, "xml", []byte(detail.RawConfig))
-	if err != nil {
-		rollbackVF()
-		return nil, err
+	// Save XML backup before editing domain XML.
+	var backupPath string
+	if needPCI || needLocaltime || needMeta {
+		backupPath, err = SaveVMBackup(b.h, "libvirt", detail.ID, "xml", []byte(detail.RawConfig))
+		if err != nil {
+			return nil, err
+		}
+		result.BackupPath = backupPath
+		result.RestoreCmd = RestoreCommand(HypervisorLibvirt, detail.ID, backupPath)
 	}
-	result.BackupPath = backupPath
-	result.RestoreCmd = RestoreCommand(HypervisorLibvirt, detail.ID, backupPath)
+
+	xmlMutated := false
+	rollbackXML := func() {
+		if xmlMutated {
+			_ = b.virshDefine(ctx, detail.ID, detail.RawConfig)
+		}
+	}
 
 	localtimeApplied := false
 	if needPCI {
 		if existing != nil && existing.IsManaged() {
-			// Rewrite managed='yes' -> managed='no' via stdlib XML token rewriting + `virsh define`.
+			// Rewrite managed='yes' -> managed='no' via byte-offset tag splicing + `virsh define`.
 			updatedXML, err := rewriteHostdevManagedNo(detail.RawConfig, opts.VF)
 			if err != nil {
-				rollbackVF()
 				return nil, fmt.Errorf("rewrite managed='no' in domain '%s' XML: %w", detail.ID, err)
 			}
 			if needLocaltime {
@@ -237,70 +437,103 @@ func (b *LibvirtBackend) AttachVF(ctx context.Context, name string, opts AttachO
 				}
 			}
 			if err := b.virshDefine(ctx, detail.ID, updatedXML); err != nil {
-				rollbackVF()
 				return nil, fmt.Errorf("%w (backup kept at %s)", err, backupPath)
 			}
+			xmlMutated = true
 			result.Updated = true
 		} else {
 			hostdevXML := FormatLibvirtHostdevXML(opts.VF)
 			tmpPath := b.h.RootPath("var", "lib", "geforce-sriov", "vm-backups", ".attach-"+sanitizeBackupName(detail.ID)+".xml")
 			if err := b.h.AtomicWriteFile(tmpPath, []byte(hostdevXML), 0o600); err != nil {
-				rollbackVF()
 				return nil, fmt.Errorf("write temporary hostdev XML: %w", err)
 			}
 			defer func() { _ = b.h.Remove(tmpPath) }()
 
-			res, err := b.h.Run(ctx, "virsh", "attach-device", detail.ID, tmpPath, "--config")
+			res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "attach-device", detail.ID, tmpPath, "--config")...)
 			if err != nil || res.ExitCode != 0 {
-				rollbackVF()
 				return nil, fmt.Errorf("virsh attach-device %s failed (exit %d): %s (backup kept at %s)",
 					detail.ID, res.ExitCode, strings.TrimSpace(res.Stderr), backupPath)
 			}
+			xmlMutated = true
 		}
 	}
 
 	if needLocaltime && !localtimeApplied {
 		latestXML, dumpErr := b.dumpXML(ctx, detail.ID)
 		if dumpErr != nil {
+			if xmlMutated {
+				rollbackXML()
+				return nil, fmt.Errorf("read updated XML for domain '%s' before setting <clock offset='localtime'/>: %w (backup kept at %s)", detail.ID, dumpErr, backupPath)
+			}
 			latestXML = detail.RawConfig
 		}
 		ltXML, ltErr := rewriteClockLocaltime(latestXML)
 		if ltErr != nil {
-			rollbackVF()
+			rollbackXML()
 			return nil, fmt.Errorf("update <clock offset='localtime'/> in domain '%s': %w (backup kept at %s)", detail.ID, ltErr, backupPath)
 		}
 		if err := b.virshDefine(ctx, detail.ID, ltXML); err != nil {
-			rollbackVF()
+			rollbackXML()
 			return nil, fmt.Errorf("%w (backup kept at %s)", err, backupPath)
 		}
+		xmlMutated = true
 		localtimeApplied = true
 	}
 
 	if needMeta {
 		metaByVF[opts.VF] = opts.VGPU
 		if err := b.setVGPUMetadata(ctx, detail.ID, metadataMapToSortedSlice(metaByVF)); err != nil {
-			rollbackVF()
+			rollbackXML()
 			return nil, fmt.Errorf("persist vGPU metadata on domain '%s': %w (backup kept at %s)", detail.ID, err, backupPath)
 		}
+		xmlMutated = true
 		if existing != nil && !needPCI {
 			result.Updated = true
 		}
 	}
 
+	// Mutate host sysfs after domain XML succeeds: wake power/control=on first,
+	// then enforce A -> 0 -> B when switching an already-typed VF.
+	if needSysfsType {
+		_ = WriteVFPowerOn(b.h, opts.VF)
+		if prevType != 0 {
+			if err := WriteVFCurrentType(b.h, opts.VF, 0); err != nil {
+				rollbackXML()
+				return nil, fmt.Errorf("reset vGPU type %d -> 0 on VF %s: %w", prevType, opts.VF, err)
+			}
+		}
+		if err := WriteVFCurrentType(b.h, opts.VF, opts.VGPU); err != nil {
+			if prevType != 0 {
+				_ = WriteVFCurrentType(b.h, opts.VF, prevType)
+			}
+			rollbackXML()
+			return nil, fmt.Errorf("set vGPU type %d on VF %s: %w", opts.VGPU, opts.VF, err)
+		}
+	}
+
+	isoChanged := false
 	if needISO {
-		if _, isoErr := b.AttachISO(ctx, detail.ID, opts.ISOPath); isoErr != nil {
+		isoRes, isoErr := b.AttachISO(ctx, detail.ID, opts.ISOPath)
+		if isoErr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("WARNING: guest-tools ISO not attached: %v", isoErr))
+		} else if isoRes != nil {
+			isoChanged = isoRes.Changed
+			if result.BackupPath == "" && isoRes.BackupPath != "" {
+				result.BackupPath = isoRes.BackupPath
+				result.RestoreCmd = isoRes.RestoreCmd
+			}
+			result.Warnings = append(result.Warnings, isoRes.Warnings...)
 		}
 	}
 
 	if detail.IsWindows && !localtimeApplied && (detail.Localtime == nil || !*detail.Localtime) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(
-			"hint: Windows domain '%s' should use <clock offset='localtime'/> (pass --localtime or run 'virsh edit %s') to avoid guest clock windback",
-			detail.ID, detail.ID,
+			`hint: Windows domain '%s' should use <clock offset='localtime'/> (pass --localtime or run "virsh edit %s") to avoid guest clock windback`,
+			detail.ID, shellSingleQuote(detail.ID),
 		))
 	}
 
-	result.Changed = true
+	result.Changed = needPCI || needLocaltime || needMeta || needSysfsType || isoChanged
 	return &result, nil
 }
 
@@ -312,23 +545,19 @@ func (b *LibvirtBackend) DetachVF(ctx context.Context, name string, opts DetachO
 		return nil, err
 	}
 	if detail.Running {
-		return nil, fmt.Errorf("domain '%s' is running; shut it down first", detail.ID)
+		st := detail.State
+		if st == "" {
+			st = "running"
+		}
+		return nil, fmt.Errorf("domain '%s' is active (%s); shut it down first", detail.ID, st)
 	}
 
 	var toRemove []Attachment
 	remaining := 0
 	for _, a := range detail.HostPCIs {
-		matches := false
-		if opts.VF != nil {
-			matches = a.VF == *opts.VF
-		} else if len(opts.OwnedVFs) > 0 {
-			matches = opts.OwnedVFs[a.VF]
-		} else {
-			matches = true
-		}
-		if matches {
+		if attachmentMatchesDetach(b.h, a, opts) {
 			toRemove = append(toRemove, a)
-		} else if len(opts.OwnedVFs) == 0 || opts.OwnedVFs[a.VF] {
+		} else if attachmentIsOwnedVGPU(b.h, a, opts) {
 			remaining++
 		}
 	}
@@ -345,6 +574,39 @@ func (b *LibvirtBackend) DetachVF(ctx context.Context, name string, opts DetachO
 	result.BackupPath = backupPath
 	result.RestoreCmd = RestoreCommand(HypervisorLibvirt, detail.ID, backupPath)
 
+	syncDetachMetadata := func(removed []Attachment) error {
+		existingMeta := ParseLibvirtMetadataVGPUs(detail.RawConfig)
+		if len(existingMeta) == 0 {
+			return nil
+		}
+		metaByVF := make(map[devices.BDF]int, len(existingMeta))
+		for _, entry := range existingMeta {
+			metaByVF[entry.VF] = entry.Type
+		}
+		metaChanged := false
+		for _, rem := range removed {
+			if _, ok := metaByVF[rem.VF]; ok {
+				delete(metaByVF, rem.VF)
+				metaChanged = true
+			}
+		}
+		if !metaChanged {
+			return nil
+		}
+		return b.setVGPUMetadata(ctx, detail.ID, metadataMapToSortedSlice(metaByVF))
+	}
+
+	rollbackPartial := func() error {
+		if len(result.Removed) == 0 {
+			return nil
+		}
+		if rbErr := b.virshDefine(ctx, detail.ID, detail.RawConfig); rbErr != nil {
+			_ = syncDetachMetadata(result.Removed)
+			return rbErr
+		}
+		return nil
+	}
+
 	for i, a := range toRemove {
 		var snippet string
 		if a.ViaMdev && a.MdevUUID != "" {
@@ -354,11 +616,18 @@ func (b *LibvirtBackend) DetachVF(ctx context.Context, name string, opts DetachO
 		}
 		tmpPath := b.h.RootPath("var", "lib", "geforce-sriov", "vm-backups", fmt.Sprintf(".detach-%s-%d.xml", sanitizeBackupName(detail.ID), i))
 		if err := b.h.AtomicWriteFile(tmpPath, []byte(snippet), 0o600); err != nil {
-			return nil, fmt.Errorf("write temporary hostdev XML: %w", err)
+			if rbErr := rollbackPartial(); rbErr != nil {
+				return nil, fmt.Errorf("write temporary hostdev XML: %w (rollback failed: %v; backup kept at %s)", err, rbErr, backupPath)
+			}
+			return nil, fmt.Errorf("write temporary hostdev XML: %w (backup kept at %s)", err, backupPath)
 		}
-		res, runErr := b.h.Run(ctx, "virsh", "detach-device", detail.ID, tmpPath, "--config")
+		res, runErr := b.h.Run(ctx, "virsh", virshArgs(b.h, "detach-device", detail.ID, tmpPath, "--config")...)
 		_ = b.h.Remove(tmpPath)
 		if runErr != nil || res.ExitCode != 0 {
+			if rbErr := rollbackPartial(); rbErr != nil {
+				return nil, fmt.Errorf("virsh detach-device %s for VF %s failed (exit %d): %s (rollback failed: %v; backup kept at %s)",
+					detail.ID, a.VF, res.ExitCode, strings.TrimSpace(res.Stderr), rbErr, backupPath)
+			}
 			return nil, fmt.Errorf("virsh detach-device %s for VF %s failed (exit %d): %s (backup kept at %s)",
 				detail.ID, a.VF, res.ExitCode, strings.TrimSpace(res.Stderr), backupPath)
 		}
@@ -366,24 +635,8 @@ func (b *LibvirtBackend) DetachVF(ctx context.Context, name string, opts DetachO
 	}
 
 	// Remove detached VFs from persisted <geforce-sriov:vgpu> domain metadata.
-	existingMeta := ParseLibvirtMetadataVGPUs(detail.RawConfig)
-	if len(existingMeta) > 0 {
-		metaByVF := make(map[devices.BDF]int, len(existingMeta))
-		for _, entry := range existingMeta {
-			metaByVF[entry.VF] = entry.Type
-		}
-		metaChanged := false
-		for _, rem := range result.Removed {
-			if _, ok := metaByVF[rem.VF]; ok {
-				delete(metaByVF, rem.VF)
-				metaChanged = true
-			}
-		}
-		if metaChanged {
-			if err := b.setVGPUMetadata(ctx, detail.ID, metadataMapToSortedSlice(metaByVF)); err != nil {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("WARNING: could not update vGPU metadata on domain '%s': %v", detail.ID, err))
-			}
-		}
+	if err := syncDetachMetadata(result.Removed); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("WARNING: could not update vGPU metadata on domain '%s': %v", detail.ID, err))
 	}
 
 	// Honor opts.EjectISO when detaching the last vGPU VF.
@@ -392,7 +645,7 @@ func (b *LibvirtBackend) DetachVF(ctx context.Context, name string, opts DetachO
 			if !d.HoldsGuestTools {
 				continue
 			}
-			ejRes, ejErr := b.h.Run(ctx, "virsh", "change-media", detail.ID, d.Slot, "--eject", "--config")
+			ejRes, ejErr := b.h.Run(ctx, "virsh", virshArgs(b.h, "change-media", detail.ID, d.Slot, "--eject", "--config")...)
 			if ejErr != nil || ejRes.ExitCode != 0 {
 				result.Warnings = append(result.Warnings, fmt.Sprintf(
 					"WARNING: could not eject guest-tools ISO from %s on domain '%s': %s",
@@ -414,14 +667,55 @@ func (b *LibvirtBackend) AttachISO(ctx context.Context, name string, isoPath str
 	if err != nil {
 		return nil, err
 	}
+	persistDetail := detail
+	if rawInactive, ierr := b.dumpInactiveXML(ctx, detail.ID); ierr == nil {
+		if pd, perr := ParseLibvirtDomainXMLWithHost(b.h, detail.ID, rawInactive); perr == nil {
+			persistDetail = pd
+		}
+	}
+
+	liveCDs := make(map[string]DriveSlot)
+	for _, d := range detail.Drives {
+		if d.IsCDROM {
+			liveCDs[d.Slot] = d
+		}
+	}
 
 	// Check if already attached, or if an existing guest-tools or empty CD-ROM drive can be reused.
 	var reuseCD *DriveSlot
-	usedTargets := make(map[string]bool)
-	for i := range detail.Drives {
-		d := &detail.Drives[i]
-		usedTargets[d.Slot] = true
+	for i := range persistDetail.Drives {
+		d := &persistDetail.Drives[i]
 		if d.HoldsGuestTools && d.Value == isoPath {
+			if detail.Running {
+				if liveDrive, hasLive := liveCDs[d.Slot]; hasLive && liveDrive.Value != isoPath {
+					if liveDrive.IsEmpty || liveDrive.HoldsGuestTools {
+						liveMode := "--update"
+						if liveDrive.IsEmpty {
+							liveMode = "--insert"
+						}
+						cmArgs := []string{"change-media", detail.ID, d.Slot, isoPath, liveMode, "--live"}
+						runRes, err := b.h.Run(ctx, "virsh", virshArgs(b.h, cmArgs...)...)
+						if err != nil || runRes.ExitCode != 0 {
+							return nil, fmt.Errorf("virsh change-media %s %s %s failed (exit %d): %s",
+								detail.ID, d.Slot, liveMode, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
+						}
+						return &ISOResult{Slot: d.Slot, ISOPath: isoPath, Changed: true}, nil
+					}
+					mediaDesc := "another ISO"
+					if liveDrive.Value != "" {
+						mediaDesc = liveDrive.Value
+					}
+					return &ISOResult{
+						Slot:    d.Slot,
+						ISOPath: isoPath,
+						Changed: false,
+						Warnings: []string{fmt.Sprintf(
+							"note: domain '%s' is running and CD drive %s currently holds %s; persistent config already points to %s, so live media was not replaced",
+							detail.ID, d.Slot, mediaDesc, isoPath,
+						)},
+					}, nil
+				}
+			}
 			return &ISOResult{Slot: d.Slot, ISOPath: isoPath, Changed: false}, nil
 		}
 		if d.HoldsGuestTools {
@@ -431,7 +725,7 @@ func (b *LibvirtBackend) AttachISO(ctx context.Context, name string, isoPath str
 		}
 	}
 
-	backupPath, err := SaveVMBackup(b.h, "libvirt", detail.ID, "xml", []byte(detail.RawConfig))
+	backupPath, err := SaveVMBackup(b.h, "libvirt", detail.ID, "xml", []byte(persistDetail.RawConfig))
 	if err != nil {
 		return nil, err
 	}
@@ -443,53 +737,131 @@ func (b *LibvirtBackend) AttachISO(ctx context.Context, name string, isoPath str
 
 	if reuseCD != nil {
 		res.Slot = reuseCD.Slot
-		modeFlag := "--update"
+		configMode := "--update"
 		if reuseCD.IsEmpty {
-			modeFlag = "--insert"
+			configMode = "--insert"
 		}
-		runRes, err := b.h.Run(ctx, "virsh", "change-media", detail.ID, reuseCD.Slot, isoPath, modeFlag, "--config")
-		if err != nil || runRes.ExitCode != 0 {
-			return nil, fmt.Errorf("virsh change-media %s %s %s failed (exit %d): %s",
-				detail.ID, reuseCD.Slot, modeFlag, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
+		liveDrive, hasLiveCD := liveCDs[reuseCD.Slot]
+		switch {
+		case !detail.Running || !hasLiveCD:
+			cmArgs := []string{"change-media", detail.ID, reuseCD.Slot, isoPath, configMode, "--config"}
+			runRes, err := b.h.Run(ctx, "virsh", virshArgs(b.h, cmArgs...)...)
+			if err != nil || runRes.ExitCode != 0 {
+				return nil, fmt.Errorf("virsh change-media %s %s %s failed (exit %d): %s",
+					detail.ID, reuseCD.Slot, configMode, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
+			}
+		case !liveDrive.IsEmpty && !liveDrive.HoldsGuestTools:
+			cmArgs := []string{"change-media", detail.ID, reuseCD.Slot, isoPath, configMode, "--config"}
+			runRes, err := b.h.Run(ctx, "virsh", virshArgs(b.h, cmArgs...)...)
+			if err != nil || runRes.ExitCode != 0 {
+				return nil, fmt.Errorf("virsh change-media %s %s %s failed (exit %d): %s",
+					detail.ID, reuseCD.Slot, configMode, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
+			}
+			mediaDesc := "another ISO"
+			if liveDrive.Value != "" {
+				mediaDesc = liveDrive.Value
+			}
+			res.Warnings = append(res.Warnings, fmt.Sprintf(
+				"note: domain '%s' is running and CD drive %s currently holds %s; updated persistent config only so live media is not replaced",
+				detail.ID, reuseCD.Slot, mediaDesc,
+			))
+		case liveDrive.IsEmpty == reuseCD.IsEmpty:
+			cmArgs := []string{"change-media", detail.ID, reuseCD.Slot, isoPath, configMode, "--live", "--config"}
+			runRes, err := b.h.Run(ctx, "virsh", virshArgs(b.h, cmArgs...)...)
+			if err != nil || runRes.ExitCode != 0 {
+				return nil, fmt.Errorf("virsh change-media %s %s %s failed (exit %d): %s",
+					detail.ID, reuseCD.Slot, configMode, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
+			}
+		default:
+			liveMode := "--update"
+			if liveDrive.IsEmpty {
+				liveMode = "--insert"
+			}
+			for _, step := range []struct{ mode, scope string }{
+				{configMode, "--config"},
+				{liveMode, "--live"},
+			} {
+				cmArgs := []string{"change-media", detail.ID, reuseCD.Slot, isoPath, step.mode, step.scope}
+				runRes, err := b.h.Run(ctx, "virsh", virshArgs(b.h, cmArgs...)...)
+				if err != nil || runRes.ExitCode != 0 {
+					return nil, fmt.Errorf("virsh change-media %s %s %s failed (exit %d): %s",
+						detail.ID, reuseCD.Slot, step.mode, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
+				}
+			}
 		}
 		res.Changed = true
 		return res, nil
 	}
 
-	target, bus, err := pickFreeLibvirtCDTargetForMachine(detail.Machine, usedTargets)
+	machine := persistDetail.Machine
+	if machine == "" {
+		machine = detail.Machine
+	}
+	target, bus, err := pickFreeLibvirtCDTargetForDrives(machine, persistDetail.Drives)
 	if err != nil {
 		return nil, fmt.Errorf("domain '%s': %w", detail.ID, err)
 	}
 	res.Slot = target
 	res.AddedDrive = true
-	runRes, err := b.h.Run(ctx, "virsh", "attach-disk", detail.ID, isoPath, target, "--type", "cdrom", "--mode", "readonly", "--targetbus", bus, "--config")
+	runRes, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "attach-disk", detail.ID, isoPath, target, "--type", "cdrom", "--mode", "readonly", "--targetbus", bus, "--config")...)
 	if err != nil || runRes.ExitCode != 0 {
 		return nil, fmt.Errorf("virsh attach-disk %s failed (exit %d): %s",
 			detail.ID, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
+	}
+	if detail.Running {
+		res.Warnings = append(res.Warnings, fmt.Sprintf(
+			"note: domain '%s' is running; the new %s CD drive (%s) appears after a stop and start",
+			detail.ID, bus, target,
+		))
 	}
 	res.Changed = true
 	return res, nil
 }
 
-// DetachISO ejects the guest-tools ISO from a libvirt domain via `virsh change-media --eject --config`.
+// DetachISO ejects the guest-tools ISO from a libvirt domain via `virsh change-media --eject`.
 func (b *LibvirtBackend) DetachISO(ctx context.Context, name string) (*ISOResult, error) {
 	detail, err := b.GetVM(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	var slots []string
-	for _, d := range detail.Drives {
-		if d.HoldsGuestTools {
-			slots = append(slots, d.Slot)
+	persistDetail := detail
+	if rawInactive, ierr := b.dumpInactiveXML(ctx, detail.ID); ierr == nil {
+		if pd, perr := ParseLibvirtDomainXMLWithHost(b.h, detail.ID, rawInactive); perr == nil {
+			persistDetail = pd
 		}
 	}
+
+	persistGuestSlots := make(map[string]bool)
+	liveGuestSlots := make(map[string]bool)
+	var slots []string
+	seenSlot := make(map[string]bool)
+
+	for _, d := range persistDetail.Drives {
+		if d.HoldsGuestTools {
+			persistGuestSlots[d.Slot] = true
+			if !seenSlot[d.Slot] {
+				seenSlot[d.Slot] = true
+				slots = append(slots, d.Slot)
+			}
+		}
+	}
+	for _, d := range detail.Drives {
+		if d.HoldsGuestTools {
+			liveGuestSlots[d.Slot] = true
+			if !seenSlot[d.Slot] {
+				seenSlot[d.Slot] = true
+				slots = append(slots, d.Slot)
+			}
+		}
+	}
+
 	result := &ISOResult{}
 	if len(slots) == 0 {
 		return result, nil
 	}
 	result.Slot = strings.Join(slots, ",")
 
-	backupPath, err := SaveVMBackup(b.h, "libvirt", detail.ID, "xml", []byte(detail.RawConfig))
+	backupPath, err := SaveVMBackup(b.h, "libvirt", detail.ID, "xml", []byte(persistDetail.RawConfig))
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +869,14 @@ func (b *LibvirtBackend) DetachISO(ctx context.Context, name string) (*ISOResult
 	result.RestoreCmd = RestoreCommand(HypervisorLibvirt, detail.ID, backupPath)
 
 	for _, slot := range slots {
-		runRes, err := b.h.Run(ctx, "virsh", "change-media", detail.ID, slot, "--eject", "--config")
+		ejArgs := []string{"change-media", detail.ID, slot, "--eject"}
+		if detail.Running && liveGuestSlots[slot] {
+			ejArgs = append(ejArgs, "--live")
+		}
+		if persistGuestSlots[slot] || !detail.Running {
+			ejArgs = append(ejArgs, "--config")
+		}
+		runRes, err := b.h.Run(ctx, "virsh", virshArgs(b.h, ejArgs...)...)
 		if err != nil || runRes.ExitCode != 0 {
 			return nil, fmt.Errorf("virsh change-media %s %s --eject failed (exit %d): %s",
 				detail.ID, slot, runRes.ExitCode, strings.TrimSpace(runRes.Stderr))
@@ -510,8 +889,10 @@ func (b *LibvirtBackend) DetachISO(ctx context.Context, name string) (*ISOResult
 // PrintAttachSnippet renders the host sysfs command and libvirt `<hostdev>` XML snippet.
 func (b *LibvirtBackend) PrintAttachSnippet(vm *VMInfo, vf devices.BDF, vgpuType int, isoPath string) string {
 	dom := "<DOMAIN>"
+	domArg := "<DOMAIN>"
 	if vm != nil && vm.ID != "" {
 		dom = vm.ID
+		domArg = shellSingleQuote(vm.ID)
 	}
 	var sb strings.Builder
 	sb.WriteString("# Libvirt vGPU attachment snippet\n")
@@ -523,14 +904,14 @@ func (b *LibvirtBackend) PrintAttachSnippet(vm *VMInfo, vf devices.BDF, vgpuType
 		fmt.Fprintf(&sb, "echo <TYPE_ID> | sudo tee /sys/bus/pci/devices/%s/nvidia/current_vgpu_type\n", vf)
 	}
 	fmt.Fprintf(&sb, "echo on | sudo tee /sys/bus/pci/devices/%s/power/control\n\n", vf)
-	fmt.Fprintf(&sb, "# 2. Attach hostdev XML to domain %s (virsh attach-device %s hostdev.xml --config):\n", dom, dom)
+	fmt.Fprintf(&sb, "# 2. Attach hostdev XML to domain %s (virsh attach-device %s hostdev.xml --config):\n", dom, domArg)
 	sb.WriteString(FormatLibvirtHostdevXML(vf))
 	if isoPath != "" {
 		target, bus := "sdd", "sata"
 		if vm != nil && vm.Machine != "" && !IsQ35Machine(vm.Machine) {
 			target, bus = "hdc", "ide"
 		}
-		fmt.Fprintf(&sb, "\n# 3. Attach guest-tools ISO:\nvirsh attach-disk %s %s %s --type cdrom --mode readonly --targetbus %s --config\n", dom, isoPath, target, bus)
+		fmt.Fprintf(&sb, "\n# 3. Attach guest-tools ISO:\nvirsh attach-disk %s %s %s --type cdrom --mode readonly --targetbus %s --config\n", domArg, shellSingleQuote(isoPath), target, bus)
 	}
 	if (vm == nil || !vm.HasOVMFMMIO64) && (ReadVFBAR1Size(b.h, vf) >= ovmfMMIO64ThresholdBytes || vmHasMultipleVFsAfter(vm, vf)) {
 		sb.WriteByte('\n')
@@ -542,10 +923,12 @@ func (b *LibvirtBackend) PrintAttachSnippet(vm *VMInfo, vf devices.BDF, vgpuType
 // PrintISOSnippet renders libvirt commands to mount the guest-tools ISO.
 func (b *LibvirtBackend) PrintISOSnippet(vm *VMInfo, isoPath string) string {
 	dom := "<DOMAIN>"
+	domArg := "<DOMAIN>"
 	target, bus := "sdd", "sata"
 	if vm != nil {
 		if vm.ID != "" {
 			dom = vm.ID
+			domArg = shellSingleQuote(vm.ID)
 		}
 		if vm.Machine != "" && !IsQ35Machine(vm.Machine) {
 			target, bus = "hdc", "ide"
@@ -553,12 +936,12 @@ func (b *LibvirtBackend) PrintISOSnippet(vm *VMInfo, isoPath string) string {
 	}
 	return fmt.Sprintf(
 		"# Attach guest-tools ISO to libvirt domain %s:\nvirsh attach-disk %s %s %s --type cdrom --mode readonly --targetbus %s --config\n",
-		dom, dom, isoPath, target, bus,
+		dom, domArg, shellSingleQuote(isoPath), target, bus,
 	)
 }
 
 func (b *LibvirtBackend) dumpXML(ctx context.Context, name string) (string, error) {
-	if res, err := b.h.Run(ctx, "virsh", "dumpxml", name); err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) != "" {
+	if res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "dumpxml", name)...); err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) != "" {
 		return res.Stdout, nil
 	}
 	xmlPath := b.h.RootPath("etc", "libvirt", "qemu", name+".xml")
@@ -569,25 +952,40 @@ func (b *LibvirtBackend) dumpXML(ctx context.Context, name string) (string, erro
 	return string(data), nil
 }
 
-func (b *LibvirtBackend) isDomainRunning(ctx context.Context, name string) bool {
-	if res, err := b.h.Run(ctx, "virsh", "domstate", name); err == nil && res.ExitCode == 0 {
-		return strings.EqualFold(strings.TrimSpace(res.Stdout), "running")
+func (b *LibvirtBackend) dumpInactiveXML(ctx context.Context, name string) (string, error) {
+	if res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "dumpxml", "--inactive", name)...); err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) != "" {
+		return res.Stdout, nil
+	}
+	return b.dumpXML(ctx, name)
+}
+
+func (b *LibvirtBackend) domainState(ctx context.Context, name string) (string, bool) {
+	if res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "domstate", name)...); err == nil && res.ExitCode == 0 {
+		st := strings.ToLower(strings.TrimSpace(res.Stdout))
+		if st != "" {
+			return st, isActiveLibvirtState(st)
+		}
 	}
 	pidRaw, err := sys.ReadTrimmed(b.h, b.h.RootPath("run", "libvirt", "qemu", name+".pid"))
 	if err != nil || !isAllDigits(pidRaw) {
-		return false
+		return "shut off", false
 	}
 	cmd, err := b.h.ReadFile(b.h.ProcPath(pidRaw, "cmdline"))
 	if err != nil {
-		return false
+		return "shut off", false
 	}
 	want := "guest=" + name
 	for _, arg := range splitNulArgs(cmd) {
-		if strings.HasPrefix(arg, want) {
-			return true
+		if arg == want || strings.HasPrefix(arg, want+",") {
+			return "running", true
 		}
 	}
-	return false
+	return "shut off", false
+}
+
+func (b *LibvirtBackend) isDomainRunning(ctx context.Context, name string) bool {
+	_, active := b.domainState(ctx, name)
+	return active
 }
 
 func (b *LibvirtBackend) virshDefine(ctx context.Context, name, xmlText string) error {
@@ -596,7 +994,7 @@ func (b *LibvirtBackend) virshDefine(ctx context.Context, name, xmlText string) 
 		return fmt.Errorf("write temporary domain XML: %w", err)
 	}
 	defer func() { _ = b.h.Remove(tmpPath) }()
-	res, err := b.h.Run(ctx, "virsh", "define", tmpPath)
+	res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "define", tmpPath)...)
 	if err != nil || res.ExitCode != 0 {
 		return fmt.Errorf("virsh define %s failed (exit %d): %s", name, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
@@ -605,7 +1003,7 @@ func (b *LibvirtBackend) virshDefine(ctx context.Context, name, xmlText string) 
 
 func (b *LibvirtBackend) setVGPUMetadata(ctx context.Context, name string, entries []LibvirtVGPUMetadata) error {
 	if len(entries) == 0 {
-		res, err := b.h.Run(ctx, "virsh", "metadata", name, "--uri", LibvirtMetadataURI, "--key", LibvirtMetadataKey, "--remove", "--config")
+		res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "metadata", name, "--uri", LibvirtMetadataURI, "--key", LibvirtMetadataKey, "--remove", "--config")...)
 		if err != nil || res.ExitCode != 0 {
 			// Ignore "metadata not found" when removing already-absent metadata.
 			stderr := strings.ToLower(res.Stderr)
@@ -616,8 +1014,8 @@ func (b *LibvirtBackend) setVGPUMetadata(ctx context.Context, name string, entri
 		}
 		return nil
 	}
-	payload := FormatLibvirtVGPUMetadataXML(entries)
-	res, err := b.h.Run(ctx, "virsh", "metadata", name, "--uri", LibvirtMetadataURI, "--key", LibvirtMetadataKey, "--set", payload, "--config")
+	xmlText := FormatLibvirtVGPUMetadataXML(entries)
+	res, err := b.h.Run(ctx, "virsh", virshArgs(b.h, "metadata", name, "--uri", LibvirtMetadataURI, "--key", LibvirtMetadataKey, "--set", xmlText, "--config")...)
 	if err != nil || res.ExitCode != 0 {
 		return fmt.Errorf("virsh metadata --set %s failed (exit %d): %s", name, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
@@ -626,7 +1024,19 @@ func (b *LibvirtBackend) setVGPUMetadata(ctx context.Context, name string, entri
 
 type virshListRow struct {
 	name    string
+	state   string
 	running bool
+}
+
+var virshKnownStates = []string{
+	"shut off",
+	"in shutdown",
+	"running",
+	"paused",
+	"pmsuspended",
+	"idle",
+	"crashed",
+	"dying",
 }
 
 func parseVirshList(out string) []virshListRow {
@@ -636,15 +1046,39 @@ func parseVirshList(out string) []virshListRow {
 		if line == "" || strings.HasPrefix(line, "Id ") || strings.HasPrefix(line, "---") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
+		// Strip the leading Id column ("-" or numeric ID) while preserving spaces in Name.
+		sp := strings.IndexAny(line, " \t")
+		if sp < 0 {
 			continue
 		}
-		name := fields[1]
-		state := strings.ToLower(strings.Join(fields[2:], " "))
+		rest := strings.TrimSpace(line[sp+1:])
+		if rest == "" {
+			continue
+		}
+		lowerRest := strings.ToLower(rest)
+		var name, state string
+		for _, cand := range virshKnownStates {
+			if strings.HasSuffix(lowerRest, cand) && len(rest) > len(cand) {
+				before := rest[:len(rest)-len(cand)]
+				if before[len(before)-1] == ' ' || before[len(before)-1] == '\t' {
+					name = strings.TrimSpace(before)
+					state = cand
+					break
+				}
+			}
+		}
+		if name == "" {
+			fields := strings.Fields(line)
+			if len(fields) < 3 {
+				continue
+			}
+			name = fields[1]
+			state = strings.ToLower(strings.Join(fields[2:], " "))
+		}
 		rows = append(rows, virshListRow{
 			name:    name,
-			running: state == "running",
+			state:   state,
+			running: isActiveLibvirtState(state),
 		})
 	}
 	return rows
@@ -838,7 +1272,11 @@ type libvirtDiskXML struct {
 	Type   string `xml:"type,attr"`
 	Device string `xml:"device,attr"`
 	Source struct {
-		File string `xml:"file,attr"`
+		File   string `xml:"file,attr"`
+		Dev    string `xml:"dev,attr"`
+		Pool   string `xml:"pool,attr"`
+		Volume string `xml:"volume,attr"`
+		Name   string `xml:"name,attr"`
 	} `xml:"source"`
 	Target struct {
 		Dev string `xml:"dev,attr"`
@@ -898,8 +1336,9 @@ func ParseLibvirtDomainXMLWithHost(h sys.Host, fallbackName, raw string) (*VMDet
 		},
 		RawConfig: raw,
 	}
-	if strings.Contains(strings.ToLower(dom.Metadata.Raw), "microsoft.com/win") ||
-		strings.Contains(strings.ToLower(dom.Metadata.Raw), "windows") {
+	metaLower := strings.ToLower(dom.Metadata.Raw)
+	if strings.Contains(metaLower, "microsoft.com/win") ||
+		strings.Contains(metaLower, "windows") {
 		d.IsWindows = true
 		d.OSType = "windows"
 	}
@@ -916,6 +1355,12 @@ func ParseLibvirtDomainXMLWithHost(h sys.Host, fallbackName, raw string) (*VMDet
 	if dom.Clock.Offset != "" {
 		lt := strings.EqualFold(dom.Clock.Offset, "localtime")
 		d.Localtime = &lt
+		if lt && !d.IsWindows && !libvirtMetadataNamesLinux(metaLower) {
+			d.IsWindows = true
+			if d.OSType == "" {
+				d.OSType = "windows"
+			}
+		}
 	}
 	for _, qa := range dom.Commandline.Args {
 		if strings.Contains(qa.Value, "X-PciMmio64Mb") {
@@ -1016,14 +1461,35 @@ func ParseLibvirtDomainXMLWithHost(h sys.Host, fallbackName, raw string) (*VMDet
 
 	for _, disk := range dom.Devices.Disks {
 		isCD := strings.EqualFold(disk.Device, "cdrom")
-		src := strings.TrimSpace(disk.Source.File)
+		srcFile := strings.TrimSpace(disk.Source.File)
+		srcDev := strings.TrimSpace(disk.Source.Dev)
+		srcPool := strings.TrimSpace(disk.Source.Pool)
+		srcVol := strings.TrimSpace(disk.Source.Volume)
+		srcName := strings.TrimSpace(disk.Source.Name)
+		hasSource := srcFile != "" || srcDev != "" || srcPool != "" || srcVol != "" || srcName != ""
+		src := srcFile
+		if src == "" {
+			switch {
+			case srcDev != "":
+				src = srcDev
+			case srcPool != "" && srcVol != "":
+				src = srcPool + "/" + srcVol
+			case srcVol != "":
+				src = srcVol
+			case srcName != "":
+				src = srcName
+			case srcPool != "":
+				src = srcPool
+			}
+		}
+		holdsGT := isCD && (IsGuestToolsISO(srcFile) || IsGuestToolsISO(srcVol) || IsGuestToolsISO(srcName))
 		ds := DriveSlot{
 			Slot:            disk.Target.Dev,
 			Value:           src,
 			Bus:             disk.Target.Bus,
 			IsCDROM:         isCD,
-			IsEmpty:         isCD && src == "",
-			HoldsGuestTools: isCD && IsGuestToolsISO(src),
+			IsEmpty:         isCD && !hasSource,
+			HoldsGuestTools: holdsGT,
 		}
 		d.Drives = append(d.Drives, ds)
 		if ds.HoldsGuestTools {
@@ -1093,7 +1559,7 @@ func formatLibvirtShmem(sh libvirtShmemXML) string {
 }
 
 func parseLibvirtPCIAddr(domStr, busStr, slotStr, fnStr string) (devices.BDF, bool) {
-	if domStr == "" && busStr == "" && slotStr == "" && fnStr == "" {
+	if strings.TrimSpace(busStr) == "" || strings.TrimSpace(slotStr) == "" || strings.TrimSpace(fnStr) == "" {
 		return devices.BDF{}, false
 	}
 	dom, err1 := parseHexUint(domStr)
@@ -1122,18 +1588,135 @@ func parseHexUint(s string) (uint64, error) {
 	return strconv.ParseUint(s, 0, 32)
 }
 
-// rewriteHostdevManagedNo uses Go's stdlib encoding/xml token decoder/encoder to
-// flip managed='yes' to managed='no' on the matching PCI <hostdev> without raw string slicing.
+// spliceXMLTagAttr updates or inserts attrName='newVal' inside a single XML
+// opening tag (e.g. `<hostdev ...>` or `<clock .../>`), preserving quote style
+// and leaving all other attributes untouched.
+func spliceXMLTagAttr(tag, attrName, newVal string) string {
+	n := len(tag)
+	if n < 2 || tag[0] != '<' || tag[n-1] != '>' {
+		return tag
+	}
+	// Skip `<` and tag name.
+	i := 1
+	for i < n && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\n' && tag[i] != '\r' && tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	for i < n {
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\n' || tag[i] == '\r') {
+			i++
+		}
+		if i >= n || tag[i] == '>' || tag[i] == '/' {
+			break
+		}
+		nameStart := i
+		for i < n && tag[i] != '=' && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\n' && tag[i] != '\r' && tag[i] != '>' && tag[i] != '/' {
+			i++
+		}
+		name := tag[nameStart:i]
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\n' || tag[i] == '\r') {
+			i++
+		}
+		if i >= n || tag[i] != '=' {
+			continue
+		}
+		i++ // skip '='
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\n' || tag[i] == '\r') {
+			i++
+		}
+		if i >= n || (tag[i] != '\'' && tag[i] != '"') {
+			break
+		}
+		quote := tag[i]
+		i++
+		valStart := i
+		for i < n && tag[i] != quote {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		valEnd := i
+		i++ // skip closing quote
+		if name == attrName {
+			return tag[:valStart] + newVal + tag[valEnd:]
+		}
+	}
+	// Attribute absent: insert right before `/>` or `>`.
+	if strings.HasSuffix(tag, "/>") {
+		return tag[:n-2] + " " + attrName + "='" + newVal + "'/>"
+	}
+	return tag[:n-1] + " " + attrName + "='" + newVal + "'>"
+}
+
+// removeXMLTagAttr removes attrName (and its preceding whitespace) from a
+// single XML opening tag (e.g. `<clock ...>` or `<clock .../>`), leaving all
+// other attributes and tag delimiters intact.
+func removeXMLTagAttr(tag, attrName string) string {
+	n := len(tag)
+	if n < 2 || tag[0] != '<' || tag[n-1] != '>' {
+		return tag
+	}
+	i := 1
+	for i < n && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\n' && tag[i] != '\r' && tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	for i < n {
+		wsStart := i
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\n' || tag[i] == '\r') {
+			i++
+		}
+		if i >= n || tag[i] == '>' || tag[i] == '/' {
+			break
+		}
+		nameStart := i
+		for i < n && tag[i] != '=' && tag[i] != ' ' && tag[i] != '\t' && tag[i] != '\n' && tag[i] != '\r' && tag[i] != '>' && tag[i] != '/' {
+			i++
+		}
+		name := tag[nameStart:i]
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\n' || tag[i] == '\r') {
+			i++
+		}
+		if i >= n || tag[i] != '=' {
+			continue
+		}
+		i++ // skip '='
+		for i < n && (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\n' || tag[i] == '\r') {
+			i++
+		}
+		if i >= n || (tag[i] != '\'' && tag[i] != '"') {
+			break
+		}
+		quote := tag[i]
+		i++
+		for i < n && tag[i] != quote {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		i++ // skip closing quote
+		if name == attrName {
+			return tag[:wsStart] + tag[i:]
+		}
+	}
+	return tag
+}
+
+// rewriteHostdevManagedNo uses Go's stdlib encoding/xml decoder purely as a
+// read-only lexer to locate the exact byte span of the matching PCI `<hostdev ...>`
+// start tag and splices only `managed='no'`, preserving all XML namespaces
+// (`xmlns:qemu`, `xmlns:libosinfo`, `<qemu:commandline>`, etc.) byte-for-byte.
 func rewriteHostdevManagedNo(raw string, targetVF devices.BDF) (string, error) {
 	dec := xml.NewDecoder(strings.NewReader(raw))
-	var buf bytes.Buffer
-	enc := xml.NewEncoder(&buf)
 
-	type bufferedToken struct {
-		tok xml.Token
+	type tagSpan struct {
+		start int64
+		end   int64
 	}
+	var matches []tagSpan
 
 	for {
+		prevOff := dec.InputOffset()
 		tok, err := dec.Token()
 		if err == io.EOF {
 			break
@@ -1141,17 +1724,29 @@ func rewriteHostdevManagedNo(raw string, targetVF devices.BDF) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		endOff := dec.InputOffset()
+
 		se, isStart := tok.(xml.StartElement)
 		if !isStart || se.Name.Local != "hostdev" {
-			if err := enc.EncodeToken(tok); err != nil {
-				return "", err
+			continue
+		}
+		isPCIHostdev := false
+		for _, a := range se.Attr {
+			if a.Name.Local == "type" && strings.EqualFold(strings.TrimSpace(a.Value), "pci") {
+				isPCIHostdev = true
+				break
 			}
+		}
+		if !isPCIHostdev {
 			continue
 		}
 
-		// Buffer the entire <hostdev>...</hostdev> subtree to inspect its PCI address.
-		var sub []bufferedToken
-		sub = append(sub, bufferedToken{tok: se.Copy()})
+		relLT := strings.IndexByte(raw[prevOff:endOff], '<')
+		if relLT < 0 {
+			continue
+		}
+		hdSpan := tagSpan{start: prevOff + int64(relLT), end: endOff}
+
 		depth := 1
 		var hdDom, hdBus, hdSlot, hdFn string
 		inSource := false
@@ -1180,55 +1775,45 @@ func rewriteHostdevManagedNo(raw string, targetVF devices.BDF) (string, error) {
 						}
 					}
 				}
-				sub = append(sub, bufferedToken{tok: t.Copy()})
 			case xml.EndElement:
 				if t.Name.Local == "source" {
 					inSource = false
 				}
 				depth--
-				sub = append(sub, bufferedToken{tok: t})
-			default:
-				sub = append(sub, bufferedToken{tok: xml.CopyToken(nt)})
 			}
 		}
 
 		if bdf, ok := parseLibvirtPCIAddr(hdDom, hdBus, hdSlot, hdFn); ok && bdf == targetVF {
-			start := sub[0].tok.(xml.StartElement)
-			foundManaged := false
-			for i := range start.Attr {
-				if start.Attr[i].Name.Local == "managed" {
-					start.Attr[i].Value = "no"
-					foundManaged = true
-				}
-			}
-			if !foundManaged {
-				start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "managed"}, Value: "no"})
-			}
-			sub[0].tok = start
-		}
-
-		for _, bt := range sub {
-			if err := enc.EncodeToken(bt.tok); err != nil {
-				return "", err
-			}
+			matches = append(matches, hdSpan)
 		}
 	}
 
-	if err := enc.Flush(); err != nil {
-		return "", err
+	if len(matches) == 0 {
+		return raw, nil
 	}
-	return buf.String(), nil
+	out := raw
+	for i := len(matches) - 1; i >= 0; i-- {
+		s := matches[i]
+		origTag := out[s.start:s.end]
+		newTag := spliceXMLTagAttr(origTag, "managed", "no")
+		out = out[:s.start] + newTag + out[s.end:]
+	}
+	return out, nil
 }
 
-// rewriteClockLocaltime uses Go's stdlib encoding/xml token decoder/encoder to set
-// `<clock offset='localtime'/>` (inserting it before `</domain>` if absent).
+// rewriteClockLocaltime uses Go's stdlib encoding/xml decoder purely as a
+// read-only lexer to splice `<clock offset='localtime'/>` (or insert it before
+// `</domain>` if absent), preserving all XML namespaces and custom elements
+// byte-for-byte.
 func rewriteClockLocaltime(raw string) (string, error) {
 	dec := xml.NewDecoder(strings.NewReader(raw))
-	var buf bytes.Buffer
-	enc := xml.NewEncoder(&buf)
 
-	foundClock := false
+	clockStart, clockEnd := int64(-1), int64(-1)
+	domainEndStart := int64(-1)
+	depth := 0
+
 	for {
+		prevOff := dec.InputOffset()
 		tok, err := dec.Token()
 		if err == io.EOF {
 			break
@@ -1236,54 +1821,77 @@ func rewriteClockLocaltime(raw string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		endOff := dec.InputOffset()
+
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if t.Name.Local == "clock" {
-				se := t.Copy()
-				foundOffset := false
-				for i := range se.Attr {
-					if se.Attr[i].Name.Local == "offset" {
-						se.Attr[i].Value = "localtime"
-						foundOffset = true
-					}
+			depth++
+			if t.Name.Local == "clock" && depth == 2 && clockStart < 0 {
+				if relLT := strings.IndexByte(raw[prevOff:endOff], '<'); relLT >= 0 {
+					clockStart = prevOff + int64(relLT)
+					clockEnd = endOff
 				}
-				if !foundOffset {
-					se.Attr = append(se.Attr, xml.Attr{Name: xml.Name{Local: "offset"}, Value: "localtime"})
-				}
-				foundClock = true
-				if err := enc.EncodeToken(se); err != nil {
-					return "", err
-				}
-				continue
 			}
 		case xml.EndElement:
-			if t.Name.Local == "domain" && !foundClock {
-				clockStart := xml.StartElement{
-					Name: xml.Name{Local: "clock"},
-					Attr: []xml.Attr{{Name: xml.Name{Local: "offset"}, Value: "localtime"}},
-				}
-				if err := enc.EncodeToken(clockStart); err != nil {
-					return "", err
-				}
-				if err := enc.EncodeToken(clockStart.End()); err != nil {
-					return "", err
+			if t.Name.Local == "domain" && depth == 1 {
+				if relLT := strings.IndexByte(raw[prevOff:endOff], '<'); relLT >= 0 {
+					domainEndStart = prevOff + int64(relLT)
 				}
 			}
-		}
-		if err := enc.EncodeToken(tok); err != nil {
-			return "", err
+			depth--
 		}
 	}
-	if err := enc.Flush(); err != nil {
-		return "", err
+
+	if clockStart >= 0 {
+		newTag := raw[clockStart:clockEnd]
+		for _, attr := range []string{"basis", "timezone", "adjustment"} {
+			newTag = removeXMLTagAttr(newTag, attr)
+		}
+		newTag = spliceXMLTagAttr(newTag, "offset", "localtime")
+		return raw[:clockStart] + newTag + raw[clockEnd:], nil
 	}
-	return buf.String(), nil
+	if domainEndStart >= 0 {
+		return raw[:domainEndStart] + "  <clock offset='localtime'/>\n" + raw[domainEndStart:], nil
+	}
+	return raw, nil
+}
+
+// pickFreeLibvirtCDTargetForDrives selects a valid CD-ROM target device and bus
+// for the domain's machine chipset while counting SATA-bus disks separately from
+// SCSI/virtio sd* disks so SCSI disks do not falsely exhaust Q35's 6 SATA ports.
+func pickFreeLibvirtCDTargetForDrives(machine string, drives []DriveSlot) (target, bus string, err error) {
+	usedNames := make(map[string]bool, len(drives))
+	sataCount := 0
+	for _, d := range drives {
+		if d.Slot != "" {
+			usedNames[d.Slot] = true
+		}
+		if strings.EqualFold(d.Bus, "sata") {
+			sataCount++
+		}
+	}
+	if IsQ35Machine(machine) {
+		if sataCount >= 6 {
+			return "", "", fmt.Errorf("all 6 Q35 SATA ports are occupied; free a slot or add an empty CD-ROM drive")
+		}
+		for c := byte('a'); c <= byte('z'); c++ {
+			cand := "sd" + string(c)
+			if !usedNames[cand] {
+				return cand, "sata", nil
+			}
+		}
+		return "", "", fmt.Errorf("no free sd* target name available for Q35 SATA CD-ROM")
+	}
+	for _, cand := range []string{"hdc", "hdd", "hda", "hdb"} {
+		if !usedNames[cand] {
+			return cand, "ide", nil
+		}
+	}
+	return "", "", fmt.Errorf("all IDE slots (hdc, hdd, hda, hdb) are occupied; free a slot or add an empty CD-ROM drive")
 }
 
 // pickFreeLibvirtCDTargetForMachine selects a valid CD-ROM target device and bus
-// for the domain's machine chipset:
-//   - Q35: SATA ports sda..sdf (never IDE hdc/hdd, never sdz exceeding Q35's 6-port AHCI limit)
-//   - i440fx / other: IDE hdc, hdd, hda, hdb
+// for the domain's machine chipset when only a set of occupied target names is known.
 func pickFreeLibvirtCDTargetForMachine(machine string, used map[string]bool) (target, bus string, err error) {
 	if IsQ35Machine(machine) {
 		for _, cand := range []string{"sda", "sdb", "sdc", "sdd", "sde", "sdf"} {
@@ -1299,4 +1907,25 @@ func pickFreeLibvirtCDTargetForMachine(machine string, used map[string]bool) (ta
 		}
 	}
 	return "", "", fmt.Errorf("all IDE slots (hdc, hdd, hda, hdb) are occupied; free a slot or add an empty CD-ROM drive")
+}
+
+func libvirtMetadataNamesLinux(metaLower string) bool {
+	for _, tok := range []string{
+		"linux",
+		"ubuntu",
+		"debian",
+		"fedora",
+		"rhel",
+		"centos",
+		"opensuse",
+		"suse",
+		"gentoo",
+		"nixos",
+		"alpine",
+	} {
+		if strings.Contains(metaLower, tok) {
+			return true
+		}
+	}
+	return false
 }

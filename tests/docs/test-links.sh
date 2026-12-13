@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: MIT
 # Docs link check: every relative link in the Markdown pages must point to a file that exists, and
 # every #anchor must match a heading or an <a id> of the target page (GitHub's slug rules). The
-# docs/PAGE.md#anchor references in the program's own messages (src/ and scripts/) are checked the
-# same way.
+# docs/PAGE.md#anchor references in the program's own messages (cmd/, internal/, scripts/,
+# include/, and guest-tools/) are checked the same way.
 # Designed to detect: a heading that was renamed or moved while a link, or a message printed by
 # the program, still names the old anchor, so a user lands on the top of a page or on a 404.
 set -u
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$here/../.." && pwd)
 cd "$root" || exit 2
 command -v python3 >/dev/null 2>&1 || { echo "docs links: python3 not found" >&2; exit 2; }
 exec python3 - "$root" <<'PY'
@@ -102,7 +102,13 @@ for page in pages:
 
 # docs/PAGE.md and docs/PAGE.md#anchor named in the program's own text.
 ref = re.compile(r"\bdocs/([a-z0-9-]+\.md)(?:#([a-z0-9-]+))?")
-sources = sorted(glob.glob("src/*.c") + glob.glob("src/*.h") + glob.glob("scripts/*") + glob.glob("include/*.h"))
+sources = sorted(
+    glob.glob("cmd/**/*.go", recursive=True)
+    + glob.glob("internal/**/*.go", recursive=True)
+    + glob.glob("scripts/*")
+    + glob.glob("include/*.h")
+    + glob.glob("guest-tools/**/*", recursive=True)
+)
 for path in sources:
     if not os.path.isfile(path):
         continue

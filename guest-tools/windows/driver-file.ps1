@@ -19,20 +19,26 @@ $DATA = Join-Path (Join-Path $env:ProgramData 'geforce-sriov') 'driver-file'
 $STORE = Join-Path (Join-Path (Join-Path $env:SystemRoot 'System32') 'DriverStore') 'FileRepository'
 
 function Get-ActivePackage {   # the package folder, driver version and INF (oemNN.inf) of the NVIDIA display adapter, or $null (the reason is printed)
-	$c = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\VEN_10DE*' }) | Select-Object -First 1
-	if (-not $c) { Write-Host 'No NVIDIA display adapter was found.'; return $null }
-	if ("$($c.InstalledDisplayDrivers)" -notmatch '\\FileRepository\\([^\\]+)\\') { Write-Host "$($c.Name) has no driver package in the DriverStore."; return $null }
+	$all = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\VEN_10DE*' })
+	if (-not $all.Count) { Write-Host 'No NVIDIA display adapter was found.'; return $null }
+	$c = @($all | Where-Object { "$($_.InstalledDisplayDrivers)" -match '\\FileRepository\\([^\\]+)\\' }) | Select-Object -First 1
+	if (-not $c) { Write-Host "$($all[0].Name) has no driver package in the DriverStore."; return $null }
+	$null = "$($c.InstalledDisplayDrivers)" -match '\\FileRepository\\([^\\]+)\\'
 	$folder = Join-Path $STORE $Matches[1]
 	if (-not (Test-Path -LiteralPath $folder -PathType Container)) { Write-Host "The driver folder $folder of $($c.Name) does not exist."; return $null }
 	[pscustomobject]@{ Folder = $folder; Version = "$($c.DriverVersion)"; Device = $c.Name; Inf = "$($c.InfFilename)" }
 }
 function Get-Sha256($path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Grant-FileAccess($path) {   # the file or folder belongs to TrustedInstaller: take it over, let administrators write it
-	$o = & takeown.exe /f "$path" 2>&1; if ($LASTEXITCODE -ne 0) { throw "takeown failed ($LASTEXITCODE): $o" }
-	$o = & icacls.exe "$path" /grant '*S-1-5-32-544:F' 2>&1; if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE): $o" }
+	$prevEap = $ErrorActionPreference
+	$ErrorActionPreference = 'Continue'
+	try {
+		$o = & takeown.exe /f "$path" /a 2>&1; if ($LASTEXITCODE -ne 0) { throw "takeown failed ($LASTEXITCODE): $o" }
+		$o = & icacls.exe "$path" /grant '*S-1-5-32-544:F' 2>&1; if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE): $o" }
+	} finally { $ErrorActionPreference = $prevEap }
 }
-function Install-File($tmp, $target) {   # [IO.File]::Replace is one same-volume replace; the old file stays at <target>.gs-old until it has succeeded
-	$old = "$target.gs-old"
+function Install-File($tmp, $target) {   # [IO.File]::Replace is one same-volume replace; the old file stays at a unique backup name until it has succeeded
+	$old = "$target.gs-old-$PID-$([guid]::NewGuid().ToString('N').Substring(0,8))"
 	try { [System.IO.File]::Replace($tmp, $target, $old) }
 	catch {
 		if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $old)) { Move-Item -LiteralPath $old -Destination $target }   # never leave the package without the file

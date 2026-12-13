@@ -1,6 +1,6 @@
 # geforce-sriov
 
-Share one NVIDIA GeForce (or workstation) GPU across multiple Linux KVM virtual machines using SR-IOV virtual functions and NVIDIA's vGPU software. Works on Proxmox VE, libvirt, and plain QEMU.
+Share one NVIDIA GeForce (or workstation) GPU across multiple Linux KVM virtual machines using SR-IOV virtual functions and NVIDIA's vGPU software. Works on Proxmox VE, libvirt, Unraid OS, and plain QEMU.
 
 ```mermaid
 flowchart LR
@@ -45,12 +45,12 @@ flowchart LR
 
 - **Share one GPU across multiple VMs:** SR-IOV vGPU on Ampere, Ada, and Blackwell with up to 32 VFs via PCIe ARI, supporting stock Linux and Windows guests (including R620 Linux Wayland and Blackwell Windows HAGS with DLSS Frame Generation).
 - **Secure Boot and signed guest drivers:** Guest kernel drivers preserve original NVIDIA signatures with no need to disable Secure Boot or driver signature enforcement.
-- **Unlock datacenter and workstation performance on GeForce cards:** Removes artificial consumer limits out of the box, restoring 2x FP32 Tensor throughput (Ampere/Ada), full CUDA P0 memory clocks, hardware-isolated Universal MIG (R620+ Blackwell), multi-GPU BAR1 P2P, unlimited NVENC streams, workstation OpenGL acceleration, GPUDirect RDMA, and GPUDirect Storage.
-- **Flexible VRAM sizing and profiles:** Automatic VRAM scaling, mixed-size vGPUs, multi-vGPU VMs, selectable schedulers, and optional 60 FPS cap removal.
-- **Optional host desktop, CUDA, and LXC containers:** Keep using the GPU on the host for console or desktop display, CUDA, NVENC, or LXC containers alongside active VMs.
+- **Enable datacenter and workstation features on GeForce cards:** Exposes full-rate 2x FP32 Tensor throughput (Ampere/Ada), full CUDA P0 memory clocks, hardware-isolated Universal MIG (R620+ Blackwell), multi-GPU BAR1 P2P, unlimited NVENC streams, workstation OpenGL acceleration, GPUDirect RDMA, and GPUDirect Storage out of the box.
+- **Flexible VRAM sizing and profiles:** Automatic VRAM scaling, mixed-size vGPUs, multi-vGPU VMs, selectable schedulers, and uncapped frame rates by default (optional 60 FPS cap).
+- **Optional host desktop, CUDA, and containers:** Keep using the GPU on the host for console or desktop display (including hybrid iGPU+dGPU PRIME), CUDA, NVENC, Flatpak, or Docker/Podman/LXC containers alongside active VMs.
 - **vGPU live migration and checkpoint/resume:** Migrate or snapshot running vGPU VMs across compatible hosts with native hardware pre-copy.
 - **Full Resizable BAR for host and VMs:** Zero-patch VF ReBAR and automatic two-tier host PF BAR1 resize, including early 256 MiB vBIOS and VRAM-modded cards.
-- **Interactive setup and guest-tools ISO:** Single Go CLI for Proxmox VE, libvirt, and plain QEMU with automated Linux and Windows guest installers.
+- **Interactive setup and guest-tools ISO:** Single Go CLI for Proxmox VE, libvirt, Unraid OS, and plain QEMU with automated Linux and Windows guest installers.
 - **Kernel-update safe and reversible:** Automatic rebuilds across kernel updates, and clean `uninstall` back to stock NVIDIA files.
 
 For defaults, flags, and generation details, see [Features](docs/features.md).
@@ -80,7 +80,7 @@ Any minor version in NVIDIA's **R580** (vGPU 19.x) or **R620** (vGPU 21.x) branc
 | **Blackwell** | RTX PRO 6000 Blackwell (`10de:2bb5`) | 32 | Host `620.70.04` / Linux `620.73.04` / Win `621.40` | Host `580.159.01` / Linux `580.159.03` / Win `582.53` |
 
 - **217 listed GPUs** plus automatic generation inference for unlisted PCI IDs. Run `geforce-sriov devices` to inspect installed GPUs (`geforce-sriov devices --supported` for the full catalog) or see [Supported cards](docs/devices.md).
-- **Host requirements:** x86_64 Linux KVM host, kernel 5.15+ with `CONFIG_PCI_IOV`, IOMMU (VT-d / AMD-Vi) + Above 4G Decoding, `gcc`, `make`, `dkms`, `pciutils`, kernel headers (Go 1.23+ is only needed when building from source; release tarballs include the pre-built static `linux/amd64` binary).
+- **Host requirements:** x86_64 Linux KVM host, kernel 5.15+ (or RHEL 9 / Rocky 9 / AlmaLinux 9 `5.14.0-*.el9`) with `CONFIG_PCI_IOV`, IOMMU (VT-d / AMD-Vi) + Above 4G Decoding, `gcc`, `make`, `dkms`, `pciutils`, kernel headers (Go 1.23+ is only needed when building from source; release tarballs include the pre-built static `linux/amd64` binary).
 - **Guest drivers:** Stock NVIDIA vGPU guest drivers (matching the host release). No guest kernel driver edits.
 
 ## Quick start
@@ -127,10 +127,11 @@ For kernel module, driver patch, and daemon internals, see [Technical reference]
 | Guide | What you will find |
 |---|---|
 | [Getting started](docs/getting-started.md) | BIOS settings, prerequisites, build, `setup`, first boot, and first VM |
+| [Unraid OS](docs/unraid.md) | Native Unraid 6.12 / 7.0 / 7.1+ install, Docker module build, USB flash persistence, and rescue boot |
 | [Features](docs/features.md) | Full feature reference with defaults, flags, and generation details |
 | [VMs and guests](docs/vms.md) | Proxmox VE, libvirt, and QEMU attach/detach, VF ReBAR, live migration, guest tools, Windows HAGS, multi-vGPU |
 | [Configuration and CLI](docs/configuration.md) | `/etc/geforce-sriov/config` keys, all `setup` flags, ARI, VF ReBAR, live migration, mixed sizes, schedulers, FRL cap |
-| [Host options](docs/host.md) | Host console/desktop on boot GPU, host CUDA/NVENC, datacenter unlocks, P2P, LXC containers, unselected GPUs |
+| [Host options](docs/host.md) | Host console/desktop (including hybrid PRIME), host CUDA/NVENC, Docker/Podman/LXC, datacenter features, P2P, Secure Boot/AppArmor/SELinux, unselected GPUs |
 | [Supported cards](docs/devices.md) | All 217 listed GPUs, generation ID ranges, mixed-generation hosts |
 | [Ampere](docs/ampere.md), [Ada](docs/ada.md), [Blackwell](docs/blackwell.md), [Laptops](docs/laptops.md) | Architecture notes, vGPU type tables, screenshots, and laptop power rules |
 | [Upgrades and uninstall](docs/upgrade-uninstall.md) | In-place upgrades, R580 to R620 driver updates, kernel auto-rebuild, clean removal |
@@ -145,12 +146,12 @@ For kernel module, driver patch, and daemon internals, see [Technical reference]
 geforce-sriov uses SR-IOV VFs (Ampere, Ada, Blackwell). For older cards using NVIDIA's legacy mdev path:
 
 - [polloloco/vgpu-proxmox](https://gitlab.com/polloloco/vgpu-proxmox): mdev vGPU on Proxmox VE for Maxwell 2.0, Pascal, and Turing.
-- [DualCoder/vgpu_unlock](https://github.com/DualCoder/vgpu_unlock) and [mbilker/vgpu_unlock-rs](https://github.com/mbilker/vgpu_unlock-rs): original mdev vGPU unlock for Maxwell through Turing.
+- [DualCoder/vgpu_unlock](https://github.com/DualCoder/vgpu_unlock) and [mbilker/vgpu_unlock-rs](https://github.com/mbilker/vgpu_unlock-rs): original mdev vGPU enablement for Maxwell through Turing.
 
-Pre-driver Ampere and Ada 2x FP32-accumulate Tensor Core unlock and SEC2 booter PLM unlock lineage:
+Pre-driver Ampere and Ada 2x FP32-accumulate Tensor Core configuration and SEC2 booter PLM lineage:
 
-- [Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock) (`GPL-2.0-only`): original upstream creator of the standalone pre-driver GeForce FP32-accumulate Tensor Core unlock.
-- Upstream booter PLM unlock lineage: Jon Pry ([Consensus-Protocol/cmp170hx](https://github.com/Consensus-Protocol/cmp170hx)), [amoghmunikote/cmpunlocker](https://github.com/amoghmunikote/cmpunlocker), [WildFlash1st/cmp90hx-unlock](https://github.com/WildFlash1st/cmp90hx-unlock), and [elias-gaeros/gpu-unlock](https://github.com/elias-gaeros/gpu-unlock) (AD102 sequence).
+- [Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock) (`GPL-2.0-only`): original upstream creator of the standalone pre-driver GeForce FP32-accumulate Tensor Core implementation.
+- Upstream booter PLM lineage: Jon Pry ([Consensus-Protocol/cmp170hx](https://github.com/Consensus-Protocol/cmp170hx)), [amoghmunikote/cmpunlocker](https://github.com/amoghmunikote/cmpunlocker), [WildFlash1st/cmp90hx-unlock](https://github.com/WildFlash1st/cmp90hx-unlock), and [elias-gaeros/gpu-unlock](https://github.com/elias-gaeros/gpu-unlock) (AD102 sequence).
 
 ## Disclaimer and license
 
@@ -158,5 +159,6 @@ Use at your own risk, provided as is without warranty.
 
 - Userspace Go CLI, hook, guest tools, and docs: MIT ([LICENSE](LICENSE)).
 - Kernel PCI helper module and shared device header (`kernel/`, `include/gs_devices.h`): `GPL-2.0-only OR MIT` ([LICENSES/](LICENSES/)).
+- Standalone SEC2 PLM helper kernel module (`kernel-plm/`): `GPL-2.0-only` ([LICENSES/GPL-2.0](LICENSES/GPL-2.0)).
 - Third-party notices: [NOTICE](NOTICE).
 - NVIDIA and GeForce are trademarks of NVIDIA Corporation. This project is not affiliated with NVIDIA.

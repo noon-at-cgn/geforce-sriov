@@ -8,8 +8,8 @@
 # Designed to detect: a long page without a contents list, or a section that was added, renamed,
 # moved or removed while the list still names the old one.
 set -u
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$here/../.." && pwd)
 cd "$root" || exit 2
 command -v python3 >/dev/null 2>&1 || { echo "docs contents: python3 not found" >&2; exit 2; }
 exec python3 - <<'PY'

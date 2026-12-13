@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -70,7 +72,10 @@ func RunCheckArgs(ctx context.Context, h sys.Host, args []string, stdout, stderr
 // RunCheck runs read-only readiness checks (no root, no lock).
 // Exit codes: 0 ready, 1 not ready, 2 usage error, 3 config error.
 func RunCheck(ctx context.Context, h sys.Host, opts CheckOptions, stdout, stderr io.Writer) int {
-	res := EvaluateCheck(ctx, h, opts)
+	return renderCheckResult(EvaluateCheck(ctx, h, opts), opts, stdout, stderr)
+}
+
+func renderCheckResult(res CheckResult, opts CheckOptions, stdout, stderr io.Writer) int {
 	if res.ExitCode == ExitUsage {
 		for _, item := range res.Items {
 			if !item.OK {
@@ -110,6 +115,7 @@ func RunCheck(ctx context.Context, h sys.Host, opts CheckOptions, stdout, stderr
 
 // EvaluateCheck performs every read-only check without side effects or locks.
 func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResult {
+	ctx = withNvidiaSMITimeoutTracker(ctx)
 	var items []CheckItem
 	add := func(ok bool, subject, detail, fix string) {
 		items = append(items, CheckItem{OK: ok, Subject: subject, Detail: detail, Fix: fix})
@@ -166,10 +172,16 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 		add(false, subject, detail, fix)
 	}
 
-	// 3. prepare-attempt lock (same boot).
+	// 3. prepare-attempt lock (same boot) and pinned geforce_sriov_plm guard.
 	if active, reason := sameBootPrepareAttempt(h); active {
-		fail("prepare-attempt", fmt.Sprintf("activation lock set from this boot (%s)", reason),
-			"cold power cycle the host, or clear after inspection with 'sudo geforce-sriov activate --clear-lock'")
+		fix := "cold power cycle the host, or clear after inspection with 'sudo geforce-sriov activate --clear-lock'"
+		if config.IsPLMPinnedReason(reason) || moduleLoaded(h, "geforce_sriov_plm") {
+			fix = "cold power cycle the host"
+		}
+		fail("prepare-attempt", fmt.Sprintf("activation lock set from this boot (%s)", reason), fix)
+	} else if moduleLoaded(h, "geforce_sriov_plm") {
+		fail("plm-module", "geforce_sriov_plm is currently loaded in the kernel (if pinned, firmware/DMA may remain unquiesced)",
+			"cold power cycle the host")
 	} else {
 		add(true, "prepare-attempt", "no same-boot activation lock", "")
 	}
@@ -203,12 +215,19 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 		checkUVMDisableHMM(h, &items)
 	}
 
-	// 6. Installed vs recorded nvidia.ko SHA-256 (catches dkms autoinstall overwrite).
+	// 6. Installed vs recorded nvidia.ko SHA-256 (catches dkms autoinstall overwrite)
+	// and live-vs-installed ELF build-id (catches pending reboot after rebuild).
 	kver, _ := h.KernelRelease()
 	rec, hasRec := loadBuildRecord(h, kver)
 	drifted, reason := detectModuleDrift(h, kver, rec, hasRec)
 	if drifted {
 		fail("driver-module", reason, "sudo geforce-sriov rebuild")
+	} else if nvidiaLoaded && hasRec && rec.ModuleBuildID != "" {
+		if liveID := driver.ReadLiveModuleBuildID(h, "nvidia"); liveID != "" && !strings.EqualFold(liveID, rec.ModuleBuildID) {
+			fail("driver-module", "loaded nvidia.ko build-id differs from the installed patched driver (reboot required)", "sudo reboot")
+		} else {
+			add(true, "driver-module", fmt.Sprintf("nvidia.ko matches build record for %s", kver), "")
+		}
 	} else if hasRec {
 		add(true, "driver-module", fmt.Sprintf("nvidia.ko matches build record for %s", kver), "")
 	} else {
@@ -253,10 +272,25 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 		checkP2PPrerequisites(h, cfg, &items)
 	}
 
+	// 7c. Laptop host power safeguards (sleep target masking and NVreg_DynamicPowerManagement=0).
+	if !opts.DaemonReady {
+		items = append(items, evaluateLaptopPowerChecks(ctx, h, cfg, nil)...)
+		checkEarlyKMS(h, &items, &failed)
+		checkConflictingDistroNvidiaPackages(h, &items)
+		checkSecureBootAndLockdown(h, &items, &failed)
+		checkAppArmorLibvirt(h, &items, &failed)
+		checkLegacyVGPUDDropIns(h, &items)
+	}
+
 	// 8. Per-GPU and per-VF checks.
 	targetBDFs := cfg.BDFs
 	if filterBDF != nil {
 		targetBDFs = []devices.BDF{*filterBDF}
+	}
+
+	if !opts.DaemonReady {
+		checkIOMMUAndACS(h, targetBDFs, &items, &failed)
+		checkSingleGPUReBAR(h, cfg, targetBDFs, &items)
 	}
 
 	for _, pf := range targetBDFs {
@@ -282,9 +316,13 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 			}
 			if badPol != "" {
 				fix := fmt.Sprintf("sudo geforce-sriov setup --scheduler %s=best-effort", pf)
-				if cfg.KeepBootDisplay() && card.BootVGA {
+				if cfg.HostDisplayOn(pf, card.BootVGA) {
+					role := "boot display GPU"
+					if !card.BootVGA {
+						role = "host display GPU"
+					}
 					fail(pf.String(),
-						fmt.Sprintf("boot display GPU has %s %s scheduler (NVIDIA display channels fail to schedule under equal-share/fixed-share)", source, badPol),
+						fmt.Sprintf("%s has %s %s scheduler (NVIDIA display channels fail to schedule under equal-share/fixed-share)", role, source, badPol),
 						fix)
 				} else {
 					items = append(items, CheckItem{
@@ -304,7 +342,17 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 			continue
 		}
 		if len(vfs) < wantVFs {
-			fail(pf.String(), fmt.Sprintf("%d of %d configured VFs present", len(vfs), wantVFs), "sudo geforce-sriov activate")
+			if opts.DaemonReady {
+				items = append(items, CheckItem{
+					OK:      false,
+					Warn:    true,
+					Subject: pf.String(),
+					Detail:  fmt.Sprintf("%d of %d configured VFs present (continuing with available VFs)", len(vfs), wantVFs),
+					Fix:     fmt.Sprintf("check 'geforce-sriov status --verbose' or lower vfs.%s=%d", pf, len(vfs)),
+				})
+			} else {
+				fail(pf.String(), fmt.Sprintf("%d of %d configured VFs present", len(vfs), wantVFs), "sudo geforce-sriov activate")
+			}
 		} else {
 			add(true, pf.String(), fmt.Sprintf("%d/%d VFs present", len(vfs), wantVFs), "")
 		}
@@ -328,6 +376,12 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 		for idx, vf := range vfs {
 			vfAddr := vf.String()
 			drv := vm.ReadVFDriver(h, vf)
+			if !opts.DaemonReady && (drv == "vfio-pci" || drv == "nvidia-vgpu-vfio") {
+				if active, _ := activate.IsVFActiveInVM(h, vf); active {
+					add(true, vfAddr, fmt.Sprintf("driver=%s (in use by VM)", drv), "")
+					continue
+				}
+			}
 			if drv != "nvidia" {
 				fail(vfAddr, fmt.Sprintf("driver is %q (expected nvidia)", drv), "sudo geforce-sriov activate")
 				continue
@@ -358,20 +412,47 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 			}
 			curType := vm.ReadVFCurrentType(h, vf)
 
-			// Validate configured type against creatable_vgpu_types when sysfs lists them (UX18).
+			// Validate configured type against supported_vgpu_types first (falling back
+			// to creatable_vgpu_types only when supported_vgpu_types is absent). NVIDIA
+			// narrows creatable_vgpu_types dynamically as sibling VFs consume VRAM or
+			// hold a different profile, so an already-active or supported type must not
+			// fail as "not offered" (UX18).
 			if wantType > 0 {
+				supported := readSupportedTypes(h, pf, vf)
 				creatable := readCreatableTypes(h, vf)
-				if len(creatable) > 0 && !creatable[wantType] {
-					suggested := firstCreatableType(creatable)
+				offered := supported
+				if len(offered) == 0 {
+					offered = creatable
+				}
+				if curType != wantType && len(offered) > 0 && !offered[wantType] && !creatable[wantType] {
+					suggested := firstCreatableType(offered)
+					fixCmd := fmt.Sprintf("sudo geforce-sriov setup --type %s=%d", pf, suggested)
+					if len(mixedTypes) > 0 {
+						fixCmd = fmt.Sprintf("sudo geforce-sriov setup --vf-types %s=<TYPE0,TYPE1,...>", pf)
+					}
 					fail(vfAddr,
 						fmt.Sprintf("configured vGPU type %d is not offered on %s", wantType, pf),
-						fmt.Sprintf("sudo geforce-sriov setup --type %s=%d", pf, suggested))
+						fixCmd)
 					continue
 				}
 				if curType != 0 && curType != wantType {
 					fail(vfAddr,
 						fmt.Sprintf("current_vgpu_type is %d (expected %d)", curType, wantType),
 						fmt.Sprintf("sudo geforce-sriov retype %s", vfAddr))
+					continue
+				}
+				if curType == 0 {
+					detail := fmt.Sprintf("current_vgpu_type is 0 (configured type is %d)", wantType)
+					if len(supported) > 0 && supported[wantType] && len(creatable) > 0 && !creatable[wantType] {
+						detail = fmt.Sprintf("current_vgpu_type is 0 (configured type %d is supported on %s but not currently creatable while sibling VFs hold VRAM/profile)", wantType, pf)
+					}
+					items = append(items, CheckItem{
+						OK:      false,
+						Warn:    true,
+						Subject: vfAddr,
+						Detail:  detail,
+						Fix:     fmt.Sprintf("sudo geforce-sriov retype %s", vfAddr),
+					})
 					continue
 				}
 			}
@@ -501,8 +582,8 @@ func checkP2PPrerequisites(h sys.Host, cfg config.Config, items *[]CheckItem) {
 	}
 }
 
-func readCreatableTypes(h sys.Host, vf devices.BDF) map[int]bool {
-	raw, err := h.ReadFile(h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "creatable_vgpu_types"))
+func readVGPUListFile(h sys.Host, path string) map[int]bool {
+	raw, err := h.ReadFile(path)
 	if err != nil {
 		return nil
 	}
@@ -517,6 +598,32 @@ func readCreatableTypes(h sys.Host, vf devices.BDF) map[int]bool {
 		}
 	}
 	return out
+}
+
+func readSupportedTypes(h sys.Host, pf, vf devices.BDF) map[int]bool {
+	out := make(map[int]bool)
+	for _, p := range []string{
+		h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "supported_vgpu_types"),
+		h.SysfsPath("bus", "pci", "devices", pf.String(), "nvidia", "supported_vgpu_types"),
+	} {
+		for id := range readVGPUListFile(h, p) {
+			out[id] = true
+		}
+	}
+	if entries, err := h.ReadDir(h.SysfsPath("bus", "pci", "devices", vf.String(), "mdev_supported_types")); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "nvidia-") {
+				if id, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "nvidia-")); err == nil && id > 0 {
+					out[id] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+func readCreatableTypes(h sys.Host, vf devices.BDF) map[int]bool {
+	return readVGPUListFile(h, h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "creatable_vgpu_types"))
 }
 
 func firstCreatableType(m map[int]bool) int {
@@ -534,7 +641,7 @@ func isShareScheduler(p config.SchedulerPolicy) bool {
 }
 
 func readLiveScheduler(ctx context.Context, h sys.Host, pf devices.BDF) config.SchedulerPolicy {
-	res, err := h.Run(ctx, "nvidia-smi", "vgpu", "-i", pf.String(), "-ss")
+	res, err := runNvidiaSMI(ctx, h, "vgpu", "-i", pf.String(), "-ss")
 	if err != nil || res.ExitCode != 0 {
 		return ""
 	}
@@ -555,4 +662,279 @@ func readLiveScheduler(ctx context.Context, h sys.Host, pf devices.BDF) config.S
 		}
 	}
 	return ""
+}
+
+func checkEarlyKMS(h sys.Host, items *[]CheckItem, failed *bool) {
+	scan := driver.ScanEarlyKMS(h)
+	if scan == nil {
+		return
+	}
+	if len(scan.ImageEntries) > 0 {
+		var parts []string
+		for _, e := range scan.ImageEntries {
+			parts = append(parts, fmt.Sprintf("%s (%s)", e.Path, strings.Join(e.Modules, ", ")))
+		}
+		*failed = true
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Subject: "initramfs",
+			Detail:  fmt.Sprintf("active boot initramfs embeds NVIDIA module(s): %s (early KMS races PCI/SR-IOV activation)", strings.Join(parts, "; ")),
+			Fix:     "run 'sudo geforce-sriov setup --skip-driver' to omit NVIDIA from initramfs and rebuild the boot image, then reboot",
+		})
+		return
+	}
+	if len(scan.ForceDriversWarnings) > 0 {
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Warn:    true,
+			Subject: "early-kms",
+			Detail:  strings.Join(scan.ForceDriversWarnings, "; "),
+			Fix:     "remove NVIDIA modules from force_drivers in /etc/dracut.conf.d/ and rebuild initramfs",
+		})
+	}
+	var cfgOffenders []string
+	for _, e := range scan.Entries {
+		if e.Source == "initramfs-image" {
+			continue
+		}
+		if e.Source == "dracut" && scan.DracutOmitActive && !strings.HasPrefix(strings.TrimSpace(e.Snippet), "force_drivers") {
+			continue
+		}
+		loc := e.Path
+		if e.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", e.Path, e.Line)
+		}
+		cfgOffenders = append(cfgOffenders, fmt.Sprintf("%s (%s)", loc, strings.Join(e.Modules, ", ")))
+	}
+	if len(cfgOffenders) > 0 {
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Warn:    true,
+			Subject: "early-kms",
+			Detail:  fmt.Sprintf("early-KMS / early-load config references NVIDIA module(s): %s", strings.Join(cfgOffenders, "; ")),
+			Fix:     "run 'sudo geforce-sriov setup --skip-driver' to strip early-KMS entries and refresh initramfs",
+		})
+	}
+}
+
+func checkConflictingDistroNvidiaPackages(h sys.Host, items *[]CheckItem) {
+	pkgs := driver.DetectConflictingDistroNvidiaPackages(h)
+	if len(pkgs) == 0 {
+		return
+	}
+	*items = append(*items, CheckItem{
+		OK:      false,
+		Warn:    true,
+		Subject: "distro-nvidia",
+		Detail:  fmt.Sprintf("conflicting distro NVIDIA package(s) installed (%s); package upgrades may overwrite the vGPU host driver", strings.Join(pkgs, ", ")),
+		Fix:     driver.DistroNvidiaRemoveHint(h, pkgs),
+	})
+}
+
+func checkSecureBootAndLockdown(h sys.Host, items *[]CheckItem, failed *bool) {
+	sb := driver.CheckSecureBootAndLockdown(h)
+	if sb.SecureBootEnabled && !sb.HasMOKKeys {
+		*failed = true
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Subject: "secure-boot",
+			Detail:  sb.Diagnostic(),
+			Fix:     "disable Secure Boot in UEFI BIOS or enroll a MOK key (mokutil --import) and run 'sudo geforce-sriov rebuild'",
+		})
+		return
+	}
+	if sb.LockdownActive {
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Warn:    true,
+			Subject: "lockdown",
+			Detail:  sb.LockdownDiagnostic(),
+			Fix:     "disable Secure Boot in UEFI BIOS or boot without kernel lockdown",
+		})
+	} else if sb.SecureBootEnabled && sb.HasMOKKeys {
+		*items = append(*items, CheckItem{
+			OK:      true,
+			Subject: "secure-boot",
+			Detail:  fmt.Sprintf("UEFI Secure Boot enabled with local MOK signing key (%s)", sb.MOKPrivKey),
+		})
+	}
+}
+
+func checkAppArmorLibvirt(h sys.Host, items *[]CheckItem, failed *bool) {
+	if sys.IsUnraid(h) {
+		return
+	}
+	if !pathExists(h, rootRel(h, "/etc/libvirt")) {
+		return
+	}
+	var present []vm.AppArmorProfileTarget
+	for _, target := range vm.AppArmorLibvirtTargets {
+		if pathExists(h, rootRel(h, target.ProfilePath)) {
+			present = append(present, target)
+		}
+	}
+	if len(present) == 0 || !vm.IsAppArmorActive(h) {
+		return
+	}
+	for _, target := range present {
+		data, err := h.ReadFile(rootRel(h, target.LocalPath))
+		if err != nil || !strings.Contains(string(data), vm.AppArmorBeginMarker) || !strings.Contains(string(data), vm.AppArmorEndMarker) {
+			*failed = true
+			*items = append(*items, CheckItem{
+				OK:      false,
+				Subject: "apparmor",
+				Detail:  fmt.Sprintf("AppArmor is active for %s, but %s is missing geforce-sriov hook rules", target.Name, target.LocalPath),
+				Fix:     "sudo geforce-sriov setup --skip-driver",
+			})
+			continue
+		}
+		*items = append(*items, CheckItem{
+			OK:      true,
+			Subject: "apparmor",
+			Detail:  fmt.Sprintf("%s contains geforce-sriov hook rules", target.LocalPath),
+		})
+	}
+}
+
+func checkIOMMUAndACS(h sys.Host, targetBDFs []devices.BDF, items *[]CheckItem, failed *bool) {
+	iommuDir := h.SysfsPath("kernel", "iommu_groups")
+	groups, err := h.ReadDir(iommuDir)
+	if err != nil {
+		if _, isFake := h.(*sys.FakeHost); !isFake {
+			*failed = true
+			*items = append(*items, CheckItem{
+				OK:      false,
+				Subject: "iommu",
+				Detail:  "/sys/kernel/iommu_groups is unavailable (IOMMU is disabled)",
+				Fix:     "enable VT-d (Intel) or AMD-Vi / SVM (AMD) in BIOS and boot with intel_iommu=on iommu=pt or amd_iommu=on iommu=pt",
+			})
+		}
+		return
+	}
+	if len(groups) == 0 {
+		*failed = true
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Subject: "iommu",
+			Detail:  "/sys/kernel/iommu_groups is empty (IOMMU is not active)",
+			Fix:     "enable VT-d (Intel) or AMD-Vi / SVM (AMD) in BIOS and boot with intel_iommu=on iommu=pt or amd_iommu=on iommu=pt",
+		})
+		return
+	}
+
+	var missingGroup []string
+	for _, pf := range targetBDFs {
+		if _, lerr := h.Readlink(h.SysfsPath("bus", "pci", "devices", pf.String(), "iommu_group")); lerr != nil {
+			if pathExists(h, h.SysfsPath("bus", "pci", "devices", pf.String())) {
+				missingGroup = append(missingGroup, pf.String())
+			}
+		}
+	}
+	if len(missingGroup) > 0 {
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Warn:    true,
+			Subject: "iommu",
+			Detail:  fmt.Sprintf("selected GPU(s) have no iommu_group symlink: %s", strings.Join(missingGroup, ", ")),
+			Fix:     "verify VT-d / AMD-Vi is enabled in BIOS and IOMMU is active on the kernel command line",
+		})
+	} else {
+		*items = append(*items, CheckItem{
+			OK:      true,
+			Subject: "iommu",
+			Detail:  fmt.Sprintf("IOMMU active (%d group(s))", len(groups)),
+		})
+	}
+
+	// Verify per-VF IOMMU group isolation (PCIe ACS).
+	for _, pf := range targetBDFs {
+		for _, vf := range activate.ListVFs(h, pf) {
+			vfAddr := vf.String()
+			devEntries, derr := h.ReadDir(h.SysfsPath("bus", "pci", "devices", vfAddr, "iommu_group", "devices"))
+			if derr != nil || len(devEntries) <= 1 {
+				continue
+			}
+			var peers []string
+			for _, de := range devEntries {
+				if de.Name() != vfAddr {
+					peers = append(peers, de.Name())
+				}
+			}
+			if len(peers) == 0 {
+				continue
+			}
+			sort.Strings(peers)
+			*items = append(*items, CheckItem{
+				OK:      false,
+				Warn:    true,
+				Subject: "iommu-group",
+				Detail:  fmt.Sprintf("VF %s shares its IOMMU group with %s (PCIe slot lacks ACS isolation; VFIO may refuse VM startup)", vfAddr, strings.Join(peers, ", ")),
+				Fix:     "move the GPU to the CPU-direct primary PCIe x16 slot or enable PCIe ACS in BIOS",
+			})
+		}
+	}
+}
+
+func checkSingleGPUReBAR(h sys.Host, cfg config.Config, targetBDFs []devices.BDF, items *[]CheckItem) {
+	// Skip cards already evaluated by checkP2PPrerequisites to avoid duplicate warnings.
+	if cfg.P2PEnabled() && (len(cfg.BDFs) >= 2 || cfg.P2PMode() == config.P2PCross) {
+		return
+	}
+	const minReBARBytes = uint64(256) << 20
+	for _, pf := range targetBDFs {
+		card := activate.InspectCard(h, pf)
+		if !card.Present || !card.BAR1Known {
+			continue
+		}
+		if card.BAR1Size <= minReBARBytes {
+			*items = append(*items, CheckItem{
+				OK:      false,
+				Warn:    true,
+				Subject: "rebar",
+				Detail:  fmt.Sprintf("GPU %s has BAR1 %d MiB (Resizable BAR / Above 4G Decoding appears disabled in BIOS)", pf, card.BAR1Size/(1024*1024)),
+				Fix:     "enable Above 4G Decoding and Resizable BAR (ReBAR) in UEFI BIOS",
+			})
+		}
+	}
+}
+
+func checkLegacyVGPUDDropIns(h sys.Host, items *[]CheckItem) {
+	if !sys.HasSystemd(h) {
+		return
+	}
+	dropInDirs := []string{
+		"/etc/systemd/system/nvidia-vgpud.service.d",
+		"/etc/systemd/system/nvidia-vgpu-mgr.service.d",
+	}
+	for _, logicalDir := range dropInDirs {
+		fullDir := rootRel(h, logicalDir)
+		entries, err := h.ReadDir(fullDir)
+		if err != nil {
+			continue
+		}
+		var names []string
+		for _, de := range entries {
+			if !de.IsDir() && strings.HasSuffix(de.Name(), ".conf") && de.Name() != "geforce-sriov.conf" {
+				names = append(names, de.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			logicalPath := filepath.Join(logicalDir, name)
+			data, rerr := h.ReadFile(filepath.Join(fullDir, name))
+			if rerr != nil {
+				continue
+			}
+			text := string(data)
+			if strings.Contains(text, "LD_PRELOAD") && !strings.Contains(text, "libgeforce_sriov.so") {
+				*items = append(*items, CheckItem{
+					OK:      false,
+					Warn:    true,
+					Subject: "vgpu-daemon-dropin",
+					Detail:  fmt.Sprintf("third-party systemd drop-in %s sets LD_PRELOAD and can conflict with geforce-sriov's libgeforce_sriov.so hook", logicalPath),
+					Fix:     fmt.Sprintf("remove %s and run 'sudo systemctl daemon-reload'", logicalPath),
+				})
+			}
+		}
+	}
 }

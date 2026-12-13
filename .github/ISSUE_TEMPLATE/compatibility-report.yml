@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Run `sudo geforce-sriov report` on the host (add `--windows-vm <VMID>` on Proxmox for a Windows guest; use `sudo ./build/geforce-sriov report` if not installed) and paste the output below.
+        Run `sudo geforce-sriov report` on the host (add `--windows-vm <VM>` with a Proxmox VMID or libvirt domain name for a Windows guest, or `--probe-guests` to include optional guest-agent diagnostics; use `sudo ./build/geforce-sriov report` if not installed) and paste the output below.
 
-        Working and non-working setups are equally useful. The command reads only the host and removes IPs, MACs, serial numbers, GPU UUIDs, host/user names, and license details before printing ([what it collects](https://github.com/noon-at-cgn/geforce-sriov/blob/main/docs/compatibility.md)).
+        Working and non-working setups are equally useful. By default the command reads only the host (optional QEMU guest-agent probing runs only when confirmed interactively or passed via `--probe-guests`) and removes IPs, MACs, serial numbers, GPU UUIDs, host/user names, and license details before printing ([what it collects](https://github.com/noon-at-cgn/geforce-sriov/blob/main/docs/compatibility.md)).
 
         Software bugs unrelated to your hardware belong in a [bug report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=bug-report.yml).
   - type: dropdown
@@ -26,7 +26,7 @@ body:
     id: report
     attributes:
       label: Output of sudo geforce-sriov report
-      description: Paste everything printed by `sudo geforce-sriov report` (or `sudo geforce-sriov report --windows-vm <VMID>` on Proxmox).
+      description: Paste everything printed by `sudo geforce-sriov report` (or `sudo geforce-sriov report --windows-vm <VM>` for a Proxmox VMID or libvirt domain name).
       render: text
     validations:
       required: true
@@ -34,7 +34,7 @@ body:
     id: guests
     attributes:
       label: Guests and workload (optional)
-      description: Guest OS, vGPU profile, and main workload (the host cannot see inside VMs).
+      description: Guest OS, vGPU profile, and main workload (unless you enabled optional QEMU guest-agent probing, the host does not inspect inside VMs).
       placeholder: "Debian 12 (Wayland) with RTX6000-Ada-2Q; Windows 11 with DC-8Q (gaming, AI, Plex)"
   - type: textarea
     id: notes

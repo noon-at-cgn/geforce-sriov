@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
 # If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
-# geforce-sriov: per-PF default vgpu_params injection in nvidia-vgpu-vfio.ko.
+# geforce-sriov: per-PF default vgpu_params application in nvidia-vgpu-vfio.ko.
 #
 # Adds a writable default_vgpu_params module parameter
 # ("<pf_bdf>=k1=v1,k2=v2;..." or "*=k1=v1") applied inside nv_vgpu_vfio_create()
@@ -14,7 +14,7 @@
  NvBool is_driver_vm;
  
 +static DEFINE_MUTEX(gs_default_vgpu_params_lock);
-+static char gs_default_vgpu_params[1024];
++static char gs_default_vgpu_params[4096];
 +
 +static int gs_default_vgpu_params_set(const char *val,
 +                                      const struct kernel_param *kp)
@@ -28,7 +28,7 @@
 +    len = strlen(val);
 +    while (len > 0 && (val[len - 1] == '\n' || val[len - 1] == '\r'))
 +        len--;
-+    if (len >= sizeof(gs_default_vgpu_params))
++    if (len >= sizeof(gs_default_vgpu_params) - 1)
 +        return -EINVAL;
 +
 +    mutex_lock(&gs_default_vgpu_params_lock);

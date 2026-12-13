@@ -43,7 +43,9 @@ driver_version() {   # GS_DRIVER_VERSION set and empty stands for no installed d
 # put <source> <destination>: copy to a temp name beside the destination, then rename over it.
 # Mode and owner of an existing destination are kept.
 put() {
-	tmp=$(dirname -- "$2")/.$(basename -- "$2").gs-new.$$
+	dir=$(dirname -- "$2")
+	base=$(basename -- "$2")
+	tmp=$(mktemp -- "$dir/.$base.gs-new.XXXXXX" 2>/dev/null) || tmp="$dir/.$base.gs-new.$$"
 	cp -- "$1" "$tmp" || { rm -f -- "$tmp"; return 1; }
 	if [ -e "$2" ]; then
 		chmod --reference="$2" -- "$tmp" 2>/dev/null || true

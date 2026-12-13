@@ -49,7 +49,7 @@
 #ifndef GS_DEVICES_H
 #define GS_DEVICES_H
 
-#define GS_VERSION		"0.6.3"
+#define GS_VERSION		"0.6.4"
 #define GS_VENDOR_NVIDIA	0x10deu
 
 /*
@@ -283,13 +283,13 @@ struct gs_device {
 
 /*
  * Blackwell (GB20x): the SR-IOV, ARI and MSI-X capabilities are in the standard chain, so the row carries no
- * hidden-capability offsets (0) and no hardware TotalVFs (0: read it from the card, sriov_totalvfs). The rows are
- * the GeForce and RTX PRO device IDs that NVIDIA does not list for vGPU. The four boards that carry their own vGPU
- * identity (2BB3, 2BB5, 2BB9, 2C3A) are not rows. Laptop and embedded rows may show no SR-IOV capability; such a
- * card is refused at selection. Every row is presented as the generation's target (gs_targets[]).
+ * hidden-capability offsets (0) and default hardware TotalVFs of 1 (overridden by live sriov_totalvfs when > 0,
+ * matching Infer()). Listed rows cover GeForce and RTX PRO Blackwell SKUs (including 2BB3 and 2BB5; 2BB9 and 2C3A
+ * are unlisted and inferred). Laptop and embedded rows may show no SR-IOV capability; such a card is refused at
+ * selection. Every row is presented as the generation's target (gs_targets[]).
  */
 #define GS_BLACKWELL_ROW(dev, dname, pname, lap) \
-	{ (dev), 0u, 0u, 0u, 0u, 0u, GS_BLACKWELL, (lap), (dname), (pname) }
+	{ (dev), 0u, 0u, 0u, 0u, 1u, GS_BLACKWELL, (lap), (dname), (pname) }
 #define GS_BLACKWELL_ENTRY(dev, dname, pname) GS_BLACKWELL_ROW(dev, dname, pname, 0)
 #define GS_BLACKWELL_LAPTOP_ENTRY(dev, dname, pname) GS_BLACKWELL_ROW(dev, dname, pname, 1)
 
@@ -607,7 +607,8 @@ struct gs_id_range {
 };
 
 static const struct gs_id_range gs_id_ranges[] = {
-	{ 0x2200, 0x25ff, GS_AMPERE },
+	{ 0x2200, 0x22ff, GS_AMPERE },
+	{ 0x2400, 0x25ff, GS_AMPERE },
 	{ 0x2600, 0x28ff, GS_ADA },
 	{ 0x2b00, 0x2fff, GS_BLACKWELL },
 };
@@ -616,11 +617,11 @@ static const struct gs_id_range gs_id_ranges[] = {
 
 /*
  * The row an unlisted card of each generation gets: the generation's traits and hidden-capability offsets, device 0 (not a
- * table row), TotalVFs 0 (read from the card), no laptop guards and no model name.
+ * table row), default hardware TotalVFs matching Go Infer() (16 Ampere, 1 Ada, 1 Blackwell), no laptop guards and no model name.
  */
 static const struct gs_device gs_generation_rows[] = {
-	[GS_AMPERE] = GS_HIDDEN_ROW(0, GS_AMPERE, "unlisted", "NVIDIA GPU", 0u, 0),
-	[GS_ADA] = GS_HIDDEN_ROW(0, GS_ADA, "unlisted", "NVIDIA GPU", 0u, 0),
+	[GS_AMPERE] = GS_HIDDEN_ROW(0, GS_AMPERE, "unlisted", "NVIDIA GPU", 16u, 0),
+	[GS_ADA] = GS_HIDDEN_ROW(0, GS_ADA, "unlisted", "NVIDIA GPU", 1u, 0),
 	[GS_BLACKWELL] = GS_BLACKWELL_ROW(0, "unlisted", "NVIDIA GPU", 0),
 };
 

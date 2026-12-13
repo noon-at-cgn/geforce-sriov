@@ -4,12 +4,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
+
+var symlinkTmpSeq atomic.Uint64
 
 const pluginCopySuffix = ".geforce-sriov"
 
@@ -243,6 +247,15 @@ func RestorePlugin(h sys.Host, driverVer string) error {
 func ensureSymlink(h sys.Host, linkPath, target string) (bool, error) {
 	if cur, err := h.Readlink(linkPath); err == nil && cur == target {
 		return false, nil
+	}
+	// Atomically swap existing symlinks via a temporary sibling + Rename so
+	// concurrent readers (dlopen / daemons) never hit a transient ENOENT window.
+	tmpLink := fmt.Sprintf("%s.gs-tmp-%d-%d", linkPath, os.Getpid(), symlinkTmpSeq.Add(1))
+	if err := h.Symlink(target, tmpLink); err == nil {
+		if rerr := h.Rename(tmpLink, linkPath); rerr == nil {
+			return true, nil
+		}
+		_ = h.Remove(tmpLink)
 	}
 	if _, err := h.Lstat(linkPath); err == nil {
 		if err := h.Remove(linkPath); err != nil {

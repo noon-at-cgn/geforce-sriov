@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: add UVM_APERTURE_SYS_NON_COHERENT handling to Ampere/Ada CE,
+# Turing/Ampere/Ada MMU PTE construction, and Ampere/Ada/discrete-Blackwell L2
+# invalidation in nvidia-uvm.ko.
+#
+# Type-2 BAR1 P2P uses UVM_APERTURE_SYS_NON_COHERENT when PCIe atomics are not
+# enabled on the peer BAR1 window. Without these branches, ce_aperture() falls
+# into PEERMEM with an invalid peer ID (causing Xid 31 FAULT_UNSUPPORTED_APERTURE),
+# make_pte_turing() drops aperture_bits to VIDEO_MEMORY, and
+# uvm_hal_ampere_host_l2_invalidate() rejects the aperture. Applies cleanly to
+# both R580 and R620 nvidia-uvm trees.
+--- a/nvidia-uvm/uvm_ampere_ce.c
++++ b/nvidia-uvm/uvm_ampere_ce.c
+@@ -64,11 +64,16 @@
+     BUILD_BUG_ON(HWCONST(C6B5, SET_SRC_PHYS_MODE, TARGET, COHERENT_SYSMEM) !=
+                  HWCONST(C6B5, SET_DST_PHYS_MODE, TARGET, COHERENT_SYSMEM));
++    BUILD_BUG_ON(HWCONST(C6B5, SET_SRC_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM) !=
++                 HWCONST(C6B5, SET_DST_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM));
+     BUILD_BUG_ON(HWCONST(C6B5, SET_SRC_PHYS_MODE, TARGET, PEERMEM) !=
+                  HWCONST(C6B5, SET_DST_PHYS_MODE, TARGET, PEERMEM));
+ 
+     if (aperture == UVM_APERTURE_SYS) {
+         return HWCONST(C6B5, SET_SRC_PHYS_MODE, TARGET, COHERENT_SYSMEM);
+     }
++    else if (aperture == UVM_APERTURE_SYS_NON_COHERENT) {
++        return HWCONST(C6B5, SET_SRC_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM);
++    }
+     else if (aperture == UVM_APERTURE_VID) {
+         return HWCONST(C6B5, SET_SRC_PHYS_MODE, TARGET, LOCAL_FB);
+     }
+--- a/nvidia-uvm/uvm_turing_mmu.c
++++ b/nvidia-uvm/uvm_turing_mmu.c
+@@ -47,4 +47,6 @@
+     if (aperture == UVM_APERTURE_SYS)
+         aperture_bits = NV_MMU_VER2_PTE_APERTURE_SYSTEM_COHERENT_MEMORY;
++    else if (aperture == UVM_APERTURE_SYS_NON_COHERENT)
++        aperture_bits = NV_MMU_VER2_PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY;
+     else if (aperture == UVM_APERTURE_VID)
+         aperture_bits = NV_MMU_VER2_PTE_APERTURE_VIDEO_MEMORY;
+@@ -76,11 +78,11 @@
+     // atomic disable 7:7
+-    if (prot == UVM_PROT_READ_WRITE_ATOMIC)
++    if (prot == UVM_PROT_READ_WRITE_ATOMIC && aperture != UVM_APERTURE_SYS_NON_COHERENT)
+         pte_bits |= HWCONST64(_MMU_VER2, PTE, ATOMIC_DISABLE, FALSE);
+     else
+         pte_bits |= HWCONST64(_MMU_VER2, PTE, ATOMIC_DISABLE, TRUE);
+ 
+     address >>= NV_MMU_VER2_PTE_ADDRESS_SHIFT;
+-    if (aperture == UVM_APERTURE_SYS) {
++    if (aperture == UVM_APERTURE_SYS || aperture == UVM_APERTURE_SYS_NON_COHERENT) {
+         // sys address 53:8
+         pte_bits |= HWVALUE64(_MMU_VER2, PTE, ADDRESS_SYS, address);
+     }
+--- a/nvidia-uvm/uvm_ampere_host.c
++++ b/nvidia-uvm/uvm_ampere_host.c
+@@ -467,7 +467,7 @@
+     uvm_gpu_t *gpu = uvm_push_get_gpu(push);
+     NvU32 aperture_value;
+ 
+-    if (aperture == UVM_APERTURE_SYS) {
++    if (aperture == UVM_APERTURE_SYS || aperture == UVM_APERTURE_SYS_NON_COHERENT) {
+         aperture_value = HWCONST(C56F, MEM_OP_D, OPERATION, L2_SYSMEM_INVALIDATE);
+     }
+     else if (uvm_aperture_is_peer(aperture)) {

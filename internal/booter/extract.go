@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -21,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
+	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
 
 // ChipFamily identifies which official booter firmware archive covers a GPU
@@ -177,6 +179,18 @@ func SourceFilenames(family ChipFamily) (booterLoadRel, gspRmBootRel string, err
 		nil
 }
 
+func defaultHost(h sys.Host) sys.Host {
+	if h == nil {
+		return sys.NewRealHost("", "")
+	}
+	return h
+}
+
+func isRealHost(h sys.Host) bool {
+	_, ok := h.(*sys.RealHost)
+	return ok
+}
+
 // Extract extracts and SHA-256-verifies the 3 booter firmware files for family
 // from sourcePath (either an extracted open-gpu-kernel-modules directory or a
 // .tar.xz / .txz / .tar.gz / .tgz / .tar archive) into outDir.
@@ -184,19 +198,31 @@ func SourceFilenames(family ChipFamily) (booterLoadRel, gspRmBootRel string, err
 // Verification is strictly fail-closed: no files are written to outDir unless
 // every derived file matches its pinned size and SHA-256 digest.
 func Extract(sourcePath, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
-	fi, err := os.Stat(sourcePath)
+	return ExtractWithHost(sys.NewRealHost("", ""), sourcePath, outDir, family)
+}
+
+// ExtractWithHost is the sys.Host-isolated equivalent of Extract.
+func ExtractWithHost(h sys.Host, sourcePath, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
+	h = defaultHost(h)
+	fi, err := h.Stat(sourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("stat booter source %q: %w", sourcePath, err)
 	}
 	if fi.IsDir() {
-		return ExtractFromDir(sourcePath, outDir, family)
+		return ExtractFromDirWithHost(h, sourcePath, outDir, family)
 	}
-	return ExtractFromArchive(sourcePath, outDir, family)
+	return ExtractFromArchiveWithHost(h, sourcePath, outDir, family)
 }
 
 // ExtractFromDir extracts and verifies the 3 booter firmware files for family
 // from an extracted open-gpu-kernel-modules source directory into outDir.
 func ExtractFromDir(sourceRoot, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
+	return ExtractFromDirWithHost(sys.NewRealHost("", ""), sourceRoot, outDir, family)
+}
+
+// ExtractFromDirWithHost is the sys.Host-isolated equivalent of ExtractFromDir.
+func ExtractFromDirWithHost(h sys.Host, sourceRoot, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
+	h = defaultHost(h)
 	booterRel, gspRel, err := SourceFilenames(family)
 	if err != nil {
 		return nil, err
@@ -204,21 +230,27 @@ func ExtractFromDir(sourceRoot, outDir string, family ChipFamily) ([]ExtractedAs
 	booterPath := filepath.Join(sourceRoot, filepath.FromSlash(booterRel))
 	gspPath := filepath.Join(sourceRoot, filepath.FromSlash(gspRel))
 
-	booterC, err := os.ReadFile(booterPath)
+	booterC, err := h.ReadFile(booterPath)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", booterPath, err)
 	}
-	gspC, err := os.ReadFile(gspPath)
+	gspC, err := h.ReadFile(gspPath)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", gspPath, err)
 	}
-	return extractAndWrite(booterC, gspC, outDir, family)
+	return extractAndWriteWithHost(h, booterC, gspC, outDir, family)
 }
 
 // ExtractFromArchive extracts and verifies the 3 booter firmware files for
 // family from a .tar.xz, .txz, .tar.gz, .tgz, or uncompressed .tar archive of
 // NVIDIA's MIT/GPL open kernel module source.
 func ExtractFromArchive(archivePath, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
+	return ExtractFromArchiveWithHost(sys.NewRealHost("", ""), archivePath, outDir, family)
+}
+
+// ExtractFromArchiveWithHost is the sys.Host-isolated equivalent of ExtractFromArchive.
+func ExtractFromArchiveWithHost(h sys.Host, archivePath, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
+	h = defaultHost(h)
 	booterRel, gspRel, err := SourceFilenames(family)
 	if err != nil {
 		return nil, err
@@ -228,18 +260,18 @@ func ExtractFromArchive(archivePath, outDir string, family ChipFamily) ([]Extrac
 	var files map[string][]byte
 	switch {
 	case strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".txz"):
-		files, err = readFilesFromTarXZ(archivePath, booterRel, gspRel)
+		files, err = readFilesFromTarXZWithHost(context.Background(), h, archivePath, booterRel, gspRel)
 	case strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz"):
-		files, err = readFilesFromTarGZ(archivePath, booterRel, gspRel)
+		files, err = readFilesFromTarGZWithHost(h, archivePath, booterRel, gspRel)
 	case strings.HasSuffix(lower, ".tar"):
-		files, err = readFilesFromTarFile(archivePath, booterRel, gspRel)
+		files, err = readFilesFromTarFileWithHost(h, archivePath, booterRel, gspRel)
 	default:
 		return nil, fmt.Errorf("unsupported archive format %q (expected .tar.xz, .txz, .tar.gz, .tgz, or .tar)", archivePath)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return extractAndWrite(files[booterRel], files[gspRel], outDir, family)
+	return extractAndWriteWithHost(h, files[booterRel], files[gspRel], outDir, family)
 }
 
 // ExtractFromSources parses the two MIT/GPL bindata C sources in memory,
@@ -276,7 +308,7 @@ func ExtractFromSources(booterLoadC, gspRmBootC []byte, family ChipFamily) (map[
 			if isRecompiled620Image(family, want.Name, imageSize) {
 				return nil, fmt.Errorf(
 					"%w: %s has recompiled IMAGE_PROD (%d B, bundle %d B, sha256=%s; expected %d B, sha256=%s); "+
-						"do not extract booter firmware from 620.70.04/620.70.06 — use pinned MIT/GPL %s (%s, tarball sha256 %s)",
+						"do not extract booter firmware from 620.70.04/620.70.06; use pinned MIT/GPL %s (%s, tarball sha256 %s)",
 					ErrRecompiled620Ucode,
 					want.Name, imageSize, len(got), gotSHA, want.Size, want.SHA256,
 					PinnedSourceVersion, PinnedTarballURL, PinnedTarballSHA256,
@@ -303,12 +335,13 @@ func isRecompiled620Image(family ChipFamily, assetName string, imageSize int) bo
 		(family == FamilyGA102 && imageSize == recompiled620GA102ImageSize)
 }
 
-func extractAndWrite(booterLoadC, gspRmBootC []byte, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
+func extractAndWriteWithHost(h sys.Host, booterLoadC, gspRmBootC []byte, outDir string, family ChipFamily) ([]ExtractedAsset, error) {
+	h = defaultHost(h)
 	blobs, err := ExtractFromSources(booterLoadC, gspRmBootC, family)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := h.MkdirAll(outDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create output dir %q: %w", outDir, err)
 	}
 	pinned, err := PinnedAssets(family)
@@ -319,7 +352,7 @@ func extractAndWrite(booterLoadC, gspRmBootC []byte, outDir string, family ChipF
 	for _, spec := range pinned {
 		data := blobs[spec.Name]
 		dst := filepath.Join(outDir, spec.Name)
-		if err := writeFileAtomic(dst, data, 0o644); err != nil {
+		if err := h.AtomicWriteFile(dst, data, 0o644); err != nil {
 			return nil, fmt.Errorf("write %s: %w", dst, err)
 		}
 		results = append(results, ExtractedAsset{
@@ -331,52 +364,28 @@ func extractAndWrite(booterLoadC, gspRmBootC []byte, outDir string, family ChipF
 	}
 	// Best-effort stage gsp_ga10x.bin alongside the 3 derived blobs when a valid
 	// host ELF64 image is already present; activate also auto-stages it on demand.
-	_, _ = EnsureGspImage(outDir, family)
+	nvidiaFwDir := h.RootPath(strings.TrimPrefix(NvidiaFirmwareDir, "/"))
+	_, _ = EnsureGspImageFromWithHost(h, outDir, nvidiaFwDir, "", family)
 	return results, nil
-}
-
-func writeFileAtomic(dst string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".booter-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 // VerifyInstalled checks that all 3 derived booter firmware files for family
 // exist in dir as regular files and match their pinned byte sizes and SHA-256
 // digests.
 func VerifyInstalled(dir string, family ChipFamily) error {
+	return VerifyInstalledWithHost(sys.NewRealHost("", ""), dir, family)
+}
+
+// VerifyInstalledWithHost is the sys.Host-isolated equivalent of VerifyInstalled.
+func VerifyInstalledWithHost(h sys.Host, dir string, family ChipFamily) error {
+	h = defaultHost(h)
 	pinned, err := PinnedAssets(family)
 	if err != nil {
 		return err
 	}
 	for _, spec := range pinned {
 		p := filepath.Join(dir, spec.Name)
-		if err := VerifyFile(p, spec.Size, spec.SHA256); err != nil {
+		if err := VerifyFileWithHost(h, p, spec.Size, spec.SHA256); err != nil {
 			return fmt.Errorf("verify %s: %w", spec.Name, err)
 		}
 	}
@@ -386,12 +395,23 @@ func VerifyInstalled(dir string, family ChipFamily) error {
 // VerifyGspGa10x checks that gsp_ga10x.bin at path matches the pinned 610.43.03
 // size and SHA-256 digest.
 func VerifyGspGa10x(filePath string) error {
-	return VerifyFile(filePath, PinnedGspGa10xSize, PinnedGspGa10xSHA256)
+	return VerifyGspGa10xWithHost(sys.NewRealHost("", ""), filePath)
+}
+
+// VerifyGspGa10xWithHost is the sys.Host-isolated equivalent of VerifyGspGa10x.
+func VerifyGspGa10xWithHost(h sys.Host, filePath string) error {
+	return VerifyFileWithHost(h, filePath, PinnedGspGa10xSize, PinnedGspGa10xSHA256)
 }
 
 // VerifyFile checks that filePath is a regular file with exact size and SHA-256.
 func VerifyFile(filePath string, wantSize int64, wantSHA256 string) error {
-	fi, err := os.Stat(filePath)
+	return VerifyFileWithHost(sys.NewRealHost("", ""), filePath, wantSize, wantSHA256)
+}
+
+// VerifyFileWithHost is the sys.Host-isolated equivalent of VerifyFile.
+func VerifyFileWithHost(h sys.Host, filePath string, wantSize int64, wantSHA256 string) error {
+	h = defaultHost(h)
+	fi, err := h.Stat(filePath)
 	if err != nil {
 		return err
 	}
@@ -401,16 +421,10 @@ func VerifyFile(filePath string, wantSize int64, wantSHA256 string) error {
 	if fi.Size() != wantSize {
 		return fmt.Errorf("%w: %s has size %d B, want %d B", ErrPinnedMismatch, filePath, fi.Size(), wantSize)
 	}
-	f, err := os.Open(filePath)
+	gotSHA, err := fileSHA256WithHost(h, filePath)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
-	}
-	gotSHA := hex.EncodeToString(h.Sum(nil))
 	if gotSHA != strings.ToLower(wantSHA256) {
 		return fmt.Errorf("%w: %s sha256=%s, want %s", ErrPinnedMismatch, filePath, gotSHA, wantSHA256)
 	}
@@ -419,22 +433,41 @@ func VerifyFile(filePath string, wantSize int64, wantSHA256 string) error {
 
 // Archive readers (pure Go stdlib for .tar and .tar.gz; streams via xz -dc for .tar.xz).
 
-func readFilesFromTarFile(archivePath string, targets ...string) (map[string][]byte, error) {
-	f, err := os.Open(archivePath)
+func readFilesFromTarFileWithHost(h sys.Host, archivePath string, targets ...string) (map[string][]byte, error) {
+	if isRealHost(h) {
+		f, err := os.Open(archivePath)
+		if err != nil {
+			return nil, fmt.Errorf("open tar %q: %w", archivePath, err)
+		}
+		defer f.Close()
+		return readFilesFromTar(f, targets...)
+	}
+	data, err := h.ReadFile(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("open tar %q: %w", archivePath, err)
 	}
-	defer f.Close()
-	return readFilesFromTar(f, targets...)
+	return readFilesFromTar(bytes.NewReader(data), targets...)
 }
 
-func readFilesFromTarGZ(archivePath string, targets ...string) (map[string][]byte, error) {
-	f, err := os.Open(archivePath)
+func readFilesFromTarGZWithHost(h sys.Host, archivePath string, targets ...string) (map[string][]byte, error) {
+	if isRealHost(h) {
+		f, err := os.Open(archivePath)
+		if err != nil {
+			return nil, fmt.Errorf("open tar.gz %q: %w", archivePath, err)
+		}
+		defer f.Close()
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return nil, fmt.Errorf("gzip reader %q: %w", archivePath, err)
+		}
+		defer gz.Close()
+		return readFilesFromTar(gz, targets...)
+	}
+	data, err := h.ReadFile(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("open tar.gz %q: %w", archivePath, err)
 	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("gzip reader %q: %w", archivePath, err)
 	}
@@ -442,15 +475,22 @@ func readFilesFromTarGZ(archivePath string, targets ...string) (map[string][]byt
 	return readFilesFromTar(gz, targets...)
 }
 
-func readFilesFromTarXZ(archivePath string, targets ...string) (map[string][]byte, error) {
-	if _, err := os.Stat(archivePath); err != nil {
+func readFilesFromTarXZWithHost(ctx context.Context, h sys.Host, archivePath string, targets ...string) (map[string][]byte, error) {
+	if _, err := h.Stat(archivePath); err != nil {
 		return nil, fmt.Errorf("stat tar.xz %q: %w", archivePath, err)
 	}
-	xzBin, err := exec.LookPath("xz")
+	xzBin, err := h.LookPath("xz")
 	if err != nil {
 		return nil, fmt.Errorf("decompress %q: xz binary not found in PATH: %w", archivePath, err)
 	}
-	cmd := exec.Command(xzBin, "-dc", "--", archivePath)
+	if !isRealHost(h) {
+		res, runErr := h.Run(ctx, xzBin, "-dc", "--", archivePath)
+		if runErr != nil || res.ExitCode != 0 {
+			return nil, fmt.Errorf("xz -dc %q failed: %v (%s)", archivePath, runErr, strings.TrimSpace(res.Stderr))
+		}
+		return readFilesFromTar(strings.NewReader(res.Stdout), targets...)
+	}
+	cmd := exec.CommandContext(ctx, xzBin, "-dc", "--", archivePath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()

@@ -459,9 +459,10 @@ func TestLibvirtXMLAttachDetachAndRollback(t *testing.T) {
 		if name != "virsh" {
 			return sys.ExecResult{ExitCode: 1}, nil
 		}
+		args = stripVirshConnect(t, args)
 		switch args[0] {
 		case "list":
-			return sys.ExecResult{Stdout: " Id   Name        State\n--------------------------\n -    dev-linux   shut off\n"}, nil
+			return sys.ExecResult{Stdout: "dev-linux\n"}, nil
 		case "dumpxml":
 			if args[1] == "dev-linux" {
 				return sys.ExecResult{Stdout: curXML}, nil
@@ -478,7 +479,7 @@ func TestLibvirtXMLAttachDetachAndRollback(t *testing.T) {
 			if failAttach {
 				return sys.ExecResult{ExitCode: 1, Stderr: "simulated virsh failure"}, nil
 			}
-			// Inject into curXML before </devices>.
+			// Insert into curXML before </devices>.
 			curXML = strings.Replace(curXML, "</devices>", capturedAttachXML+"\n  </devices>", 1)
 			return sys.ExecResult{}, nil
 		case "detach-device":
@@ -512,10 +513,10 @@ func TestLibvirtXMLAttachDetachAndRollback(t *testing.T) {
 			}
 			for i := 0; i < len(args); i++ {
 				if args[i] == "--set" && i+1 < len(args) {
-					payload := strings.Replace(args[i+1], "<vgpu ", "<geforce-sriov:vgpu xmlns:geforce-sriov='"+LibvirtMetadataURI+"' ", 1)
-					payload = strings.Replace(payload, "<vgpus>", "<geforce-sriov:vgpus xmlns:geforce-sriov='"+LibvirtMetadataURI+"'>", 1)
-					payload = strings.Replace(payload, "</vgpus>", "</geforce-sriov:vgpus>", 1)
-					curXML = strings.Replace(curXML, "</name>", "</name>\n  <metadata>"+payload+"</metadata>", 1)
+					xmlText := strings.Replace(args[i+1], "<vgpu ", "<geforce-sriov:vgpu xmlns:geforce-sriov='"+LibvirtMetadataURI+"' ", 1)
+					xmlText = strings.Replace(xmlText, "<vgpus>", "<geforce-sriov:vgpus xmlns:geforce-sriov='"+LibvirtMetadataURI+"'>", 1)
+					xmlText = strings.Replace(xmlText, "</vgpus>", "</geforce-sriov:vgpus>", 1)
+					curXML = strings.Replace(curXML, "</name>", "</name>\n  <metadata>"+xmlText+"</metadata>", 1)
 				}
 			}
 			return sys.ExecResult{}, nil
@@ -1177,7 +1178,7 @@ lvmthin: local-lvm
 	content rootdir,images
 
 nfs: nas-iso
-	server 10.0.0.10
+	server 192.0.2.10
 	content iso,snippets
 
 dir: disabled-iso
@@ -1714,4 +1715,226 @@ func removeConfKey(raw, key string) string {
 		out = append(out, l)
 	}
 	return strings.Join(out, "\n") + "\n"
+}
+
+func TestDefaultParamsCoverPF_RealSysfsFormat(t *testing.T) {
+	adaPF, _ := devices.ParsePF("0000:03:00.0")
+	bwPF, _ := devices.ParsePF("0000:04:00.0")
+	otherPF, _ := devices.ParsePF("0000:05:00.0")
+
+	realSysfs := "0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=linux_interrupt_optimization=1,override_bar1_size=1"
+
+	cases := []struct {
+		name string
+		raw  string
+		pf   devices.BDF
+		req  string
+		want bool
+	}{
+		{"real-sysfs-ada", realSysfs, adaPF, "override_bar1_size=1", true},
+		{"real-sysfs-bw", realSysfs, bwPF, "override_bar1_size=1", true},
+		{"real-sysfs-other-pf", realSysfs, otherPF, "override_bar1_size=1", false},
+		{"real-sysfs-missing-key", realSysfs, adaPF, "frame_rate_limiter=0", false},
+		{"legacy-colon-stanza", "0000:04:00.0:override_bar1_size=1", bwPF, "override_bar1_size=1", true},
+		{"global-fallback", "linux_interrupt_optimization=1,override_bar1_size=1", otherPF, "override_bar1_size=1", true},
+		{"no-prefix-substring-false-match", "0000:03:00.0=override_bar1_size=10", adaPF, "override_bar1_size=1", false},
+		{"empty-sysfs", "", adaPF, "override_bar1_size=1", false},
+	}
+	for _, tc := range cases {
+		if got := defaultParamsCoverPF(tc.raw, tc.pf, tc.req); got != tc.want {
+			t.Errorf("%s: defaultParamsCoverPF(%q, %s, %q) = %v, want %v", tc.name, tc.raw, tc.pf, tc.req, got, tc.want)
+		}
+	}
+}
+
+func TestVMCheck_DefaultVGPUParamsRealSysfsNoFalsePositive(t *testing.T) {
+	h := sys.NewFakeHost()
+	h.LookPaths["qm"] = "/usr/sbin/qm"
+	adaPF := mustBDF(t, "0000:03:00.0")
+	bwPF := mustBDF(t, "0000:04:00.0")
+	setupCardSysfs(h, adaPF.String(), "0x2783", []string{"0000:03:00.4"})
+	setupCardSysfs(h, bwPF.String(), "0x2d04", []string{"0000:04:00.2"})
+
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{adaPF, bwPF}
+	cfg.VFBAR1PerCard = map[devices.BDF]string{
+		adaPF: "4g",
+		bwPF:  "4g",
+	}
+
+	// Stopped Proxmox VM with current_vgpu_type=0 on Ada VF 0000:03:00.4.
+	h.AddFile("/sys/bus/pci/devices/0000:03:00.4/nvidia/current_vgpu_type", "0\n")
+	h.AddFile("/sys/module/nvidia_vgpu_vfio/parameters/default_vgpu_params",
+		"0000:03:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n")
+	h.AddFile("/etc/pve/qemu-server/201.conf", strings.Join([]string{
+		"name: lin-test",
+		"machine: q35",
+		"bios: ovmf",
+		"ostype: l26",
+		"hostpci0: 0000:03:00.4,pcie=1,mdev=nvidia-943",
+		"args: -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=65536",
+	}, "\n")+"\n")
+	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+		if name == "qm" && len(args) >= 1 {
+			switch args[0] {
+			case "list":
+				return sys.ExecResult{Stdout: "VMID NAME STATUS\n201 lin-test stopped\n"}, nil
+			case "status":
+				return sys.ExecResult{Stdout: "status: stopped\n"}, nil
+			}
+		}
+		return sys.ExecResult{ExitCode: 1}, nil
+	}
+
+	var out, errBuf bytes.Buffer
+	rc := RunCommand(context.Background(), h, cfg, []string{"check", "201"}, &out, &errBuf)
+	if rc != ExitOK {
+		t.Fatalf("vm check rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	if strings.Contains(out.String(), "default_vgpu_params is missing") {
+		t.Fatalf("vm check emitted false-positive default_vgpu_params warning:\n%s", out.String())
+	}
+
+	// Negative control: when override_bar1_size=1 is genuinely absent from default_vgpu_params, warn!
+	h.AddFile("/sys/module/nvidia_vgpu_vfio/parameters/default_vgpu_params",
+		"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\n")
+	out.Reset()
+	errBuf.Reset()
+	rc = RunCommand(context.Background(), h, cfg, []string{"check", "201"}, &out, &errBuf)
+	if rc != ExitOK {
+		t.Fatalf("vm check negative control rc=%d err=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "default_vgpu_params is missing configured override_bar1_size=1") {
+		t.Fatalf("vm check should warn when override_bar1_size=1 is absent:\n%s", out.String())
+	}
+}
+
+func TestVMList_SkipsProxmoxTemplates(t *testing.T) {
+	h := sys.NewFakeHost()
+	h.LookPaths["qm"] = "/usr/sbin/qm"
+	adaPF := mustBDF(t, "0000:03:00.0")
+	setupCardSysfs(h, adaPF.String(), "0x2783", []string{"0000:03:00.4"})
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{adaPF}
+
+	h.AddFile("/etc/pve/qemu-server/201.conf", "name: guest-ready\nostype: l26\nmachine: q35\nbios: ovmf\n")
+	h.AddFile("/etc/pve/qemu-server/230.conf", "name: win11-tpl\nostype: win11\ntemplate: 1\n")
+	h.AddFile("/etc/pve/qemu-server/232.conf", "name: debian12-tpl\nostype: l26\ntemplate: 1\n")
+
+	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+		if name == "qm" && len(args) >= 1 && args[0] == "list" {
+			return sys.ExecResult{Stdout: "VMID NAME STATUS\n201 guest-ready stopped\n230 win11-tpl stopped\n232 debian12-tpl stopped\n"}, nil
+		}
+		return sys.ExecResult{ExitCode: 1}, nil
+	}
+
+	var out, errBuf bytes.Buffer
+	rc := RunCommand(context.Background(), h, cfg, []string{"list"}, &out, &errBuf)
+	if rc != ExitOK {
+		t.Fatalf("vm list rc=%d err=%s", rc, errBuf.String())
+	}
+	body := out.String()
+	if !strings.Contains(body, "201 (guest-ready)") {
+		t.Errorf("vm list missing attach-ready VM 201:\n%s", body)
+	}
+	for _, tpl := range []string{"230", "win11-tpl", "232", "debian12-tpl"} {
+		if strings.Contains(body, tpl) {
+			t.Errorf("vm list must not present Proxmox template %q as attach-ready:\n%s", tpl, body)
+		}
+	}
+}
+
+func TestAuditFix2_VM_FractionalP2PMIGAndSingleGPU_AndSELinuxISO(t *testing.T) {
+	ctx := context.Background()
+	adaPF := mustBDF(t, "0000:03:00.0")
+	bwPF := mustBDF(t, "0000:04:00.0")
+	bwVF := mustBDF(t, "0000:04:00.2")
+
+	t.Run("prepare_libvirt_omits_fractional_p2p_on_mig_and_single_gpu", func(t *testing.T) {
+		h := sys.NewFakeHost()
+		h.LookPaths["virsh"] = "/usr/bin/virsh"
+		setupCardSysfs(h, adaPF.String(), "0x2783", []string{"0000:03:00.4"})
+		setupCardSysfs(h, bwPF.String(), "0x2d04", []string{bwVF.String()})
+		h.AddFile("/sys/bus/pci/devices/"+bwVF.String()+"/nvidia/current_vgpu_type", "0\n")
+		h.AddFile("/sys/bus/pci/devices/"+bwVF.String()+"/nvidia/vgpu_params", "\n")
+		h.AddFile("/sys/bus/pci/devices/"+bwVF.String()+"/mdev_supported_types/nvidia-1600/name", "NVIDIA RTX PRO 6000 Blackwell DC-1-4Q\n")
+		h.AddFile("/sys/bus/pci/devices/"+bwVF.String()+"/mdev_supported_types/nvidia-1521/name", "NVIDIA RTX PRO 6000 Blackwell DC-4Q\n")
+
+		// Record a MIG type (1600) and a non-MIG type (1521) in /etc/libvirt/qemu/<domain>.xml.
+		xmlMIG := fmt.Sprintf(`<domain type='kvm'><name>mig-vm</name><metadata><geforce-sriov:vgpu xmlns:geforce-sriov='%s' vf='0000:04:00.2' type='1600'/></metadata></domain>`, LibvirtMetadataURI)
+		xmlNonMIG := fmt.Sprintf(`<domain type='kvm'><name>frac-vm</name><metadata><geforce-sriov:vgpu xmlns:geforce-sriov='%s' vf='0000:04:00.2' type='1521'/></metadata></domain>`, LibvirtMetadataURI)
+		h.AddFile("/etc/libvirt/qemu/mig-vm.xml", xmlMIG)
+		h.AddFile("/etc/libvirt/qemu/frac-vm.xml", xmlNonMIG)
+
+		cfg2 := config.Default()
+		cfg2.BDFs = []devices.BDF{adaPF, bwPF}
+		var out, errBuf bytes.Buffer
+		if rc := RunCommand(ctx, h, cfg2, []string{"prepare-libvirt", "mig-vm"}, &out, &errBuf); rc != ExitOK {
+			t.Fatalf("prepare-libvirt mig-vm rc=%d err=%s", rc, errBuf.String())
+		}
+		migParams := ReadVFParams(h, bwVF)
+		if strings.Contains(migParams, "enable_p2p_on_fractional_profile") {
+			t.Fatalf("MIG VF must omit enable_p2p_on_fractional_profile, got %q", migParams)
+		}
+
+		// Non-MIG type (1521) on 2-GPU host -> must INCLUDE enable_p2p_on_fractional_profile=1.
+		out.Reset()
+		errBuf.Reset()
+		if rc := RunCommand(ctx, h, cfg2, []string{"prepare-libvirt", "frac-vm"}, &out, &errBuf); rc != ExitOK {
+			t.Fatalf("prepare-libvirt frac-vm rc=%d err=%s", rc, errBuf.String())
+		}
+		nonMIGParams := ReadVFParams(h, bwVF)
+		if !strings.Contains(nonMIGParams, "enable_p2p_on_fractional_profile=1") {
+			t.Fatalf("2-GPU non-MIG VF missing enable_p2p_on_fractional_profile=1, got %q", nonMIGParams)
+		}
+
+		// Non-MIG type (1521) on 1-GPU host -> must OMIT enable_p2p_on_fractional_profile=1.
+		cfg1 := config.Default()
+		cfg1.BDFs = []devices.BDF{bwPF}
+		h.AddFile("/sys/bus/pci/devices/"+bwVF.String()+"/nvidia/vgpu_params", "\n")
+		out.Reset()
+		errBuf.Reset()
+		if rc := RunCommand(ctx, h, cfg1, []string{"prepare-libvirt", "frac-vm"}, &out, &errBuf); rc != ExitOK {
+			t.Fatalf("prepare-libvirt 1-GPU rc=%d err=%s", rc, errBuf.String())
+		}
+		singleParams := ReadVFParams(h, bwVF)
+		if strings.Contains(singleParams, "enable_p2p_on_fractional_profile") {
+			t.Fatalf("1-GPU host must omit enable_p2p_on_fractional_profile, got %q", singleParams)
+		}
+	})
+
+	t.Run("labelISOForSELinux_permissive_escaped_and_no_masked_restorecon", func(t *testing.T) {
+		h := sys.NewFakeHost()
+		h.AddFile("/sys/fs/selinux/enforce", "0\n") // Permissive mode is active SELinux
+		h.LookPaths["semanage"] = "/usr/sbin/semanage"
+		h.LookPaths["restorecon"] = "/usr/sbin/restorecon"
+		h.LookPaths["chcon"] = "/usr/bin/chcon"
+
+		var calls [][]string
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			calls = append(calls, append([]string{name}, args...))
+			if name == "semanage" {
+				return sys.ExecResult{ExitCode: 1}, nil
+			}
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+
+		labelISOForSELinux(ctx, h, "/var/lib/geforce-sriov/guest-tools.iso")
+		sawEscaped, sawRestorecon, sawChcon := false, false, false
+		for _, c := range calls {
+			if c[0] == "semanage" && len(c) >= 6 && c[5] == `/var/lib/geforce-sriov/guest-tools\.iso` {
+				sawEscaped = true
+			}
+			if c[0] == "restorecon" {
+				sawRestorecon = true
+			}
+			if c[0] == "chcon" {
+				sawChcon = true
+			}
+		}
+		if !sawEscaped || sawRestorecon || !sawChcon {
+			t.Fatalf("labelISOForSELinux failed (escaped=%v restorecon=%v chcon=%v); calls=%v",
+				sawEscaped, sawRestorecon, sawChcon, calls)
+		}
+	})
 }

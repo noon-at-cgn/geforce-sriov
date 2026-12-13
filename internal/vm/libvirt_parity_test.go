@@ -148,6 +148,15 @@ func TestParseProxmoxConfig_ParityFields(t *testing.T) {
 	}
 }
 
+func stripVirshConnect(t *testing.T, args []string) []string {
+	t.Helper()
+	if len(args) >= 2 && args[0] == "-c" && args[1] == "qemu:///system" {
+		return args[2:]
+	}
+	t.Fatalf("expected virsh to pass -c qemu:///system, got args %v", args)
+	return args
+}
+
 func TestLibvirtAttachISO_UpdateVsInsertAndQ35SATAAndI440FX(t *testing.T) {
 	ctx := context.Background()
 
@@ -156,12 +165,18 @@ func TestLibvirtAttachISO_UpdateVsInsertAndQ35SATAAndI440FX(t *testing.T) {
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 		var gotArgs []string
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			if name == "virsh" && args[0] == "dumpxml" {
-				return sys.ExecResult{Stdout: `<domain type='kvm'><name>vm1</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices><disk type='file' device='cdrom'><target dev='sda' bus='sata'/></disk></devices></domain>`}, nil
-			}
-			if name == "virsh" && args[0] == "change-media" {
-				gotArgs = append([]string(nil), args...)
-				return sys.ExecResult{}, nil
+			if name == "virsh" {
+				sub := stripVirshConnect(t, args)
+				if sub[0] == "dumpxml" {
+					return sys.ExecResult{Stdout: `<domain type='kvm'><name>vm1</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices><disk type='file' device='cdrom'><target dev='sda' bus='sata'/></disk></devices></domain>`}, nil
+				}
+				if sub[0] == "domstate" {
+					return sys.ExecResult{Stdout: "shut off\n"}, nil
+				}
+				if sub[0] == "change-media" {
+					gotArgs = append([]string(nil), sub...)
+					return sys.ExecResult{}, nil
+				}
 			}
 			return sys.ExecResult{}, nil
 		}
@@ -180,12 +195,18 @@ func TestLibvirtAttachISO_UpdateVsInsertAndQ35SATAAndI440FX(t *testing.T) {
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 		var gotArgs []string
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			if name == "virsh" && args[0] == "dumpxml" {
-				return sys.ExecResult{Stdout: `<domain type='kvm'><name>vm1</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices><disk type='file' device='cdrom'><source file='/old/geforce-sriov-guest-tools.iso'/><target dev='sdb' bus='sata'/></disk></devices></domain>`}, nil
-			}
-			if name == "virsh" && args[0] == "change-media" {
-				gotArgs = append([]string(nil), args...)
-				return sys.ExecResult{}, nil
+			if name == "virsh" {
+				sub := stripVirshConnect(t, args)
+				if sub[0] == "dumpxml" {
+					return sys.ExecResult{Stdout: `<domain type='kvm'><name>vm1</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices><disk type='file' device='cdrom'><source file='/old/geforce-sriov-guest-tools.iso'/><target dev='sdb' bus='sata'/></disk></devices></domain>`}, nil
+				}
+				if sub[0] == "domstate" {
+					return sys.ExecResult{Stdout: "shut off\n"}, nil
+				}
+				if sub[0] == "change-media" {
+					gotArgs = append([]string(nil), sub...)
+					return sys.ExecResult{}, nil
+				}
 			}
 			return sys.ExecResult{}, nil
 		}
@@ -204,12 +225,18 @@ func TestLibvirtAttachISO_UpdateVsInsertAndQ35SATAAndI440FX(t *testing.T) {
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 		var gotArgs []string
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			if name == "virsh" && args[0] == "dumpxml" {
-				return sys.ExecResult{Stdout: `<domain type='kvm'><name>q35vm</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices><disk type='file' device='disk'><target dev='sda' bus='sata'/></disk><disk type='file' device='disk'><target dev='sdb' bus='sata'/></disk></devices></domain>`}, nil
-			}
-			if name == "virsh" && args[0] == "attach-disk" {
-				gotArgs = append([]string(nil), args...)
-				return sys.ExecResult{}, nil
+			if name == "virsh" {
+				sub := stripVirshConnect(t, args)
+				if sub[0] == "dumpxml" {
+					return sys.ExecResult{Stdout: `<domain type='kvm'><name>q35vm</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices><disk type='file' device='disk'><target dev='sda' bus='sata'/></disk><disk type='file' device='disk'><target dev='sdb' bus='sata'/></disk></devices></domain>`}, nil
+				}
+				if sub[0] == "domstate" {
+					return sys.ExecResult{Stdout: "shut off\n"}, nil
+				}
+				if sub[0] == "attach-disk" {
+					gotArgs = append([]string(nil), sub...)
+					return sys.ExecResult{}, nil
+				}
 			}
 			return sys.ExecResult{}, nil
 		}
@@ -228,15 +255,21 @@ func TestLibvirtAttachISO_UpdateVsInsertAndQ35SATAAndI440FX(t *testing.T) {
 		h := sys.NewFakeHost()
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			if name == "virsh" && args[0] == "dumpxml" {
-				return sys.ExecResult{Stdout: `<domain type='kvm'><name>q35full</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices>` +
-					`<disk type='file' device='disk'><target dev='sda' bus='sata'/></disk>` +
-					`<disk type='file' device='disk'><target dev='sdb' bus='sata'/></disk>` +
-					`<disk type='file' device='disk'><target dev='sdc' bus='sata'/></disk>` +
-					`<disk type='file' device='disk'><target dev='sdd' bus='sata'/></disk>` +
-					`<disk type='file' device='disk'><target dev='sde' bus='sata'/></disk>` +
-					`<disk type='file' device='disk'><target dev='sdf' bus='sata'/></disk>` +
-					`</devices></domain>`}, nil
+			if name == "virsh" {
+				sub := stripVirshConnect(t, args)
+				if sub[0] == "dumpxml" {
+					return sys.ExecResult{Stdout: `<domain type='kvm'><name>q35full</name><os><type machine='pc-q35-9.0'>hvm</type></os><devices>` +
+						`<disk type='file' device='disk'><target dev='sda' bus='sata'/></disk>` +
+						`<disk type='file' device='disk'><target dev='sdb' bus='sata'/></disk>` +
+						`<disk type='file' device='disk'><target dev='sdc' bus='sata'/></disk>` +
+						`<disk type='file' device='disk'><target dev='sdd' bus='sata'/></disk>` +
+						`<disk type='file' device='disk'><target dev='sde' bus='sata'/></disk>` +
+						`<disk type='file' device='disk'><target dev='sdf' bus='sata'/></disk>` +
+						`</devices></domain>`}, nil
+				}
+				if sub[0] == "domstate" {
+					return sys.ExecResult{Stdout: "shut off\n"}, nil
+				}
 			}
 			return sys.ExecResult{}, nil
 		}
@@ -251,12 +284,18 @@ func TestLibvirtAttachISO_UpdateVsInsertAndQ35SATAAndI440FX(t *testing.T) {
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 		var gotArgs []string
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			if name == "virsh" && args[0] == "dumpxml" {
-				return sys.ExecResult{Stdout: `<domain type='kvm'><name>pcvm</name><os><type machine='pc-i440fx-8.2'>hvm</type></os><devices><disk type='file' device='cdrom'><source file='/isos/win.iso'/><target dev='hdc' bus='ide'/></disk></devices></domain>`}, nil
-			}
-			if name == "virsh" && args[0] == "attach-disk" {
-				gotArgs = append([]string(nil), args...)
-				return sys.ExecResult{}, nil
+			if name == "virsh" {
+				sub := stripVirshConnect(t, args)
+				if sub[0] == "dumpxml" {
+					return sys.ExecResult{Stdout: `<domain type='kvm'><name>pcvm</name><os><type machine='pc-i440fx-8.2'>hvm</type></os><devices><disk type='file' device='cdrom'><source file='/isos/win.iso'/><target dev='hdc' bus='ide'/></disk></devices></domain>`}, nil
+				}
+				if sub[0] == "domstate" {
+					return sys.ExecResult{Stdout: "shut off\n"}, nil
+				}
+				if sub[0] == "attach-disk" {
+					gotArgs = append([]string(nil), sub...)
+					return sys.ExecResult{}, nil
+				}
 			}
 			return sys.ExecResult{}, nil
 		}
@@ -303,9 +342,10 @@ func TestLibvirtAttachVF_AutoISOMetadataLocaltimeAndDetachEjectISO(t *testing.T)
 		if name != "virsh" {
 			return sys.ExecResult{ExitCode: 1}, nil
 		}
+		args = stripVirshConnect(t, args)
 		switch args[0] {
 		case "list":
-			return sys.ExecResult{Stdout: " Id   Name       State\n-------------------------\n -    win11-kv   shut off\n"}, nil
+			return sys.ExecResult{Stdout: "win11-kv\n"}, nil
 		case "domstate":
 			return sys.ExecResult{Stdout: "shut off\n"}, nil
 		case "dumpxml":
@@ -344,15 +384,15 @@ func TestLibvirtAttachVF_AutoISOMetadataLocaltimeAndDetachEjectISO(t *testing.T)
 			}
 			for i := 0; i < len(args); i++ {
 				if args[i] == "--set" && i+1 < len(args) {
-					payload := args[i+1]
-					payload = strings.Replace(payload, "<vgpus>", "<geforce-sriov:vgpus xmlns:geforce-sriov='"+LibvirtMetadataURI+"'>", 1)
-					payload = strings.Replace(payload, "</vgpus>", "</geforce-sriov:vgpus>", 1)
-					if !strings.Contains(payload, "geforce-sriov:vgpus") {
-						payload = strings.Replace(payload, "<vgpu ", "<geforce-sriov:vgpu xmlns:geforce-sriov='"+LibvirtMetadataURI+"' ", 1)
+					xmlText := args[i+1]
+					xmlText = strings.Replace(xmlText, "<vgpus>", "<geforce-sriov:vgpus xmlns:geforce-sriov='"+LibvirtMetadataURI+"'>", 1)
+					xmlText = strings.Replace(xmlText, "</vgpus>", "</geforce-sriov:vgpus>", 1)
+					if !strings.Contains(xmlText, "geforce-sriov:vgpus") {
+						xmlText = strings.Replace(xmlText, "<vgpu ", "<geforce-sriov:vgpu xmlns:geforce-sriov='"+LibvirtMetadataURI+"' ", 1)
 					} else {
-						payload = strings.ReplaceAll(payload, "<vgpu ", "<geforce-sriov:vgpu ")
+						xmlText = strings.ReplaceAll(xmlText, "<vgpu ", "<geforce-sriov:vgpu ")
 					}
-					curXML = strings.Replace(curXML, "</name>", "</name>\n  <metadata>"+payload+"</metadata>", 1)
+					curXML = strings.Replace(curXML, "</name>", "</name>\n  <metadata>"+xmlText+"</metadata>", 1)
 				}
 			}
 			return sys.ExecResult{}, nil
@@ -582,9 +622,10 @@ func TestVMCheck_ExpandedChecks(t *testing.T) {
 
 	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 		if name == "virsh" {
+			args = stripVirshConnect(t, args)
 			switch args[0] {
 			case "list":
-				return sys.ExecResult{Stdout: " Id Name State\n - win-check shut off\n"}, nil
+				return sys.ExecResult{Stdout: "win-check\n"}, nil
 			case "dumpxml":
 				return sys.ExecResult{Stdout: domXML}, nil
 			case "domstate":
@@ -633,12 +674,16 @@ func TestLibvirtGuestAgent_ExecPollBase64AndTimeout(t *testing.T) {
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 		pollCount := 0
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			if name != "virsh" || len(args) < 3 || args[0] != "qemu-agent-command" || args[1] != "win11" {
+			if name != "virsh" {
+				return sys.ExecResult{ExitCode: 1, Stderr: "bad cmd"}, nil
+			}
+			sub := stripVirshConnect(t, args)
+			if len(sub) < 5 || sub[0] != "qemu-agent-command" || sub[1] != "win11" || sub[2] != "--timeout" {
 				return sys.ExecResult{ExitCode: 1, Stderr: "bad args"}, nil
 			}
 			var req map[string]any
-			if err := json.Unmarshal([]byte(args[2]), &req); err != nil {
-				t.Fatalf("invalid JSON sent to virsh qemu-agent-command: %v (%s)", err, args[2])
+			if err := json.Unmarshal([]byte(sub[4]), &req); err != nil {
+				t.Fatalf("invalid JSON sent to virsh qemu-agent-command: %v (%s)", err, sub[4])
 			}
 			switch req["execute"] {
 			case "guest-exec":
@@ -672,8 +717,9 @@ func TestLibvirtGuestAgent_ExecPollBase64AndTimeout(t *testing.T) {
 		h := sys.NewFakeHost()
 		h.LookPaths["virsh"] = "/usr/bin/virsh"
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			sub := stripVirshConnect(t, args)
 			var req map[string]any
-			_ = json.Unmarshal([]byte(args[2]), &req)
+			_ = json.Unmarshal([]byte(sub[len(sub)-1]), &req)
 			if req["execute"] == "guest-exec" {
 				return sys.ExecResult{Stdout: `{"return":{"pid":99}}`}, nil
 			}
@@ -683,6 +729,61 @@ func TestLibvirtGuestAgent_ExecPollBase64AndTimeout(t *testing.T) {
 		_, err := agent.Exec(ctx, "stuck-vm", 500*time.Millisecond, "/bin/sh", "-c", "sleep 60")
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+	})
+}
+
+func TestParseLibvirtDomainXML_LocaltimeWindowsInference(t *testing.T) {
+	t.Run("localtime-without-hyperv-or-osinfo-infers-windows", func(t *testing.T) {
+		raw := `<domain type='kvm'>
+  <name>win-no-hyperv</name>
+  <os firmware='efi'><type machine='pc-q35-9.0'>hvm</type></os>
+  <clock offset='localtime'/>
+  <devices></devices>
+</domain>`
+		d, err := ParseLibvirtDomainXML("win-no-hyperv", raw)
+		if err != nil {
+			t.Fatalf("ParseLibvirtDomainXML: %v", err)
+		}
+		if !d.IsWindows || d.OSType != "windows" {
+			t.Fatalf("expected <clock offset='localtime'/> without Linux metadata to infer IsWindows=true, got isWindows=%v osType=%q", d.IsWindows, d.OSType)
+		}
+	})
+
+	t.Run("localtime-with-linux-osinfo-stays-non-windows", func(t *testing.T) {
+		raw := `<domain type='kvm'>
+  <name>arch-vm</name>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://archlinux.org/archlinux/rolling"/>
+    </libosinfo:libosinfo>
+  </metadata>
+  <os firmware='efi'><type machine='pc-q35-9.0'>hvm</type></os>
+  <clock offset='localtime'/>
+  <devices></devices>
+</domain>`
+		d, err := ParseLibvirtDomainXML("arch-vm", raw)
+		if err != nil {
+			t.Fatalf("ParseLibvirtDomainXML: %v", err)
+		}
+		if d.IsWindows {
+			t.Fatalf("expected Linux libosinfo metadata to prevent Windows localtime inference, got isWindows=%v osType=%q", d.IsWindows, d.OSType)
+		}
+	})
+
+	t.Run("utc-without-hyperv-stays-non-windows", func(t *testing.T) {
+		raw := `<domain type='kvm'>
+  <name>generic-utc</name>
+  <os firmware='efi'><type machine='pc-q35-9.0'>hvm</type></os>
+  <clock offset='utc'/>
+  <devices></devices>
+</domain>`
+		d, err := ParseLibvirtDomainXML("generic-utc", raw)
+		if err != nil {
+			t.Fatalf("ParseLibvirtDomainXML: %v", err)
+		}
+		if d.IsWindows {
+			t.Fatalf("expected <clock offset='utc'/> without hyperv/windows metadata to stay non-Windows")
 		}
 	})
 }

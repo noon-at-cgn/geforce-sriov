@@ -42,7 +42,7 @@ printf '#!/bin/sh\ncat "%s/ldconfig.out" 2>/dev/null\n' "$t" >"$t/bin/ldconfig"
 chmod +x "$t/bin/systemctl" "$t/bin/ldconfig"
 export PATH=$t/bin:$PATH GS_STATE_DIR=$t/state GS_GRIDD=$t/gridd GS_DRIVER_VERSION=999.1 GS_XMODDIRS=$t/xnone:$t/xnone2
 # /bin/sh by path, as in test-linux-driver-file.sh: the stub mv below must replace mv, which a shell with a built-in mv
-# (an agent's in-process `sh`) would never look up in PATH, so a bare `sh` could skip the failure this test injects.
+# (an agent's in-process `sh`) would never look up in PATH, so a bare `sh` could skip the failure this test simulates.
 run() { /bin/sh "$t/tools/linux/driver-files.sh" "$@"; }
 # ldconf <entry>...: the fixture lists libcrypto.so.3 and each "<soname> <abi> <dir>" entry
 ldconf() {
@@ -127,9 +127,9 @@ rm -f "$t/mv-hit"
 msg=$(GS_FAIL_MV=$t/lib32/libcuda.so.999.1 GS_FAIL_HIT=$t/mv-hit run apply 2>&1)
 rc=$?
 rm -f "$t/bin/mv"
-# The injection itself: a run that never reached the stub tests nothing, and says so rather than blaming the tool.
-if [ -e "$t/mv-hit" ]; then ok "the failure injection reached the stub mv"
-else bad "the failure injection reached the stub mv (it was bypassed: mv resolved to $(command -v mv))"; fi
+# The fault simulation itself: a run that never reached the stub tests nothing, and says so rather than blaming the tool.
+if [ -e "$t/mv-hit" ]; then ok "the failure simulation reached the stub mv"
+else bad "the failure simulation reached the stub mv (it was skipped: mv resolved to $(command -v mv))"; fi
 case $msg in *"were put back, so nothing was changed"*) m=1 ;; *) m=0 ;; esac
 if [ "$rc" = 1 ] && [ "$m" = 1 ] && [ "$(sum "$t/gridd")" = "$og" ] && [ "$(sum "$t/lib64/libcuda.so.999.1")" = "$oc" ] &&
 	[ "$(cat "$t/lib32/libcuda.so.999.1")" = cuda32 ]; then ok "a failed replace puts back every file the run replaced and exits 1"

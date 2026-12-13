@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -239,7 +240,6 @@ func locateGrCapsInternal(img []byte) (*grCapsSite, error) {
 	hits, at := findAllMaskedBytes(img, grCapsOriginSig, grCapsOriginMask, 6)
 	vec := hits == 0
 	var (
-		vload  [8]byte
 		vstore [7]byte
 		vclear [7]byte
 		lhits  int
@@ -247,32 +247,124 @@ func locateGrCapsInternal(img []byte) (*grCapsSite, error) {
 	)
 	if vec {
 		for _, shape := range grCapsVecShapes {
-			vload, vstore, vclear = vecShapeBytes(shape)
-			lhits, lat = findAllBytes(img, vload[:], 6)
-			if lhits > 0 {
+			candLoad, candStore, candClear := vecShapeBytes(shape)
+			candLHits, candLAt := findAllBytes(img, candLoad[:], 6)
+			if candLHits == 0 {
+				continue
+			}
+			if candLHits == 1 {
+				// Check already-patched vector form: jmp rel32; nop (66 90) near load reaching vstore trampoline.
+				for i := candLAt[0]; i+7 <= imgLen && i < candLAt[0]+grCapsVecWindow; i++ {
+					if img[i] == 0xe9 && img[i+5] == 0x66 && img[i+6] == 0x90 {
+						rel := int32(le.Uint32(img[i+1 : i+5]))
+						t := int64(i) + 5 + int64(rel)
+						if t >= 0 && uint64(t)+uint64(len(candStore)) <= imgLen && bytes.Equal(img[t:uint64(t)+uint64(len(candStore))], candStore[:]) {
+							cur := append([]byte(nil), img[i:i+7]...)
+							return &grCapsSite{
+								patched:  true,
+								site:     i,
+								width:    7,
+								oldBytes: cur,
+								newBytes: append([]byte(nil), cur...),
+							}, nil
+						}
+					}
+				}
+			}
+			candHits, candAt := findAllBytes(img, candStore[:], 6)
+			if candHits > 0 {
+				vstore, vclear = candStore, candClear
+				lhits, lat = candLHits, candLAt
+				hits, at = candHits, candAt
 				break
 			}
 		}
-		if lhits > 0 {
-			hits, at = findAllBytes(img, vstore[:], 6)
-		}
-		if lhits == 1 {
-			// Check already-patched vector form: jmp rel32; nop (66 90) near load reaching vstore trampoline.
-			for i := lat[0]; i+7 <= imgLen && i < lat[0]+grCapsVecWindow; i++ {
-				if img[i] == 0xe9 && img[i+5] == 0x66 && img[i+6] == 0x90 {
-					rel := int32(le.Uint32(img[i+1 : i+5]))
-					t := int64(i) + 5 + int64(rel)
-					if t >= 0 && uint64(t)+uint64(len(vstore)) <= imgLen && bytes.Equal(img[t:uint64(t)+uint64(len(vstore))], vstore[:]) {
-						cur := append([]byte(nil), img[i:i+7]...)
-						return &grCapsSite{
-							patched:  true,
-							site:     i,
-							width:    7,
-							oldBytes: cur,
-							newBytes: append([]byte(nil), cur...),
-						}, nil
+		if hits == 0 {
+			// Dynamic fallback for future R620+ minors where vgpu_device struct
+			// offsets shift: match movdqu disp1(%rdi),%xmm0 (disp1 in [0x400,0x4000])
+			// followed within grCapsVecWindow by movups %xmm0,disp2(%rdi) (disp2 in
+			// [0x8000,0x40000]) or an already-patched jmp rel32; 66 90 trampoline.
+			type dynHit struct {
+				loadOff  uint64
+				storeOff uint64
+				shape    grCapsVecShape
+				patched  bool
+			}
+			var dynHits []dynHit
+			loadPrefix := []byte{0xf3, 0x0f, 0x6f, 0x87}
+			_, candLoads := findAllBytes(img, loadPrefix, 4096)
+			for _, lo := range candLoads {
+				if lo+8 > imgLen {
+					continue
+				}
+				disp1 := le.Uint32(img[lo+4 : lo+8])
+				if disp1 < 0x400 || disp1 > 0x4000 {
+					continue
+				}
+				winEnd := lo + grCapsVecWindow
+				if winEnd > imgLen {
+					winEnd = imgLen
+				}
+				for i := lo + 8; i+7 <= winEnd; i++ {
+					if img[i] == 0x0f && img[i+1] == 0x11 && img[i+2] == 0x87 {
+						disp2 := le.Uint32(img[i+3 : i+7])
+						if disp2 >= 0x8000 && disp2 <= 0x40000 {
+							dynHits = append(dynHits, dynHit{
+								loadOff:  lo,
+								storeOff: i,
+								shape:    grCapsVecShape{load: disp1, store: disp2},
+							})
+							break
+						}
+					}
+					if img[i] == 0xe9 && img[i+5] == 0x66 && img[i+6] == 0x90 {
+						rel := int32(le.Uint32(img[i+1 : i+5]))
+						t := int64(i) + 5 + int64(rel)
+						if t >= 0 && uint64(t)+grCapsVecTrampLen <= imgLen {
+							tr := img[t : uint64(t)+grCapsVecTrampLen]
+							if tr[0] == 0x0f && tr[1] == 0x11 && tr[2] == 0x87 &&
+								tr[7] == 0x80 && tr[8] == 0xa7 && tr[13] == 0xfb && tr[14] == 0xe9 {
+								disp2 := le.Uint32(tr[3:7])
+								clearDisp := le.Uint32(tr[9:13])
+								if disp2 >= 0x8000 && disp2 <= 0x40000 && clearDisp == disp2+1 {
+									dynHits = append(dynHits, dynHit{
+										loadOff:  lo,
+										storeOff: i,
+										shape:    grCapsVecShape{load: disp1, store: disp2},
+										patched:  true,
+									})
+									break
+								}
+							}
+						}
 					}
 				}
+			}
+			if len(dynHits) == 1 {
+				dh := dynHits[0]
+				if dh.patched {
+					cur := append([]byte(nil), img[dh.storeOff:dh.storeOff+7]...)
+					return &grCapsSite{
+						patched:  true,
+						site:     dh.storeOff,
+						width:    7,
+						oldBytes: cur,
+						newBytes: append([]byte(nil), cur...),
+					}, nil
+				}
+				_, vstore, vclear = vecShapeBytes(dh.shape)
+				lhits = 1
+				lat = []uint64{dh.loadOff}
+				hits = 1
+				at = []uint64{dh.storeOff}
+			} else if len(dynHits) > 1 {
+				offs := make([]uint64, 0, len(dynHits))
+				for _, dh := range dynHits {
+					if len(offs) < 6 {
+						offs = append(offs, dh.storeOff)
+					}
+				}
+				return nil, formatAmbiguous("origin-vector", len(dynHits), offs)
 			}
 		}
 	}
@@ -323,6 +415,14 @@ func locateGrCapsInternal(img []byte) (*grCapsSite, error) {
 		newBytes: make([]byte, size),
 	}
 
+	checkGrCapsRel32 := func(what string, dst, src uint64) (uint32, error) {
+		delta := int64(dst) - int64(src)
+		if delta < math.MinInt32 || delta > math.MaxInt32 {
+			return 0, fmt.Errorf("branch:%s rel32 displacement 0x%x out of int32 range", what, delta)
+		}
+		return uint32(int32(delta)), nil
+	}
+
 	var caveVA, newFilesz uint64
 	var err error
 	if !vec {
@@ -348,17 +448,33 @@ func locateGrCapsInternal(img []byte) (*grCapsSite, error) {
 		if err != nil {
 			return nil, err
 		}
+		trampRel, err := checkGrCapsRel32("call-tramp-target", target, caveVA+6)
+		if err != nil {
+			return nil, err
+		}
+		siteRel, err := checkGrCapsRel32("call-site-to-cave", caveVA, siteVA+5)
+		if err != nil {
+			return nil, err
+		}
 		caveBytes := make([]byte, grCapsCallTrampLen)
 		caveBytes[0] = 0x57 // push rdi
 		caveBytes[1] = 0xe8 // call helper
-		le.PutUint32(caveBytes[2:6], uint32(target-(caveVA+6)))
+		le.PutUint32(caveBytes[2:6], trampRel)
 		copy(caveBytes[6:12], grCapsTrampTail)
 		out.caveBytes = caveBytes
 
 		out.newBytes[0] = 0xe8
-		le.PutUint32(out.newBytes[1:5], uint32(caveVA-(siteVA+5)))
+		le.PutUint32(out.newBytes[1:5], siteRel)
 	} else {
 		caveVA, newFilesz, err = placeGrCapsCave(img, x, phoff, phent, phnum, 16, grCapsVecTrampLen)
+		if err != nil {
+			return nil, err
+		}
+		backRel, err := checkGrCapsRel32("vec-tramp-return", siteVA+7, caveVA+19)
+		if err != nil {
+			return nil, err
+		}
+		siteRel, err := checkGrCapsRel32("vec-site-to-cave", caveVA, siteVA+5)
 		if err != nil {
 			return nil, err
 		}
@@ -366,11 +482,11 @@ func locateGrCapsInternal(img []byte) (*grCapsSite, error) {
 		copy(caveBytes[0:7], vstore[:])
 		copy(caveBytes[7:14], vclear[:])
 		caveBytes[14] = 0xe9
-		le.PutUint32(caveBytes[15:19], uint32((siteVA+7)-(caveVA+19)))
+		le.PutUint32(caveBytes[15:19], backRel)
 		out.caveBytes = caveBytes
 
 		out.newBytes[0] = 0xe9
-		le.PutUint32(out.newBytes[1:5], uint32(caveVA-(siteVA+5)))
+		le.PutUint32(out.newBytes[1:5], siteRel)
 		out.newBytes[5] = 0x66
 		out.newBytes[6] = 0x90
 	}

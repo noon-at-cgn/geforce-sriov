@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * BAR0 register offsets for Ampere (GA102..GA107) and Ada (AD102..AD107)
- * SEC2 Booter PLM unlocking.
+ * SEC2 Booter PLM configuration.
  *
  * Adapted from Zagitta/gpu-unlock (GPL-2.0-only); register offsets follow
  * NVIDIA's open-gpu-kernel-modules 610.43.03 published headers.
@@ -67,10 +67,10 @@
 /* Unified 3/4-slot PLM targets shared across GA10x and AD10x. */
 #define PLM_WPR_PLM_OFFSET             0x001fa7c4u
 #define PLM_WPR_CFG_PLM_OFFSET         0x001fa7ccu
-#define PLM_WPR_CFG_UNLOCK_VAL         0xfffff0ffu
+#define PLM_WPR_CFG_OPEN_VAL           0xfffff0ffu
 #define PLM_XVE_SRIOV_ARI_OFFSET       0x00088fecu /* guards 0x08871C */
 #define PLM_XVE_VF_BAR1_OFFSET         0x00088fe8u /* guards 0x088CE0 */
 #define PLM_FEAT_OVR_OFFSET            0x00823804u /* guards 0x0082381C / 0x00823820 */
-#define PLM_UNLOCKED_VAL               0xffffffffu
+#define PLM_OPEN_VAL                   0xffffffffu
 
 #endif

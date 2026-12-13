@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: sysmem fallback for nv_drm_dumb_create() under tight PF VRAM.
+#
+# When active SR-IOV VFs leave minimal free PF video memory, dumb buffer
+# allocations (fbdev console, Plymouth, software cursors) fail with -ENOMEM.
+# Fall back to sysmem when initial video-memory allocation returns NULL,
+# matching nv_drm_gem_alloc_nvkms_memory_ioctl().
+--- a/nvidia-drm/nvidia-drm-gem-nvkms-memory.c
++++ b/nvidia-drm/nvidia-drm-gem-nvkms-memory.c
+@@ -356,6 +356,14 @@
+     allocParams.compressible = &compressible;
+ 
+     pMemory = nvKms->allocateMemory(nv_dev->pDevice, &allocParams);
++    if (pMemory == NULL && allocParams.useVideoMemory) {
++        NV_DRM_DEV_LOG_INFO(
++            nv_dev,
++            "Failed to allocate NVKMS video memory for dumb object of size %" NvU64_fmtu ", falling back to sysmem",
++            args->size);
++        allocParams.useVideoMemory = false;
++        pMemory = nvKms->allocateMemory(nv_dev->pDevice, &allocParams);
++    }
+     if (pMemory == NULL) {
+         ret = -ENOMEM;
+         NV_DRM_DEV_LOG_ERR(

@@ -90,7 +90,7 @@ run revert "$inst" >/dev/null
 if [ "$(sum "$inst")" = "$o" ]; then ok "revert after a failed put-back restores the original"; else bad "revert after a failed put-back restores the original"; fi
 
 # revert with a damaged saved original fails
-printf 'tampered\n' >"$saved"
+printf 'modified\n' >"$saved"
 run revert "$inst" >/dev/null 2>&1
 rc=$?
 if [ "$rc" = 1 ]; then ok "damaged saved original: revert exits 1"; else bad "damaged saved original: revert exits 1 (rc=$rc)"; fi

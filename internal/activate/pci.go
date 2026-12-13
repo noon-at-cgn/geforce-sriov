@@ -56,17 +56,18 @@ type FuncInfo struct {
 
 // CardInfo summarizes the live sysfs state of one PCI GPU physical function.
 type CardInfo struct {
-	BDF       devices.BDF
-	Present   bool
-	Vendor    uint16
-	DeviceID  uint16
-	SubVendor uint16
-	SubDevice uint16
-	ClassCode uint32
-	IsVF      bool
-	Driver    string
-	BootVGA   bool
-	Device    devices.Device
+	BDF                 devices.BDF
+	Present             bool
+	Vendor              uint16
+	DeviceID            uint16
+	SubVendor           uint16
+	SubDevice           uint16
+	ClassCode           uint32
+	IsVF                bool
+	Driver              string
+	BootVGA             bool
+	HasConnectedDisplay bool
+	Device              devices.Device
 
 	HasSRIOV           bool
 	TotalVFs           int
@@ -87,9 +88,9 @@ type CardInfo struct {
 	PFBAR1TargetMiB  uint64 // Target PF BAR1 size in MiB (nextPow2MiB of live VRAM)
 	PFBAR1Armed0x610 bool   // True if Tier 2 0x610 FB_SIZE_OVERRIDE was armed on this PF
 
-	ARIEnabled  bool
-	ARICapable  bool
-	ARIUnlocked bool
+	ARIEnabled bool
+	ARICapable bool
+	ARIActive  bool
 
 	BridgeDir        string
 	BridgeRescanPath string
@@ -103,7 +104,7 @@ type CardInfo struct {
 // CardCaps converts live sysfs observations into devices.CardCaps for PlanMechs.
 func (c CardInfo) CardCaps() devices.CardCaps {
 	chain := c.HWTotalVFs
-	if c.LegacyHiddenSplice && !c.ARIUnlocked {
+	if c.LegacyHiddenSplice && !c.ARIActive {
 		// geforce_sriov spliced the hidden SR-IOV capability into the PCIe
 		// extended capability chain via bdfs=; do not treat hw_totalvfs or
 		// spliced config reads as a native standard-chain SR-IOV capability.
@@ -116,7 +117,7 @@ func (c CardInfo) CardCaps() devices.CardCaps {
 		ChainTotalVFs: chain,
 		LiveTotalVFs:  c.TotalVFs,
 		ARICapable:    c.ARICapable,
-		ARIUnlocked:   c.ARIUnlocked,
+		ARIActive:     c.ARIActive,
 		SRIOVOffset:   c.SRIOVOffset,
 		SRIOVStride:   c.SRIOVStride,
 		OccupiedFns:   [4]uint64(c.OccupiedFns),
@@ -149,6 +150,9 @@ func InspectCard(host sys.Host, bdf devices.BDF) CardInfo {
 	}
 	if v, ok := readUintAttr(host, devDir, "boot_vga"); ok {
 		c.BootVGA = v != 0
+	}
+	if c.Vendor == devices.VendorNVIDIA && !c.IsVF {
+		c.HasConnectedDisplay = hasConnectedDisplay(host, bdf)
 	}
 	if v, ok := readUintAttr(host, devDir, "sriov_totalvfs"); ok {
 		c.HasSRIOV = true
@@ -199,6 +203,9 @@ func InspectCard(host sys.Host, bdf devices.BDF) CardInfo {
 	}
 	if c.ARIEnabled {
 		c.ARICapable = true
+		if c.Device.Generation.HiddenCaps() && c.HasSRIOV && !c.LegacyHiddenSplice {
+			c.ARIActive = true
+		}
 	}
 
 	// Scan sibling functions on the same PCI domain:bus.
@@ -329,8 +336,10 @@ func prepareCardsPCIWithRescan(ctx context.Context, host sys.Host, cfg config.Co
 			// Re-apply D3cold guard after rescan: PCI remove/rescan recreates the PF's
 			// struct pci_dev in Linux, resetting d3cold_allowed and power/control.
 			ensureLaptopD3ColdGuard(host, cfg, *c, opts)
-			// Verify PF BAR1 survived Arm B rescan; re-apply resource1_resize if the
-			// rescan reverted BAR1 back to firmware default before nvidia.ko binds.
+		}
+		// Verify PF BAR1 after rescan AND on non-rescan paths (e.g. Blackwell,
+		// already-ARI cards, or tensor_fp32-only PLM FLR) before nvidia.ko binds.
+		if c.PFBAR1TargetMiB > 0 && c.Driver == "" && c.NumVFs == 0 {
 			if err := verifyPFBAR1AfterRescan(defaultPCIAccessor, host, cfg, c, opts); err != nil {
 				return err
 			}
@@ -464,21 +473,54 @@ func disableDirD3Cold(host sys.Host, dir string) {
 }
 
 func ensureLaptopD3ColdGuard(host sys.Host, cfg config.Config, card CardInfo, opts Options) {
-	if !card.Device.Laptop && !cfg.D3ColdOff {
+	portable := sys.IsPortableChassis(host)
+	if !card.Device.Laptop && !cfg.D3ColdOff && !portable {
 		return
 	}
 	devDir := host.SysfsPath("bus", "pci", "devices", card.BDF.String())
 	if card.Device.Laptop {
 		opts.logf("%s: laptop GPU (%s) detected; setting d3cold_allowed=0 and power/control=on on GPU and parent bridge automatically",
 			card.BDF, card.Device.Name)
+	} else if portable {
+		opts.logf("%s: portable chassis detected; setting d3cold_allowed=0 and power/control=on on GPU and parent bridge automatically",
+			card.BDF)
 	}
 	if opts.DryRun {
 		opts.logf("[dry-run] %s: would write d3cold_allowed=0 and power/control=on on GPU and parent bridge", card.BDF)
 		return
 	}
-	disableDirD3Cold(host, devDir)
+	// Wake upstream PCIe bridges top-down BEFORE waking the PF itself so a
+	// runtime-suspended laptop dGPU transitions cleanly to PCI_D0.
 	for _, bridgeDir := range pciAncestorBridges(host, card.BDF, card.BridgeDir) {
 		disableDirD3Cold(host, bridgeDir)
+	}
+	disableDirD3Cold(host, devDir)
+}
+
+// wakeSuspendedPF temporarily forces power/control=on on a runtime-suspended
+// PF (and its upstream bridges) before BAR0 MMIO or geforce_sriov_plm runs,
+// returning a restore callback. No-op when runtime_status is already active
+// or absent.
+func wakeSuspendedPF(host sys.Host, card CardInfo, opts Options) func() {
+	if opts.DryRun {
+		return func() {}
+	}
+	devDir := host.SysfsPath("bus", "pci", "devices", card.BDF.String())
+	rtStatus, err := sys.ReadTrimmed(host, filepath.Join(devDir, "power", "runtime_status"))
+	if err != nil || rtStatus == "" || rtStatus == "active" || rtStatus == "unsupported" {
+		return func() {}
+	}
+	restoreAncestors := wakePCIAncestorsWithFallback(host, card.BDF, card.BridgeDir)
+	ctrlPath := filepath.Join(devDir, "power", "control")
+	prev, rerr := sys.ReadTrimmed(host, ctrlPath)
+	if rerr != nil || prev == "on" {
+		return restoreAncestors
+	}
+	opts.logf("%s: PCI runtime_status=%s; waking PF to PCI_D0 before pre-load hardware access", card.BDF, rtStatus)
+	_ = host.WriteFile(ctrlPath, []byte("on"), 0o644)
+	return func() {
+		_ = host.WriteFile(ctrlPath, []byte(prev), 0o644)
+		restoreAncestors()
 	}
 }
 
@@ -506,22 +548,18 @@ func rescanCard(ctx context.Context, host sys.Host, cfg config.Config, card *Car
 	// Hold every upstream PCIe ancestor bridge awake (top-down) during remove/rescan so the PF returns cleanly.
 	restoreAncestors := wakePCIAncestorsWithFallback(host, card.BDF, card.BridgeDir)
 	restoreBridgePM := func() {
-		if card.Device.Laptop || cfg.D3ColdOff {
+		if card.Device.Laptop || cfg.D3ColdOff || sys.IsPortableChassis(host) {
 			return
 		}
 		restoreAncestors()
 	}
 
 	// Bloat #19 fix: unbind ALL companion functions on the PF's PCI slot (HDMI audio, USB-C, UCSI).
-	for _, comp := range card.Companions {
-		if comp.Driver == "" {
-			continue
-		}
-		unbind := host.SysfsPath("bus", "pci", "devices", comp.BDF.String(), "driver", "unbind")
-		opts.logf("%s: unbinding companion %s from %s", card.BDF, comp.BDF, comp.Driver)
-		if err := host.WriteFile(unbind, []byte(comp.BDF.String()), 0o644); err != nil {
-			opts.warnf("%s: unbind companion %s failed: %v", card.BDF, comp.BDF, err)
-		}
+	unboundComps, compErr := unbindCompanions(host, card, opts)
+	if compErr != nil {
+		reprobeCompanionBDFs(host, card.BDF, unboundComps, opts)
+		restoreBridgePM()
+		return exitErr(ExitRefused, "%s: refusing PCI remove/rescan while companion function remains bound: %v", card.BDF, compErr)
 	}
 
 	// Unbind PF itself if bound to a driver before removal.
@@ -540,12 +578,30 @@ func rescanCard(ctx context.Context, host sys.Host, cfg config.Config, card *Car
 	}), 0o644)
 
 	extendTimeout(host, opts.RescanWait)
+	var removedComps []devices.BDF
 	for _, comp := range card.Companions {
-		_ = host.WriteFile(host.SysfsPath("bus", "pci", "devices", comp.BDF.String(), "remove"), []byte("1"), 0o644)
+		if err := host.WriteFile(host.SysfsPath("bus", "pci", "devices", comp.BDF.String(), "remove"), []byte("1"), 0o644); err == nil {
+			removedComps = append(removedComps, comp.BDF)
+		}
 	}
 	opts.logf("%s: removing PF and triggering single rescan via %s", card.BDF, card.BridgeRescanPath)
 	if err := host.WriteFile(host.SysfsPath("bus", "pci", "devices", card.BDF.String(), "remove"), []byte("1"), 0o644); err != nil {
+		// PF was never removed. Recover any already-removed companion functions
+		// via the upstream bridge rescan (while bridges are still held awake)
+		// and clear the same-boot prepare-attempt lock cleanly.
+		rescanOK := true
+		if len(removedComps) > 0 {
+			if rerr := host.WriteFile(card.BridgeRescanPath, []byte("1"), 0o644); rerr != nil {
+				rescanOK = false
+				opts.warnf("%s: bridge rescan to recover removed companion(s) failed: %v", card.BDF, rerr)
+			}
+		} else if len(unboundComps) > 0 {
+			reprobeCompanionBDFs(host, card.BDF, unboundComps, opts)
+		}
 		restoreBridgePM()
+		if rescanOK {
+			_ = host.Remove(attemptPath)
+		}
 		return exitErr(ExitFail, "%s: failed to write PCI remove: %v", card.BDF, err)
 	}
 	if err := host.WriteFile(card.BridgeRescanPath, []byte("1"), 0o644); err != nil {
@@ -576,13 +632,13 @@ func rescanCard(ctx context.Context, host sys.Host, cfg config.Config, card *Car
 	}
 	_ = host.Remove(attemptPath)
 
-	wasARIUnlocked := card.ARIUnlocked
+	wasARIActive := card.ARIActive
 	savedFBTotalMiB := card.FBTotalMiB
 	savedPFBAR1TargetMiB := card.PFBAR1TargetMiB
 	savedPFBAR1Armed0x610 := card.PFBAR1Armed0x610
 	*card = InspectCard(host, card.BDF)
-	if wasARIUnlocked {
-		card.ARIUnlocked = true
+	if wasARIActive {
+		card.ARIActive = true
 	}
 	if savedFBTotalMiB > 0 {
 		card.FBTotalMiB = savedFBTotalMiB
@@ -590,6 +646,51 @@ func rescanCard(ctx context.Context, host sys.Host, cfg config.Config, card *Car
 	card.PFBAR1TargetMiB = savedPFBAR1TargetMiB
 	card.PFBAR1Armed0x610 = savedPFBAR1Armed0x610
 	return nil
+}
+
+// unbindCompanions unbinds all currently bound sibling PCI companion functions
+// on card's PCI slot (e.g. snd_hda_intel .1, USB-C/UCSI .2/.3) and returns the
+// BDFs that were unbound alongside any unbind error so callers never run FLR or
+// PF removal while a companion driver remains attached.
+func unbindCompanions(host sys.Host, card *CardInfo, opts Options) ([]devices.BDF, error) {
+	if opts.DryRun || card == nil {
+		return nil, nil
+	}
+	var unbound []devices.BDF
+	for i := range card.Companions {
+		comp := &card.Companions[i]
+		drv := comp.Driver
+		if drv == "" {
+			drv = readDriverName(host, host.SysfsPath("bus", "pci", "devices", comp.BDF.String()))
+		}
+		if drv == "" {
+			continue
+		}
+		unbind := host.SysfsPath("bus", "pci", "devices", comp.BDF.String(), "driver", "unbind")
+		opts.logf("%s: unbinding companion %s from %s", card.BDF, comp.BDF, drv)
+		if err := host.WriteFile(unbind, []byte(comp.BDF.String()), 0o644); err != nil {
+			opts.warnf("%s: unbind companion %s failed: %v", card.BDF, comp.BDF, err)
+			return unbound, fmt.Errorf("unbind companion %s (%s): %w", comp.BDF, drv, err)
+		}
+		comp.Driver = ""
+		unbound = append(unbound, comp.BDF)
+	}
+	return unbound, nil
+}
+
+// reprobeCompanionBDFs asks the kernel PCI bus to re-probe companion functions
+// previously unbound before a PLM FLR or PCI rescan.
+func reprobeCompanionBDFs(host sys.Host, pf devices.BDF, bdfs []devices.BDF, opts Options) {
+	if opts.DryRun || len(bdfs) == 0 {
+		return
+	}
+	probePath := host.SysfsPath("bus", "pci", "drivers_probe")
+	for _, bdf := range bdfs {
+		opts.logf("%s: reprobing companion %s", pf, bdf)
+		if err := host.WriteFile(probePath, []byte(bdf.String()), 0o644); err != nil {
+			opts.warnf("%s: reprobe companion %s failed: %v", pf, bdf, err)
+		}
+	}
 }
 
 func reprobeCompanions(host sys.Host, card CardInfo, opts Options) {
@@ -602,6 +703,65 @@ func reprobeCompanions(host sys.Host, card CardInfo, opts Options) {
 			_ = host.WriteFile(probePath, []byte(comp.BDF.String()), 0o644)
 		}
 	}
+}
+
+// hasConnectedDisplay inspects /sys/class/drm/card*-* connectors to report
+// whether any display output attached to PCI device bdf currently reports
+// status == "connected".
+func hasConnectedDisplay(host sys.Host, bdf devices.BDF) bool {
+	if host == nil {
+		return false
+	}
+	drmDir := host.SysfsPath("class", "drm")
+	entries, err := host.ReadDir(drmDir)
+	if err != nil {
+		return false
+	}
+	wantBDF := bdf.String()
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasPrefix(name, "card") {
+			continue
+		}
+		cardPrefix, _, hasDash := strings.Cut(name, "-")
+		if !hasDash || cardPrefix == "card" {
+			continue
+		}
+		status, err := sys.ReadTrimmed(host, filepath.Join(drmDir, name, "status"))
+		if err != nil || status != "connected" {
+			continue
+		}
+		if drmCardMatchesBDF(host, drmDir, cardPrefix, name, wantBDF) {
+			return true
+		}
+	}
+	return false
+}
+
+func drmCardMatchesBDF(host sys.Host, drmDir, cardPrefix, connName, wantBDF string) bool {
+	// Primary check: /sys/class/drm/cardN/device symlink -> .../0000:bb:ss.0.
+	cardDev := filepath.Join(drmDir, cardPrefix, "device")
+	if realDev, err := host.Realpath(cardDev); err == nil && filepath.Base(realDev) == wantBDF {
+		return true
+	}
+	if linkTarget, err := host.Readlink(cardDev); err == nil && filepath.Base(linkTarget) == wantBDF {
+		return true
+	}
+	// Fallback: connector realpath under .../0000:bb:ss.0/drm/cardN/cardN-DP-1.
+	if realConn, err := host.Realpath(filepath.Join(drmDir, connName)); err == nil {
+		dir := realConn
+		for depth := 0; depth < 4 && dir != "" && dir != "/" && dir != "."; depth++ {
+			if filepath.Base(dir) == wantBDF {
+				return true
+			}
+			next := filepath.Dir(dir)
+			if next == dir {
+				break
+			}
+			dir = next
+		}
+	}
+	return false
 }
 
 func readDriverName(host sys.Host, devDir string) string {

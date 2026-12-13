@@ -298,16 +298,83 @@ func TestLibCUDACrossP2PPatchIdempotentFailClosedAndRevert(t *testing.T) {
 	}
 }
 
+func TestLibCUDACrossP2P_DriverDowngrade_620To580_PrefersTargetVersionAndRevertsOldBackup(t *testing.T) {
+	ctx := context.Background()
+	stock620 := buildSyntheticLibCUDA(t, 1)
+	stock580 := buildSyntheticLibCUDA(t, 1)
+	site580, err := LocateLibCUDACrossP2P(stock580)
+	if err != nil {
+		t.Fatalf("LocateLibCUDACrossP2P(580): %v", err)
+	}
+	stock580[site580.FileOffset+1] = 0x52
+	sha620 := sha256Hex(stock620)
+	sha580 := sha256Hex(stock580)
+
+	fh := sys.NewFakeHost()
+	const libDir = "/usr/lib/x86_64-linux-gnu"
+	lib620 := libDir + "/libcuda.so.620.73.04"
+	lib580 := libDir + "/libcuda.so.580.196.11"
+	fh.AddFileBytes(lib620, stock620, 0o755)
+	fh.AddSymlink(libDir+"/libcuda.so.1", "libcuda.so.620.73.04")
+
+	// 1. Patch 620.73.04 first.
+	res620, err := PatchLibCUDAForCrossP2P(fh, lib620, "")
+	if err != nil || !res620.Changed {
+		t.Fatalf("PatchLibCUDAForCrossP2P(620): res=%+v err=%v", res620, err)
+	}
+	if got := ActiveLibCUDACrossP2PTarget(fh, ""); got != lib620 {
+		t.Fatalf("ActiveLibCUDACrossP2PTarget = %q, want %q", got, lib620)
+	}
+
+	// 2. Add 580.196.11 while 620.73.04 and stale libcuda.so.1 -> 620.73.04 are still present.
+	fh.AddFileBytes(lib580, stock580, 0o755)
+	found, err := FindHostLibCUDAForVersion(ctx, fh, "580.196.11")
+	if err != nil || found != lib580 {
+		t.Fatalf("FindHostLibCUDAForVersion(580.196.11) = (%q, %v), want %q", found, err, lib580)
+	}
+
+	// 3. Patching 580.196.11 reverts the stale 620.73.04 backup cleanly and patches 580.196.11!
+	res580, err := PatchLibCUDAForCrossP2P(fh, lib580, "")
+	if err != nil || !res580.Changed || res580.TargetPath != lib580 || res580.OriginalSHA256 != sha580 {
+		t.Fatalf("PatchLibCUDAForCrossP2P(580): res=%+v err=%v", res580, err)
+	}
+	disk620, _ := fh.ReadFile(lib620)
+	if sha256Hex(disk620) != sha620 {
+		t.Fatalf("expected old 620.73.04 reverted to stock sha %s, got %s", sha620, sha256Hex(disk620))
+	}
+	disk580, _ := fh.ReadFile(lib580)
+	if disk580[res580.FileOffset] != 0xeb {
+		t.Fatalf("expected 580.196.11 patched byte 0xeb at 0x%x, got 0x%02x", res580.FileOffset, disk580[res580.FileOffset])
+	}
+	if got := ActiveLibCUDACrossP2PTarget(fh, ""); got != lib580 {
+		t.Fatalf("ActiveLibCUDACrossP2PTarget after switch = %q, want %q", got, lib580)
+	}
+
+	// 4. Reverting restores 580.196.11 to exact stock SHA-256.
+	rev580, err := RevertLibCUDACrossP2P(fh, "")
+	if err != nil || !rev580.Changed || rev580.TargetPath != lib580 || rev580.OriginalSHA256 != sha580 {
+		t.Fatalf("RevertLibCUDACrossP2P(580): res=%+v err=%v", rev580, err)
+	}
+	restored580, _ := fh.ReadFile(lib580)
+	if sha256Hex(restored580) != sha580 {
+		t.Fatalf("restored 580.196.11 sha = %s, want %s", sha256Hex(restored580), sha580)
+	}
+}
+
 func TestLibCUDARealBinariesOfflineProof(t *testing.T) {
-	if os.Getenv("GEFORCE_SRIOV_REAL_BIN_TEST") != "1" {
-		t.Skip("set GEFORCE_SRIOV_REAL_BIN_TEST=1 to run offline proof against local libcuda.so.* files")
+	corpusDir := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_TEST_CORPUS_DIR"))
+	if corpusDir == "" {
+		t.Skip("set GEFORCE_SRIOV_TEST_CORPUS_DIR to run offline proof against local libcuda.so.* files")
 	}
 
 	const (
-		src62070     = "/home/nathan/workspace/vgpu_unlock/scratch/p2p-inv/libcuda.so.620.70.04"
 		wantStockSHA = "ea95e9352ded7f0ddd6daf68f42b0cf4c98af3c668c51aefda872bac4b1b362c"
 		wantPatchSHA = "1f47665e4bffd1cc8bf8b449314b85fe48a492a3b31cd0deeba9501612a55adf"
 	)
+	src62070 := filepath.Join(corpusDir, "libcuda.so.620.70.04")
+	if _, err := os.Stat(src62070); err != nil {
+		t.Skipf("corpus file %s not present", src62070)
+	}
 
 	raw, err := os.ReadFile(src62070)
 	if err != nil {
@@ -360,10 +427,10 @@ func TestLibCUDARealBinariesOfflineProof(t *testing.T) {
 		label string
 		path  string
 	}{
-		{"620.70.06", "/ssd/coverage/trees/NVIDIA-Linux-x86_64-620.70.06-grid/libcuda.so.620.70.06"},
-		{"620.73.04", "/ssd/cov-review/bin/620/libcuda.so.620.73.04"},
+		{"620.70.06", filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-620.70.06-grid", "libcuda.so.620.70.06")},
+		{"620.73.04", filepath.Join(corpusDir, "libcuda.so.620.73.04")},
 		{"615.71.09", "/usr/lib/x86_64-linux-gnu/libcuda.so.615.71.09"},
-		{"580.159.03", "/ssd/cov-review/bin/580/libcuda.so.580.159.03"},
+		{"580.159.03", filepath.Join(corpusDir, "libcuda.so.580.159.03")},
 	}
 	for _, o := range others {
 		b, err := os.ReadFile(o.path)
@@ -379,5 +446,66 @@ func TestLibCUDARealBinariesOfflineProof(t *testing.T) {
 		}
 		t.Logf("libcuda %s portability PASS: func=0x%x site=0x%x disp=0x%x stock=%s patched=%s",
 			o.label, site.FuncVA, site.FileOffset, site.Disp, sha256Hex(b)[:16], sha256Hex(patched)[:16])
+	}
+}
+
+func TestLibCUDACrossP2P_VersionAlignedHostAndGuestSymlink(t *testing.T) {
+	ctx := context.Background()
+	stock := buildSyntheticLibCUDA(t, 1)
+	stockSHA := sha256Hex(stock)
+
+	fh := sys.NewFakeHost()
+	const libDir = "/usr/lib/x86_64-linux-gnu"
+	hostLib := libDir + "/libcuda.so.620.70.04"
+	guestLink := libDir + "/libcuda.so.620.73.04"
+	sonameLink := libDir + "/libcuda.so.1"
+
+	fh.AddFileBytes(hostLib, stock, 0o755)
+	fh.AddSymlink(guestLink, "libcuda.so.620.70.04")
+	fh.AddSymlink(sonameLink, "libcuda.so.620.70.04")
+
+	// 1. Passing guestVer resolves through the compat symlink to the real hostVer file.
+	gotGuest, err := FindHostLibCUDAForVersion(ctx, fh, "620.73.04")
+	if err != nil || gotGuest != hostLib {
+		t.Fatalf("FindHostLibCUDAForVersion(guestVer) = (%q, %v), want %q", gotGuest, err, hostLib)
+	}
+
+	// 2. Passing hostVer directly returns the real hostVer file.
+	gotHost, err := FindHostLibCUDAForVersion(ctx, fh, "620.70.04")
+	if err != nil || gotHost != hostLib {
+		t.Fatalf("FindHostLibCUDAForVersion(hostVer) = (%q, %v), want %q", gotHost, err, hostLib)
+	}
+
+	// 3. Patching via guestLink resolves and patches hostLib in place without replacing symlinks.
+	res, err := PatchLibCUDAForCrossP2P(fh, guestLink, "")
+	if err != nil || !res.Changed || res.TargetPath != hostLib {
+		t.Fatalf("PatchLibCUDAForCrossP2P(guestLink) = (%+v, %v), want target=%q", res, err, hostLib)
+	}
+	if tgt, err := fh.Readlink(guestLink); err != nil || tgt != "libcuda.so.620.70.04" {
+		t.Fatalf("guest compat symlink corrupted: %q (err=%v)", tgt, err)
+	}
+	if tgt, err := fh.Readlink(sonameLink); err != nil || tgt != "libcuda.so.620.70.04" {
+		t.Fatalf("libcuda.so.1 symlink corrupted: %q (err=%v)", tgt, err)
+	}
+
+	// 4. Revert restores exact stock SHA-256 on hostLib.
+	rev, err := RevertLibCUDACrossP2P(fh, "")
+	if err != nil || !rev.Changed || rev.OriginalSHA256 != stockSHA {
+		t.Fatalf("RevertLibCUDACrossP2P = (%+v, %v)", rev, err)
+	}
+
+	// 5. Fallback scan (no libcuda.so.1) skips the guestVer symlink and picks regular hostLib.
+	_ = fh.Remove(sonameLink)
+	gotScan, err := FindHostLibCUDAForVersion(ctx, fh, "")
+	if err != nil || gotScan != hostLib {
+		t.Fatalf("FindHostLibCUDAForVersion(scan) = (%q, %v), want %q", gotScan, err, hostLib)
+	}
+
+	// 6. When guestVer symlink is absent, preferredVer=guestVer falls back to libcuda.so.1 -> hostLib.
+	_ = fh.Remove(guestLink)
+	fh.AddSymlink(sonameLink, "libcuda.so.620.70.04")
+	gotSoname, err := FindHostLibCUDAForVersion(ctx, fh, "620.73.04")
+	if err != nil || gotSoname != hostLib {
+		t.Fatalf("FindHostLibCUDAForVersion(fallback soname) = (%q, %v), want %q", gotSoname, err, hostLib)
 	}
 }

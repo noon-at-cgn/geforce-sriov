@@ -117,8 +117,8 @@ func TestWakePCIAncestors_MultiSwitchTopDownAndFallback(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(gpuBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:  0x194000a1,
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
 		})
@@ -224,7 +224,7 @@ func TestCheckBusForeignDevices_RefusesNonNVIDIAPeerAndAllowsSynthetic(t *testin
 func TestPMCBoot42BusLossAndPRIFaultGuards(t *testing.T) {
 	adaBDF, _ := devices.ParsePF("0000:03:00.0")
 
-	t.Run("healthy_pmc_boot_42_accepts_0xffffffff_unlocked_plms", func(t *testing.T) {
+	t.Run("healthy_pmc_boot_42_accepts_0xffffffff_open_plms", func(t *testing.T) {
 		fh := sys.NewFakeHost()
 		addFakeCard(fh, fakeCardSpec{
 			bdf: "0000:03:00.0", deviceID: 0x2783, hasSRIOV: false, ariCapable: true,
@@ -234,8 +234,8 @@ func TestPMCBoot42BusLossAndPRIFaultGuards(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:  0x194000a1, // valid AD104 chip ID
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
 		})
@@ -249,8 +249,8 @@ func TestPMCBoot42BusLossAndPRIFaultGuards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("armCardsPreLoad with healthy PMC_BOOT_42 and 0xffffffff PLMs failed: %v", err)
 		}
-		if !rescan[adaBDF] || !cards[0].ARIUnlocked {
-			t.Fatalf("expected rescan=true and ARIUnlocked=true, got rescan=%v card=%+v", rescan, cards[0])
+		if !rescan[adaBDF] || !cards[0].ARIActive {
+			t.Fatalf("expected rescan=true and ARIActive=true, got rescan=%v card=%+v", rescan, cards[0])
 		}
 	})
 
@@ -264,28 +264,28 @@ func TestPMCBoot42BusLossAndPRIFaultGuards(t *testing.T) {
 		{
 			name:      "pmc_boot_42_bus_loss_0xffffffff",
 			pmcBoot42: 0xffffffff,
-			ariPLM:    booter.PLMUnlocked,
-			bar1PLM:   booter.PLMUnlocked,
+			ariPLM:    booter.PLMOpen,
+			bar1PLM:   booter.PLMOpen,
 			wantSub:   "PCIe bus loss",
 		},
 		{
 			name:      "pmc_boot_42_pri_fault",
 			pmcBoot42: 0xbadf1500,
-			ariPLM:    booter.PLMUnlocked,
-			bar1PLM:   booter.PLMUnlocked,
+			ariPLM:    booter.PLMOpen,
+			bar1PLM:   booter.PLMOpen,
 			wantSub:   "PRI fault",
 		},
 		{
 			name:      "ari_plm_pri_fault",
 			pmcBoot42: 0x194000a1,
 			ariPLM:    0xbadf5040,
-			bar1PLM:   booter.PLMUnlocked,
+			bar1PLM:   booter.PLMOpen,
 			wantSub:   "PRI fault",
 		},
 		{
 			name:      "bar1_plm_pri_fault",
 			pmcBoot42: 0x194000a1,
-			ariPLM:    booter.PLMUnlocked,
+			ariPLM:    booter.PLMOpen,
 			bar1PLM:   0xbad00000,
 			wantSub:   "PRI fault",
 		},

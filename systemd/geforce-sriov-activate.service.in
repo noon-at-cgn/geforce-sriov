@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov @VERSION@: enable the VFs of the selected GPUs before NVIDIA's vGPU daemons start.
+# geforce-sriov @VERSION@: enable the VFs of the selected GPUs before basic.target and before
+# NVIDIA's vGPU daemons or any multi-user.target GPU consumer start.
+# Ordered in sysinit.target (DefaultDependencies=no, Before=sysinit.target basic.target) after
+# local filesystems, udev coldplug, modules-load, tmpfiles, and geforce-sriov-livepatch.service,
+# so third-party multi-user.target services (fan curves, monitoring exporters, container runtimes,
+# nvidia-persistenced) cannot invoke nvidia-smi and autoload nvidia.ko before geforce_sriov_plm
+# and geforce_sriov prepare PCI state on unbound PFs.
 # Ordered before nvidia-vgpud and nvidia-vgpu-mgr, as Proxmox orders its own SR-IOV unit
 # (pve-nvidia-sriov@.service): systemd starts the daemons once, after the VFs exist and after the
 # vGPU type table nvidia-vgpud reads is written. Nothing here starts or stops them.
@@ -11,12 +17,12 @@
 # Add geforce_sriov.skip to the kernel command line to skip this boot.
 [Unit]
 Description=geforce-sriov: enable the VFs of the selected GPUs
+DefaultDependencies=no
 Wants=geforce-sriov-activate-finish.service
-After=geforce-sriov-livepatch.service
-# The default dependencies also order it after sysinit.target. That is after systemd-modules-load and udev's trigger.
-Before=nvidia-vgpud.service nvidia-vgpu-mgr.service geforce-sriov-activate-finish.service
-# nvidia-persistenced opens every GPU. It must not hold one while the card is removed and rescanned.
-Before=nvidia-persistenced.service
+After=geforce-sriov-livepatch.service local-fs.target systemd-journald.socket systemd-udev-trigger.service systemd-udev-settle.service systemd-modules-load.service systemd-tmpfiles-setup.service
+Before=sysinit.target basic.target multi-user.target shutdown.target
+Before=display-manager.service nvidia-vgpud.service nvidia-vgpu-mgr.service nvidia-persistenced.service geforce-sriov-activate-finish.service
+Conflicts=shutdown.target
 ConditionPathExists=/etc/geforce-sriov/config
 ConditionKernelCommandLine=!geforce_sriov.skip
 RequiresMountsFor=/var/lib/geforce-sriov @BINDIR@
@@ -40,4 +46,4 @@ StandardOutput=journal+console
 StandardError=journal+console
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target

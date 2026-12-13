@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -115,11 +117,12 @@ func HasKeptNVKMS(h sys.Host, targetMajor int) (string, bool) {
 	return p, true
 }
 
-// DownloadOptions configures DownloadNVKMS (primarily for custom HTTP clients
-// and local test servers).
+// DownloadOptions configures DownloadNVKMS (primarily for custom HTTP clients,
+// explicit proxy URLs, and local test servers).
 type DownloadOptions struct {
 	Client   *http.Client
 	BaseURL  string // optional override for tests (e.g. httptest.Server URL)
+	ProxyURL string // optional explicit proxy URL (overrides environment)
 	MaxBytes int64
 }
 
@@ -144,7 +147,10 @@ func DownloadNVKMS(ctx context.Context, h sys.Host, hostVer, linuxGuestVer, dest
 
 	client := opts.Client
 	if client == nil {
-		client = &http.Client{Timeout: defaultDownloadTimeout}
+		client, err = newDownloadHTTPClient(h, opts.ProxyURL)
+		if err != nil {
+			return urlStr, version, err
+		}
 	}
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
@@ -184,4 +190,140 @@ func DownloadNVKMS(ctx context.Context, h sys.Host, hostVer, linuxGuestVer, dest
 		return urlStr, version, fmt.Errorf("write %s: %w", destPath, err)
 	}
 	return urlStr, version, nil
+}
+
+func newDownloadHTTPClient(h sys.Host, proxyOverride string) (*http.Client, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if p := strings.TrimSpace(proxyOverride); p != "" {
+		u, err := parseDownloadProxyURL(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy URL %q: %w", p, err)
+		}
+		tr.Proxy = http.ProxyURL(u)
+	} else {
+		tr.Proxy = hostEnvDownloadProxyFunc(h)
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   defaultDownloadTimeout,
+	}, nil
+}
+
+func parseDownloadProxyURL(raw string) (*url.URL, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, fmt.Errorf("empty proxy URL")
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("missing proxy host")
+	}
+	return u, nil
+}
+
+func hostEnvDownloadProxyFunc(h sys.Host) func(*http.Request) (*url.URL, error) {
+	if h == nil {
+		return http.ProxyFromEnvironment
+	}
+	if _, isReal := h.(*sys.RealHost); isReal {
+		return http.ProxyFromEnvironment
+	}
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
+		noProxy := strings.TrimSpace(h.Getenv("NO_PROXY"))
+		if noProxy == "" {
+			noProxy = strings.TrimSpace(h.Getenv("no_proxy"))
+		}
+		if noProxy != "" && shouldBypassDownloadProxy(req.URL, noProxy) {
+			return nil, nil
+		}
+		var keys []string
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			keys = []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"}
+		} else {
+			keys = []string{"HTTP_PROXY", "http_proxy"}
+		}
+		for _, k := range keys {
+			if raw := strings.TrimSpace(h.Getenv(k)); raw != "" {
+				u, err := parseDownloadProxyURL(raw)
+				if err != nil {
+					return nil, fmt.Errorf("invalid %s=%q: %w", k, raw, err)
+				}
+				return u, nil
+			}
+		}
+		return nil, nil
+	}
+}
+
+func shouldBypassDownloadProxy(u *url.URL, noProxy string) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	ip := net.ParseIP(host)
+
+	for _, part := range strings.Split(noProxy, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if entry == "*" {
+			return true
+		}
+		if ip != nil {
+			if _, cidr, err := net.ParseCIDR(entry); err == nil && cidr.Contains(ip) {
+				return true
+			}
+		}
+		entryHost := entry
+		entryPort := ""
+		if h, p, err := net.SplitHostPort(entry); err == nil {
+			entryHost = h
+			entryPort = p
+		}
+		entryHost = strings.ToLower(strings.Trim(entryHost, "[]"))
+		if entryPort != "" && entryPort != port {
+			continue
+		}
+		if ip != nil {
+			if eip := net.ParseIP(entryHost); eip != nil && eip.Equal(ip) {
+				return true
+			}
+			continue
+		}
+		trimmed := strings.TrimPrefix(entryHost, ".")
+		if trimmed == "" {
+			continue
+		}
+		if host == trimmed || strings.HasSuffix(host, "."+trimmed) {
+			return true
+		}
+	}
+	return false
 }

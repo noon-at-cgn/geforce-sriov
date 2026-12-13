@@ -107,16 +107,16 @@ static const struct plm_program ad102_prog = {
  * 0x00088FE0 is omitted because it does not exist in GA10x.
  */
 static const struct plm_reg_write plm_table_3slot[] = {
-	{ PLM_WPR_CFG_PLM_OFFSET,   PLM_WPR_CFG_UNLOCK_VAL, 0, false },
-	{ PLM_XVE_SRIOV_ARI_OFFSET, PLM_UNLOCKED_VAL,       0, false },
-	{ PLM_XVE_VF_BAR1_OFFSET,   PLM_UNLOCKED_VAL,       0, false },
+	{ PLM_WPR_CFG_PLM_OFFSET,   PLM_WPR_CFG_OPEN_VAL, 0, false },
+	{ PLM_XVE_SRIOV_ARI_OFFSET, PLM_OPEN_VAL,         0, false },
+	{ PLM_XVE_VF_BAR1_OFFSET,   PLM_OPEN_VAL,         0, false },
 };
 
 static const struct plm_reg_write plm_table_4slot[] = {
-	{ PLM_WPR_CFG_PLM_OFFSET,   PLM_WPR_CFG_UNLOCK_VAL, 0, false },
-	{ PLM_XVE_SRIOV_ARI_OFFSET, PLM_UNLOCKED_VAL,       0, false },
-	{ PLM_XVE_VF_BAR1_OFFSET,   PLM_UNLOCKED_VAL,       0, false },
-	{ PLM_FEAT_OVR_OFFSET,      PLM_UNLOCKED_VAL,       0, false },
+	{ PLM_WPR_CFG_PLM_OFFSET,   PLM_WPR_CFG_OPEN_VAL, 0, false },
+	{ PLM_XVE_SRIOV_ARI_OFFSET, PLM_OPEN_VAL,         0, false },
+	{ PLM_XVE_VF_BAR1_OFFSET,   PLM_OPEN_VAL,         0, false },
+	{ PLM_FEAT_OVR_OFFSET,      PLM_OPEN_VAL,         0, false },
 };
 
 static const struct plm_booter_desc sec2_ga102 = {
@@ -226,7 +226,9 @@ static const struct plm_family fam_ad10x = {
 
 const struct plm_family *plm_family_for_pci_id(u16 device)
 {
-	if (device >= 0x2200 && device <= 0x25ff)
+	/* Exclude Hopper GH100 (0x2300..0x23ff) from the Ampere GA10x span. */
+	if ((device >= 0x2200 && device <= 0x22ff) ||
+	    (device >= 0x2400 && device <= 0x25ff))
 		return &fam_ga10x;
 	if (device >= 0x2600 && device <= 0x28ff)
 		return &fam_ad10x;

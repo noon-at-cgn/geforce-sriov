@@ -19,10 +19,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          go-version: '1.23'
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
       - name: Format check
         run: |
           unformatted=$(gofmt -l .)
@@ -50,6 +52,7 @@ jobs:
           test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/include/gs_devices.h"
           test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/config.example"
           test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/guest-tools/iso.sha256"
+          test ! -e "$RUNNER_TEMP/stage/usr/share/geforce-sriov/guest-tools/.gitattributes"
           "$RUNNER_TEMP/stage/usr/bin/geforce-sriov" --version
           "$RUNNER_TEMP/stage/usr/bin/gs" --version
           "$RUNNER_TEMP/stage/usr/bin/gsriov" --version
@@ -70,9 +73,40 @@ jobs:
       matrix:
         cc: [gcc, clang]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Build and test hook (${{ matrix.cc }})
         run: make CC=${{ matrix.cc }} -C hook clean check
+      - name: Verify hook glibc ABI ceiling (<= GLIBC_2.33) and DT_NEEDED libdl.so.2
+        run: |
+          readelf -d hook/libgeforce_sriov.so | grep -Eq 'NEEDED.*\[libdl\.so\.2\]' || {
+            echo "missing DT_NEEDED: libdl.so.2 in hook/libgeforce_sriov.so (required for glibc <= 2.33)" >&2
+            exit 1
+          }
+          readelf -V hook/libgeforce_sriov.so | awk '
+            /Name:[[:space:]]*GLIBC_/ {
+              for (i = 1; i <= NF; i++) {
+                if ($i ~ /^GLIBC_/) {
+                  v = $i
+                  sub(/^GLIBC_/, "", v)
+                  if (v == "PRIVATE") {
+                    printf "forbidden glibc symbol version in libgeforce_sriov.so: GLIBC_%s\n", v > "/dev/stderr"
+                    bad = 1
+                    next
+                  }
+                  n = split(v, p, ".")
+                  maj = p[1] + 0
+                  min = (n >= 2) ? (p[2] + 0) : 0
+                  if (maj > 2 || (maj == 2 && min > 33)) {
+                    printf "glibc ABI ceiling exceeded in libgeforce_sriov.so (max GLIBC_2.33): GLIBC_%s\n", v > "/dev/stderr"
+                    bad = 1
+                  }
+                }
+              }
+            }
+            END { exit bad }
+          '
       - name: Sanitizer check (UBSan on hook + ASan/UBSan on test harness)
         if: matrix.cc == 'gcc'
         env:
@@ -96,14 +130,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: shellcheck
-        run: shellcheck -S warning scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh
+        run: |
+          shellcheck -x -S warning scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh tests/docs/*.sh
+          shellcheck -x -S warning -e SC2034,SC2115,SC2209 tests/guest-tools/*.sh
       - name: POSIX sh syntax
         run: |
-          for f in scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh; do
+          for f in scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh tests/docs/*.sh tests/guest-tools/*.sh; do
             dash -n "$f"
           done
+      - name: Public hygiene check
+        run: sh tests/docs/test-hygiene.sh
       - name: Guest tools and docs tests
         run: |
           for t in tests/guest-tools/test-*.sh tests/docs/test-*.sh; do
@@ -119,17 +159,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          go-version: '1.23'
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
       - name: Staged install
         run: make install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr
-      - name: Render and verify systemd units
+      - name: Render and verify systemd units and drop-ins
         run: |
           stage="$RUNNER_TEMP/stage"
           ver=$(sed -n 's/^VERSION := //p' Makefile)
-          mkdir -p "$RUNNER_TEMP/units" "$RUNNER_TEMP/dropins"
+          mkdir -p "$RUNNER_TEMP/units"
           render_unit() {
             sed \
               -e "s|@VERSION@|$ver|g" \
@@ -143,21 +185,42 @@ jobs:
           for f in systemd/*.service.in systemd/*.path.in; do
             render_unit "$f" "$RUNNER_TEMP/units/$(basename "$f" .in)"
           done
-          for f in systemd/*.conf.in systemd/*/*.conf.in; do
-            render_unit "$f" "$RUNNER_TEMP/dropins/$(basename "$f" .in)"
+          for f in systemd/*/*.conf.in; do
+            rel=${f#systemd/}
+            out="$RUNNER_TEMP/units/${rel%.in}"
+            mkdir -p "$(dirname "$out")"
+            render_unit "$f" "$out"
+            svc=${rel%%.d/*}
+            printf '[Unit]\nDescription=stub %s\n[Service]\nExecStart=/bin/true\n' "$svc" >"$RUNNER_TEMP/units/$svc"
           done
+          mkdir -p "$RUNNER_TEMP/units/display-manager.service.d" "$RUNNER_TEMP/units/pve-guests.service.d"
+          render_unit systemd/geforce-sriov-display-manager.conf.in \
+            "$RUNNER_TEMP/units/display-manager.service.d/geforce-sriov.conf"
+          render_unit systemd/geforce-sriov-vm-autostart.conf.in \
+            "$RUNNER_TEMP/units/pve-guests.service.d/geforce-sriov.conf"
+          printf '[Unit]\nDescription=stub display-manager\n[Service]\nExecStart=/bin/true\n' \
+            >"$RUNNER_TEMP/units/display-manager.service"
+          printf '[Unit]\nDescription=stub pve-guests\n[Service]\nExecStart=/bin/true\n' \
+            >"$RUNNER_TEMP/units/pve-guests.service"
           test -f "$RUNNER_TEMP/units/geforce-sriov-livepatch.service"
           test -f "$RUNNER_TEMP/units/geforce-sriov-activate.service"
           test -f "$RUNNER_TEMP/units/geforce-sriov-activate-finish.service"
           test -f "$RUNNER_TEMP/units/geforce-sriov-retype.service"
           test -f "$RUNNER_TEMP/units/geforce-sriov-retype.path"
+          test -f "$RUNNER_TEMP/units/nvidia-vgpud.service.d/geforce-sriov.conf"
+          test -f "$RUNNER_TEMP/units/nvidia-vgpu-mgr.service.d/geforce-sriov.conf"
+          test -f "$RUNNER_TEMP/units/nvidia-xid-logd.service.d/geforce-sriov.conf"
+          test -f "$RUNNER_TEMP/units/display-manager.service.d/geforce-sriov.conf"
+          test -f "$RUNNER_TEMP/units/pve-guests.service.d/geforce-sriov.conf"
           systemd-analyze verify "$RUNNER_TEMP"/units/*.service "$RUNNER_TEMP"/units/*.path
 
   kernel-module:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Kernel headers
         run: sudo apt-get update && sudo apt-get install -y "linux-headers-$(uname -r)"
       - name: Build modules (geforce_sriov + geforce_sriov_plm)
@@ -165,34 +228,83 @@ jobs:
           make module KDIR="/lib/modules/$(uname -r)/build"
           test -f kernel/geforce_sriov.ko
           test -f kernel-plm/geforce_sriov_plm.ko
+      - name: Verify Clang/LLD Makefile toolchain detection
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/gcc" "$tmp/clang-gnu" "$tmp/clang-lld" "$tmp/clang-lld-hdr/include/generated"
+          for d in "$tmp/gcc" "$tmp/clang-gnu" "$tmp/clang-lld" "$tmp/clang-lld-hdr"; do
+            printf 'modules:\n\t@true\n' >"$d/Makefile"
+          done
+          printf 'CONFIG_CC_IS_GCC=y\n' >"$tmp/gcc/.config"
+          printf 'CONFIG_CC_IS_CLANG=y\n' >"$tmp/clang-gnu/.config"
+          printf 'CONFIG_CC_IS_CLANG=y\nCONFIG_LD_IS_LLD=y\n' >"$tmp/clang-lld/.config"
+          printf '#define CONFIG_CC_IS_CLANG 1\n#define CONFIG_LD_IS_LLD 1\n' >"$tmp/clang-lld-hdr/include/generated/autoconf.h"
+          for dir in kernel kernel-plm; do
+            out=$(make -n -C "$dir" KDIR="$tmp/gcc" modules)
+            ! printf '%s\n' "$out" | grep -qE 'LLVM=1|CC=clang|LD=ld\.lld'
+            out=$(make -n -C "$dir" KDIR="$tmp/clang-gnu" modules)
+            printf '%s\n' "$out" | grep -qF 'CC=clang'
+            ! printf '%s\n' "$out" | grep -qE 'LLVM=1|LD=ld\.lld'
+            out=$(make -n -C "$dir" KDIR="$tmp/clang-lld" modules)
+            printf '%s\n' "$out" | grep -qF 'LLVM=1 CC=clang LD=ld.lld'
+            out=$(make -n -C "$dir" KDIR="$tmp/clang-lld-hdr" modules)
+            printf '%s\n' "$out" | grep -qF 'LLVM=1 CC=clang LD=ld.lld'
+          done
 
   # The release tarball carries the pre-built static linux/amd64 binary and the guest tools ISO,
-  # built from files in git; `make dist` refuses an ISO that does not match guest-tools/iso.sha256.
-  # A tag push attaches the tarball and SHA256SUMS to the release of that tag (a draft is created
-  # if the release does not exist yet), and attests SLSA build provenance on public releases. A
-  # tarball the release carries already is never replaced: this build must match it.
+  # built strictly from HEAD; `make dist` refuses an ISO that does not match guest-tools/iso.sha256.
+  # Runs only after all test, sanitizer, unit, and kernel-module jobs pass, with read-only permissions.
   dist-and-iso:
+    needs: [go, hook, shell-and-guest-tools, units, kernel-module]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+    outputs:
+      version: ${{ steps.build.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y xorriso shellcheck
+      - name: Verify VERSION parity and tag match
+        run: |
+          ver=$(sed -n 's/^VERSION := //p' Makefile)
+          go_ver=$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' internal/devices/table.go)
+          hdr_ver=$(sed -n 's/^#define[[:space:]]*GS_VERSION[[:space:]]*"\([^"]*\)"/\1/p' include/gs_devices.h)
+          dkms_ver=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' kernel/dkms.conf)
+          plm_dkms_ver=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' kernel-plm/dkms.conf)
+          if grep -q '^MODULE_VERSION(GS_VERSION);' kernel-plm/main.c; then
+            plm_c_ver="$hdr_ver"
+          else
+            plm_c_ver=$(sed -n 's/^MODULE_VERSION("\([^"]*\)");/\1/p' kernel-plm/main.c)
+          fi
+          if [ -z "$ver" ] || [ "$ver" != "$go_ver" ] || [ "$ver" != "$hdr_ver" ] || [ "$ver" != "$dkms_ver" ] || [ "$ver" != "$plm_dkms_ver" ] || [ "$ver" != "$plm_c_ver" ]; then
+            echo "VERSION mismatch: Makefile=$ver table.go=$go_ver gs_devices.h=$hdr_ver kernel/dkms.conf=$dkms_ver kernel-plm/dkms.conf=$plm_dkms_ver kernel-plm/main.c=$plm_c_ver" >&2
+            exit 1
+          fi
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              if [ "$GITHUB_REF_NAME" != "v$ver" ]; then
+                echo "Tag $GITHUB_REF_NAME does not match v$ver" >&2
+                exit 1
+              fi
+              ;;
+          esac
       - name: shellcheck and POSIX sh syntax
         run: |
-          shellcheck -S warning scripts/build-guest-tools-iso.sh
+          shellcheck -x -S warning scripts/build-guest-tools-iso.sh
           dash -n scripts/build-guest-tools-iso.sh
       - name: Build the tarball (static binary and pinned ISO)
+        id: build
         run: |
           make dist
-          echo "VERSION=$(sed -n 's/^VERSION := //p' Makefile)" >>"$GITHUB_ENV"
+          ver=$(sed -n 's/^VERSION := //p' Makefile)
+          echo "VERSION=$ver" >>"$GITHUB_ENV"
+          echo "version=$ver" >>"$GITHUB_OUTPUT"
       - name: Verify pinned ISO and no NVIDIA files
         run: |
           tar -xzOf "dist/geforce-sriov-$VERSION.tar.gz" "geforce-sriov-$VERSION/geforce-sriov-guest-tools-$VERSION.iso" | sha256sum | cut -d' ' -f1 | cmp - guest-tools/iso.sha256
@@ -211,21 +323,61 @@ jobs:
           ' _ "$RUNNER_TEMP/destdir"
           "$RUNNER_TEMP/destdir/usr/local/bin/geforce-sriov" --version | grep -qF "$VERSION"
           test -f "$RUNNER_TEMP/destdir/usr/local/lib/geforce-sriov/libgeforce_sriov.so"
-      - uses: actions/upload-artifact@v4
+          test -f "$RUNNER_TEMP/destdir/usr/local/share/geforce-sriov/geforce-sriov-guest-tools-$VERSION.iso"
+          test ! -e "$RUNNER_TEMP/destdir/usr/local/share/geforce-sriov/guest-tools/.gitattributes"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: geforce-sriov-${{ env.VERSION }}
           path: dist/geforce-sriov-${{ env.VERSION }}.tar.gz
+
+  # Tag-only release and SLSA attestation job: receives write permissions strictly on v* tag pushes
+  # after every build, test, and dist check has passed. A tarball the release carries already is never
+  # replaced: this build must match it.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [go, hook, shell-and-guest-tools, units, kernel-module, dist-and-iso]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Verify tag matches VERSION
+        run: |
+          ver=$(sed -n 's/^VERSION := //p' Makefile)
+          go_ver=$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' internal/devices/table.go)
+          hdr_ver=$(sed -n 's/^#define[[:space:]]*GS_VERSION[[:space:]]*"\([^"]*\)"/\1/p' include/gs_devices.h)
+          dkms_ver=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' kernel/dkms.conf)
+          plm_dkms_ver=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' kernel-plm/dkms.conf)
+          if grep -q '^MODULE_VERSION(GS_VERSION);' kernel-plm/main.c; then
+            plm_c_ver="$hdr_ver"
+          else
+            plm_c_ver=$(sed -n 's/^MODULE_VERSION("\([^"]*\)");/\1/p' kernel-plm/main.c)
+          fi
+          if [ -z "$ver" ] || [ "$ver" != "$go_ver" ] || [ "$ver" != "$hdr_ver" ] || [ "$ver" != "$dkms_ver" ] || [ "$ver" != "$plm_dkms_ver" ] || [ "$ver" != "$plm_c_ver" ] || [ "$GITHUB_REF_NAME" != "v$ver" ]; then
+            echo "Tag $GITHUB_REF_NAME / VERSION mismatch: Makefile=$ver table.go=$go_ver gs_devices.h=$hdr_ver kernel/dkms.conf=$dkms_ver kernel-plm/dkms.conf=$plm_dkms_ver kernel-plm/main.c=$plm_c_ver" >&2
+            exit 1
+          fi
+          echo "VERSION=$ver" >>"$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: geforce-sriov-${{ needs.dist-and-iso.outputs.version }}
+          path: dist
       - name: Attest build provenance
-        if: startsWith(github.ref, 'refs/tags/v') && github.event.repository.private == false
-        uses: actions/attest-build-provenance@v2
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist/geforce-sriov-${{ env.VERSION }}.tar.gz
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tarball="geforce-sriov-$VERSION.tar.gz"
+          test -f "dist/$tarball"
           (cd dist && sha256sum "$tarball" > SHA256SUMS)
           assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' 2>/dev/null || true)
           if printf '%s\n' "$assets" | grep -qxF "$tarball"; then

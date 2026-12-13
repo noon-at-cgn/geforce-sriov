@@ -73,7 +73,7 @@ type ScaledSection struct {
 	Representative devices.BDF
 	Kept           int // count of original <supportedVgpu> entries kept from source <pgpu>
 	Dropped        int // count of original <supportedVgpu> entries dropped from source <pgpu>
-	AnchorTypeID   int // injected exact-GiB 1:1 anchor vGPU type ID (0 if source already had one)
+	AnchorTypeID   int // inserted exact-GiB 1:1 anchor vGPU type ID (0 if source already had one)
 	AnchorTier     int // 0 = none needed, 1 = reused stock same-gen anchor (804/805/1035), 2 = synthesized anchor
 	Options        []VGPUOption
 	MIGOptions     []VGPUMIGOption
@@ -186,9 +186,8 @@ func DefaultTypeFor(card CardInfo, vfCount int, table []VGPUOption) int {
 	if want < 1 {
 		want = devices.DefaultVFs
 	}
-	ceiling := card.Device.Generation.VFCeiling()
-	if want > ceiling {
-		want = ceiling
+	if want > devices.VFsMax {
+		want = devices.VFsMax
 	}
 	nominal := NominalMemMiB(card.FBTotalMiB)
 
@@ -537,7 +536,7 @@ func extractSupportedVgpuTokens(pgpuTokens []xml.Token, wantIDs map[int]bool, ou
 // (one <pgpu> per unique generation + nominal GiB with subsystemId 0x1000+GiB),
 // D183 (count = floor(nominal / max(profileSize, fb + fbRes + gspHeap)),
 // dropping count 0, preserving order and all <vgpuType> definitions), and
-// Gap 2 exact-GiB 1:1 anchor injection (Tier-1 stock reuse of 804/805/1035,
+// Gap 2 exact-GiB 1:1 anchor insertion (Tier-1 stock reuse of 804/805/1035,
 // Tier-2 synthesized fallback) so odd-VRAM and VRAM-modded GPUs get full
 // placementRegionSize == nominalGiB without losing 2-16 GiB or overlapping slots.
 func ScaleVGPUConfigXML(xmlData []byte, cards []CardInfo) (*ScaledXMLResult, error) {
@@ -968,14 +967,14 @@ func rewritePGPUSection(
 			sec.Representative, sec.TargetDevice, sec.SourceSubsys, usableMiB)
 	}
 
-	// Gap 2 exact-GiB 1:1 anchor injection: when no surviving maxInstance==1
+	// Gap 2 exact-GiB 1:1 anchor insertion: when no surviving maxInstance==1
 	// profile matches sec.NominalGiB (e.g. 10G/20G Ampere, 32G Ada, 20G Ada,
 	// 64G Blackwell), RM's vgpuMgrSetNominalFbSize would shrink placementRegionSize
 	// to the next smaller profile, losing 2-16 GiB or causing slot overlaps.
 	var synthVgpuType []xml.Token
 	if largest1to1ProfileMiB < sec.NominalGiB*1024 && anchorRes != nil {
 		// Tier 1: reuse stock same-generation exact-GiB anchor (804/805/1035).
-		injected := false
+		inserted := false
 		if spec, ok := findTier1Anchor(sec.Generation, sec.NominalGiB); ok {
 			prof, hasProf := profiles[spec.VGPUID]
 			srcSub, hasSub := anchorRes.tier1Supported[spec.VGPUID]
@@ -994,7 +993,7 @@ func rewritePGPUSection(
 					})
 					sec.AnchorTypeID = spec.VGPUID
 					sec.AnchorTier = 1
-					injected = true
+					inserted = true
 				}
 			}
 		}
@@ -1002,7 +1001,7 @@ func rewritePGPUSection(
 		// Tier 2: synthesize deterministic exact-GiB anchor cloned from the
 		// section's largest fitting Q-type (preserving its valid same-gen <devId>
 		// and template <digest>).
-		if !injected {
+		if !inserted {
 			tmplID := tmplQID
 			tmplSub := tmplQSubToks
 			if tmplID == 0 {

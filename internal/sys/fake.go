@@ -63,8 +63,13 @@ var _ Host = (*FakeHost)(nil)
 // NewFakeHost returns a ready-to-use FakeHost with initialized maps and sane defaults.
 func NewFakeHost() *FakeHost {
 	return &FakeHost{
-		Files:        make(map[string][]byte),
-		Dirs:         map[string]fs.FileMode{"/": 0o755},
+		Files: make(map[string][]byte),
+		Dirs: map[string]fs.FileMode{
+			"/":                   0o755,
+			"/run":                0o755,
+			"/run/systemd":        0o755,
+			"/run/systemd/system": 0o755,
+		},
 		Symlinks:     make(map[string]string),
 		Modes:        make(map[string]fs.FileMode),
 		LookPaths:    make(map[string]string),

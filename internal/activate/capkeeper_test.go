@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,11 +14,19 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
 
-// recordingHost wraps sys.FakeHost to track sysfs writes and inject per-path errors.
+// recordingHost wraps sys.FakeHost to track sysfs writes and simulate per-path errors.
 type recordingHost struct {
 	*sys.FakeHost
+	lockDir   string
 	writes    []string
 	failPaths map[string]error
+}
+
+func (r *recordingHost) RootPath(elem ...string) string {
+	if r.lockDir != "" && len(elem) == 3 && elem[0] == "run" && elem[1] == "geforce-sriov" && elem[2] == "lock" {
+		return filepath.Join(r.lockDir, "lock")
+	}
+	return r.FakeHost.RootPath(elem...)
 }
 
 func (r *recordingHost) WriteFile(path string, data []byte, perm fs.FileMode) error {
@@ -28,7 +37,8 @@ func (r *recordingHost) WriteFile(path string, data []byte, perm fs.FileMode) er
 	return r.FakeHost.WriteFile(path, data, perm)
 }
 
-func newCapkeeperTestHost(pf string, vfs []string, initType int) *recordingHost {
+func newCapkeeperTestHost(t *testing.T, pf string, vfs []string, initType int) *recordingHost {
+	t.Helper()
 	fh := sys.NewFakeHost()
 	addFakeCard(fh, fakeCardSpec{
 		bdf:        pf,
@@ -43,13 +53,14 @@ func newCapkeeperTestHost(pf string, vfs []string, initType int) *recordingHost 
 	fh.UnitsActive["nvidia-vgpu-mgr.service"] = true
 	return &recordingHost{
 		FakeHost:  fh,
+		lockDir:   t.TempDir(),
 		failPaths: make(map[string]error),
 	}
 }
 
 func TestCapkeeper_Defect2B_NeverPretypesStoppedVMsOnTypeAuto(t *testing.T) {
 	bwBDF, _ := devices.ParsePF("0000:04:00.0")
-	rh := newCapkeeperTestHost("0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
+	rh := newCapkeeperTestHost(t, "0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
 
 	// Stopped Proxmox VMs referencing same or different types on a type=auto PF
 	// must NEVER cause capkeeper to write current_vgpu_type!
@@ -82,7 +93,7 @@ func TestCapkeeper_Defect2B_NeverPretypesStoppedVMsOnTypeAuto(t *testing.T) {
 
 func TestCapkeeper_Defect2B_TypeAutoPreservesTypedVFAndAppliesParams(t *testing.T) {
 	bwBDF, _ := devices.ParsePF("0000:04:00.0")
-	rh := newCapkeeperTestHost("0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
+	rh := newCapkeeperTestHost(t, "0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
 
 	// VF0 is already typed 1525 (idle), VF1 is cur==0 with stopped VM config asking for 1519.
 	rh.AddFile("/sys/devices/pci0000:00/0000:00:04.0/0000:04:00.2/nvidia/current_vgpu_type", "1525\n")
@@ -113,7 +124,7 @@ func TestCapkeeper_Defect2B_TypeAutoPreservesTypedVFAndAppliesParams(t *testing.
 
 func TestCapkeeper_Defect2B_TypeAutoSingleStoppedVMNeverPretyped(t *testing.T) {
 	bwBDF, _ := devices.ParsePF("0000:04:00.0")
-	rh := newCapkeeperTestHost("0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
+	rh := newCapkeeperTestHost(t, "0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
 
 	// Even a single unambiguous stopped VM on a type=auto card must NOT be pre-typed:
 	// nvidia-vgpu-vfio.ko default_vgpu_params handles vgpu_params at VM start!
@@ -137,7 +148,7 @@ func TestCapkeeper_Defect2B_TypeAutoSingleStoppedVMNeverPretyped(t *testing.T) {
 
 func TestCapkeeper_ExplicitConfigOverridesPVETypes(t *testing.T) {
 	bwBDF, _ := devices.ParsePF("0000:04:00.0")
-	rh := newCapkeeperTestHost("0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
+	rh := newCapkeeperTestHost(t, "0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
 
 	// Stopped Proxmox VMs ask for 1519 and 1521, but explicit cfg pins card to 1525.
 	rh.AddFile("/etc/pve/qemu-server/104.conf", "machine: q35\nhostpci0: 0000:04:00.2,mdev=nvidia-1519,pcie=1\n")
@@ -162,7 +173,7 @@ func TestCapkeeper_ExplicitConfigOverridesPVETypes(t *testing.T) {
 
 func TestCapkeeper_ExplicitVFTypesWithoutVFParamsStillRestores(t *testing.T) {
 	bwBDF, _ := devices.ParsePF("0000:04:00.0")
-	rh := newCapkeeperTestHost("0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
+	rh := newCapkeeperTestHost(t, "0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
 
 	cfg := config.Default()
 	cfg.BDFs = []devices.BDF{bwBDF}
@@ -184,9 +195,9 @@ func TestCapkeeper_ExplicitVFTypesWithoutVFParamsStillRestores(t *testing.T) {
 
 func TestCapkeeper_SingleVFAssignErrorWarnsAndContinues(t *testing.T) {
 	bwBDF, _ := devices.ParsePF("0000:04:00.0")
-	rh := newCapkeeperTestHost("0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
+	rh := newCapkeeperTestHost(t, "0000:04:00.0", []string{"0000:04:00.2", "0000:04:00.3"}, 0)
 
-	// Inject -EIO on VF0's current_vgpu_type write while VF1 succeeds.
+	// Simulate -EIO on VF0's current_vgpu_type write while VF1 succeeds.
 	rh.failPaths["/sys/bus/pci/devices/0000:04:00.2/nvidia/current_vgpu_type"] = errors.New("input/output error")
 
 	cfg := config.Default()

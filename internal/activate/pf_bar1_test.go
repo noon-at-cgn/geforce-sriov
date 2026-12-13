@@ -1041,8 +1041,8 @@ func TestPFBAR1OrderingBeforeVFBAR1AndSurvivalAcrossArmBRescan(t *testing.T) {
 		baseMock.initCard(adaBDF, makeXVEConfig(0x0007fc00, 8), map[uint32]uint32{
 			booter.RegPMCBoot42:  0x194000a1,
 			regUsableFBSizeMiB:   12288,
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
 		})
@@ -1064,7 +1064,9 @@ func TestPFBAR1OrderingBeforeVFBAR1AndSurvivalAcrossArmBRescan(t *testing.T) {
 		cfg.VFs = 4
 		cfg.TensorFP32 = false
 
-		// Run Ada first and verify resource1_resize happens strictly BEFORE BAR0 0x088CE0.
+		// Run Ada first and verify armAdaAmperePreLoad (BAR0 0x088CE0) happens strictly
+		// BEFORE ensurePFBAR1SizeWithRestore (resource1_resize), so geforce_sriov_plm's
+		// pcie_flr() can never clear Tier 2 0x610 back to 0x1001.
 		cardsAda := []CardInfo{InspectCard(host, adaBDF)}
 		var out bytes.Buffer
 		rescanAda, _, err := armCardsPreLoad(host, cfg, cardsAda, fastOpts(&out))
@@ -1086,8 +1088,8 @@ func TestPFBAR1OrderingBeforeVFBAR1AndSurvivalAcrossArmBRescan(t *testing.T) {
 				vfIdx = i
 			}
 		}
-		if pfIdx < 0 || vfIdx < 0 || pfIdx >= vfIdx {
-			t.Fatalf("Ada PF BAR1 resize must occur strictly before VF BAR1 0x088ce0: pfIdx=%d vfIdx=%d order=%v", pfIdx, vfIdx, order)
+		if pfIdx < 0 || vfIdx < 0 || vfIdx >= pfIdx {
+			t.Fatalf("Ada armAdaAmperePreLoad (0x088ce0) must occur strictly before PF BAR1 resize: vfIdx=%d pfIdx=%d order=%v", vfIdx, pfIdx, order)
 		}
 
 		// Run Blackwell and verify PF BAR1 resize happens strictly BEFORE VF ReBAR 0x148 write.
@@ -1149,8 +1151,8 @@ func TestPFBAR1OrderingBeforeVFBAR1AndSurvivalAcrossArmBRescan(t *testing.T) {
 		mock.initCard(adaBDF, makeXVEConfig(0x0007fc00, 8), map[uint32]uint32{
 			booter.RegPMCBoot42:  0x194000a1,
 			regUsableFBSizeMiB:   12288,
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
 		})
@@ -1182,6 +1184,200 @@ func TestPFBAR1OrderingBeforeVFBAR1AndSurvivalAcrossArmBRescan(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "PCI rescan reverted PF BAR1 to 256 MiB") {
 			t.Fatalf("expected reversion recovery warning in log:\n%s", out.String())
+		}
+	})
+}
+
+// Regression tests for AMP-P1-1:
+//  1. armAdaAmperePreLoad (geforce_sriov_plm pcie_flr) MUST run strictly BEFORE
+//     ensurePFBAR1SizeWithRestore so FLR never clears Tier 2 0x610 back to 0x1001.
+//  2. verifyPFBAR1AfterRescan MUST verify PCI config 0x610 FB_SIZE_OVERRIDE_EN
+//     (bit 11 = 0x800) when PFBAR1Armed0x610=true so stale cached sysfs resource
+//     (e.g. HasSRIOV=true with no PCI rescan) can never mask a disarmed 0x610.
+func TestAMPP1_1_PLMOrderingAndVerify0x610(t *testing.T) {
+	t.Run("plm_flr_runs_strictly_before_tier2_0x610_pf_bar1_resize", func(t *testing.T) {
+		ampBDF, _ := devices.ParsePF("0000:01:00.0")
+		const stockCap256MiB uint32 = 0x00001c00 // 64/128/256 MiB only (needs Tier 2 0x610 for 16 GiB)
+
+		fh := sys.NewFakeHost()
+		addFakeCard(fh, fakeCardSpec{
+			bdf: ampBDF.String(), deviceID: 0x2206, hasSRIOV: true, totalVFs: 4, hwTotalVFs: 4, ariCapable: true,
+			resource: makeResourceWithBAR1MiB(256),
+		})
+		realDir, _ := fh.Realpath("/sys/bus/pci/devices/" + ampBDF.String())
+		fh.AddFile(filepath.Join(realDir, "resource1_resize"), "00000000000001c0\n")
+
+		var order []string
+		host := &bar1ResizeHost{
+			FakeHost: fh,
+			onEvent: func(ev string) {
+				order = append(order, ev)
+			},
+		}
+
+		baseMock := newMockPCIAccessor()
+		baseMock.initCard(ampBDF, makeXVEConfig(stockCap256MiB, 8), map[uint32]uint32{
+			booter.RegPMCBoot42:    0x172000a1, // GA102
+			regUsableFBSizeMiB:     10240,      // 10 GiB -> nextPow2 = 16 GiB (idx=14, N=8, 0x610=0x1c01)
+			booter.PLMFeatOvr:      0xffffff8f, // cold-locked -> triggers geforce_sriov_plm + pcie_flr()
+			booter.RegFeatReadout1: 0x00410080, // cold half-rate
+		})
+		baseMock.onBAR0Write = func(_ devices.BDF, _, _ uint32, regs map[uint32]uint32) {
+			if regs[booter.RegSpeedSelect0] == booter.ValSpeedSelect0Full &&
+				regs[booter.RegSpeedSelect1] == booter.ValSpeedSelect1Full {
+				regs[booter.RegFeatReadout1] = 0x00000000
+			}
+		}
+		dynMock := &xveDynamicMockPCI{
+			mockPCIAccessor: baseMock,
+			fh:              fh,
+			stockCap0xbbc:   stockCap256MiB,
+			onWriteEvent: func(desc string) {
+				order = append(order, desc)
+			},
+		}
+		withMockPCIAccessor(t, dynMock)
+		withMockPLMBooterPreparer(t, mockPLMBooterPreparer{
+			info: booter.GspImageInfo{
+				Path:   "/lib/firmware/geforce-sriov/booter/gsp_ga10x.bin",
+				Source: "/lib/firmware/nvidia/620.70.04/gsp_ga10x.bin",
+				Size:   18262168,
+			},
+		})
+
+		fh.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			switch {
+			case name == "modinfo" && len(args) == 1 && args[0] == "geforce_sriov_plm":
+				return sys.ExecResult{Stdout: "filename: /lib/modules/test/updates/dkms/geforce_sriov_plm.ko\n"}, nil
+			case name == "modprobe" && len(args) >= 1 && args[0] == "geforce_sriov_plm":
+				order = append(order, "plm_flr")
+				// Model real hardware pcie_flr() in plm_tx.c: resets 0x610 back to 0x1001
+				// and collapses 0xbbc back to stock 256 MiB, while opening FEAT_OVR PLM.
+				binary.LittleEndian.PutUint32(baseMock.cfg[ampBDF][xve610Reg:xve610Reg+4], 0x00001001)
+				binary.LittleEndian.PutUint32(baseMock.cfg[ampBDF][xveReBARBar1Cap:xveReBARBar1Cap+4], stockCap256MiB)
+				fh.AddFile(filepath.Join(realDir, "resource1_resize"), "00000000000001c0\n")
+				baseMock.bar0[ampBDF][booter.PLMFeatOvr] = booter.PLMOpen
+				return sys.ExecResult{}, nil
+			case name == "modprobe" && reflect.DeepEqual(args, []string{"-r", "geforce_sriov_plm"}):
+				return sys.ExecResult{}, nil
+			default:
+				return sys.ExecResult{}, nil
+			}
+		}
+
+		// Silent desync trigger: HasSRIOV=true, ari=off, vf_bar1=off, tensor_fp32=on.
+		cfg := config.Default()
+		cfg.BDFs = []devices.BDF{ampBDF}
+		cfg.VFs = 4
+		cfg.ARI = false
+		cfg.VFBAR1 = config.VFBAR1Off
+		cfg.TensorFP32 = true
+
+		cards := []CardInfo{InspectCard(host, ampBDF)}
+		var out bytes.Buffer
+		rescan, _, err := armCardsPreLoad(host, cfg, cards, fastOpts(&out))
+		if err != nil {
+			t.Fatalf("armCardsPreLoad failed: %v\nlog:\n%s", err, out.String())
+		}
+		if rescan[ampBDF] {
+			t.Fatalf("expected rescan=false for HasSRIOV=true + ari=off + vf_bar1=off + tensor_fp32=on")
+		}
+		if !cards[0].PFBAR1Armed0x610 {
+			t.Fatalf("expected PFBAR1Armed0x610=true after Tier 2 resize")
+		}
+		if cards[0].BAR1Size != 16384<<20 {
+			t.Fatalf("BAR1Size = %d MiB, want 16384 MiB", cards[0].BAR1Size>>20)
+		}
+		// 0x610 MUST still have FB_SIZE_OVERRIDE_EN (bit 11) + N=8 (0x1c01) set!
+		got610 := binary.LittleEndian.Uint32(baseMock.cfg[ampBDF][xve610Reg : xve610Reg+4])
+		if got610 != 0x00001c01 {
+			t.Fatalf("PCI config 0x610 = 0x%08x after armCardsPreLoad, want 0x00001c01 (PLM FLR must not wipe 0x610)", got610)
+		}
+
+		plmIdx, cfg610Idx, resizeIdx := -1, -1, -1
+		for i, ev := range order {
+			if ev == "plm_flr" && plmIdx < 0 {
+				plmIdx = i
+			}
+			if strings.HasPrefix(ev, "cfg[0x610]=") && cfg610Idx < 0 {
+				cfg610Idx = i
+			}
+			if ev == "resource1_resize=14" && resizeIdx < 0 {
+				resizeIdx = i
+			}
+		}
+		if plmIdx < 0 || cfg610Idx < 0 || resizeIdx < 0 {
+			t.Fatalf("missing expected events: plmIdx=%d cfg610Idx=%d resizeIdx=%d order=%v", plmIdx, cfg610Idx, resizeIdx, order)
+		}
+		if !(plmIdx < cfg610Idx && cfg610Idx < resizeIdx) {
+			t.Fatalf("expected plm_flr < cfg[0x610] < resource1_resize=14, got plmIdx=%d cfg610Idx=%d resizeIdx=%d order=%v",
+				plmIdx, cfg610Idx, resizeIdx, order)
+		}
+	})
+
+	t.Run("verifyPFBAR1AfterRescan_rearms_disarmed_0x610_despite_stale_sysfs_resource", func(t *testing.T) {
+		ampBDF, _ := devices.ParsePF("0000:01:00.0")
+		const stockCap256MiB uint32 = 0x00001c00
+
+		fh := sys.NewFakeHost()
+		// Sysfs resource is STALE at 16 GiB (no PCI rescan ran), while hardware 0x610
+		// was cleared to stock 0x1001 and 0xbbc collapsed to 256 MiB!
+		addFakeCard(fh, fakeCardSpec{
+			bdf: ampBDF.String(), deviceID: 0x2206, hasSRIOV: true, totalVFs: 4, hwTotalVFs: 4,
+			resource: makeResourceWithBAR1MiB(16384),
+		})
+		realDir, _ := fh.Realpath("/sys/bus/pci/devices/" + ampBDF.String())
+		fh.AddFile(filepath.Join(realDir, "resource1_resize"), "00000000000001c0\n")
+
+		host := &bar1ResizeHost{FakeHost: fh}
+		baseMock := newMockPCIAccessor()
+		baseMock.initCard(ampBDF, makeXVEConfig(stockCap256MiB, 8), map[uint32]uint32{
+			booter.RegPMCBoot42: 0x172000a1,
+			regUsableFBSizeMiB:  10240,
+		})
+		dynMock := &xveDynamicMockPCI{
+			mockPCIAccessor: baseMock,
+			fh:              fh,
+			stockCap0xbbc:   stockCap256MiB,
+		}
+
+		card := InspectCard(host, ampBDF)
+		card.PFBAR1TargetMiB = 16384
+		card.PFBAR1Armed0x610 = true
+
+		cfg := config.Default()
+		cfg.BDFs = []devices.BDF{ampBDF}
+		cfg.VFs = 4
+
+		var out bytes.Buffer
+		if err := verifyPFBAR1AfterRescan(dynMock, host, cfg, &card, fastOpts(&out)); err != nil {
+			t.Fatalf("verifyPFBAR1AfterRescan failed: %v\nlog:\n%s", err, out.String())
+		}
+		got610 := binary.LittleEndian.Uint32(baseMock.cfg[ampBDF][xve610Reg : xve610Reg+4])
+		if got610 != 0x00001c01 {
+			t.Fatalf("0x610 = 0x%08x, want 0x00001c01 (re-armed)", got610)
+		}
+		if !card.PFBAR1Armed0x610 {
+			t.Fatalf("expected PFBAR1Armed0x610=true after re-arm")
+		}
+		if !reflect.DeepEqual(host.events, []string{"resource1_resize=14"}) {
+			t.Fatalf("expected resource1_resize=14 re-applied, got %v", host.events)
+		}
+		if !strings.Contains(out.String(), "lost FB_SIZE_OVERRIDE_EN") {
+			t.Fatalf("expected disarmed 0x610 warning in log:\n%s", out.String())
+		}
+
+		// Second call when 0x610 IS armed must be a clean no-op with zero writes.
+		host.events = nil
+		out.Reset()
+		if err := verifyPFBAR1AfterRescan(dynMock, host, cfg, &card, fastOpts(&out)); err != nil {
+			t.Fatalf("second verifyPFBAR1AfterRescan failed: %v", err)
+		}
+		if len(host.events) != 0 {
+			t.Fatalf("expected zero resize writes when 0x610 is already armed, got %v", host.events)
+		}
+		if !strings.Contains(out.String(), "verified PF BAR1 16384 MiB survived") {
+			t.Fatalf("expected clean survival log when 0x610 armed:\n%s", out.String())
 		}
 	})
 }

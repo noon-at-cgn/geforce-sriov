@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: consume RM-provided Static BAR1 P2P DMA windows in R580 nvidia-uvm.ko.
+#
+# R580 RM already populates UvmGpuP2PCapsParams.bar1DmaAddress[0..1] and
+# bar1DmaSize[0..1] while setting peerIds to 0xffffffff (BUS_INVALID_PEER) for
+# Type-2 BAR1 P2P. Stock R580 nvidia-uvm ignores bar1DmaAddress/bar1DmaSize and
+# truncates 0xffffffff into (NvU8)0xff, causing Xid 31 FAULT_UNSUPPORTED_APERTURE
+# during managed-memory P2P migrations. Store the BAR1 DMA windows, route BAR1
+# peers through UVM_APERTURE_SYS_NON_COHERENT with base offset translation, guard
+# against zero-size windows with invalid peer IDs, and teach uvm_mmu.c and
+# uvm_hopper_ce.c to honor the translated BAR1 peer address.
+--- a/nvidia-uvm/uvm_hal_types.h
++++ b/nvidia-uvm/uvm_hal_types.h
+@@ -93,6 +93,11 @@
+ 
+ const char *uvm_aperture_string(uvm_aperture_t aperture);
+ 
++static inline bool uvm_aperture_is_sys(uvm_aperture_t aperture)
++{
++    return (aperture == UVM_APERTURE_SYS) || (aperture == UVM_APERTURE_SYS_NON_COHERENT);
++}
++
+ static bool uvm_aperture_is_peer(uvm_aperture_t aperture)
+ {
+     return (aperture >= UVM_APERTURE_PEER_0) && (aperture < UVM_APERTURE_PEER_MAX);
+--- a/nvidia-uvm/uvm_gpu.h
++++ b/nvidia-uvm/uvm_gpu.h
+@@ -1463,6 +1463,11 @@
+     // iff max(gpu_id_1, gpu_id_2) is EGM-enabled.
+     NvU8 egm_peer_ids[2];
+ 
++    // IOMMU/DMA mappings of peer vidmem via Static BAR1 when Type-2 BAR1 P2P
++    // is active. Address is valid only when size != 0.
++    NvU64 bar1_p2p_dma_base_address[2];
++    NvU64 bar1_p2p_dma_size[2];
++
+     // The link type between the peer parent GPUs, currently either PCIe or
+     // NVLINK.
+     uvm_gpu_link_type_t link_type;
+@@ -1607,4 +1612,8 @@
+ // They must not be the same gpu.
+ uvm_aperture_t uvm_gpu_peer_aperture(uvm_gpu_t *local_gpu, uvm_gpu_t *remote_gpu);
+ 
++// Returns the Static BAR1 P2P DMA window size for local_gpu accessing
++// remote_gpu's vidmem, or 0 if BAR1 P2P is not active for that direction.
++NvU64 uvm_gpu_peer_bar1_dma_size(uvm_gpu_t *local_gpu, uvm_gpu_t *remote_gpu);
++
+ // Returns the physical address for use by accessing_gpu of a vidmem allocation
+--- a/nvidia-uvm/uvm_gpu.c
++++ b/nvidia-uvm/uvm_gpu.c
+@@ -885,6 +885,9 @@
+     else
+         peer_index = 1;
+ 
++    if (parent_peer_caps->bar1_p2p_dma_size[peer_index] != 0)
++        return UVM_APERTURE_SYS_NON_COHERENT;
++
+     return UVM_APERTURE_PEER(parent_peer_caps->peer_ids[peer_index]);
+ }
+ 
+@@ -2395,6 +2398,28 @@
+         goto cleanup;
+     }
+ 
++    if (link_type == UVM_GPU_LINK_PCIE) {
++        uvm_parent_gpu_t *min_gpu = (uvm_parent_id_value(parent_gpu0->id) < uvm_parent_id_value(parent_gpu1->id)) ?
++                                    parent_gpu0 : parent_gpu1;
++        uvm_parent_gpu_t *max_gpu = (min_gpu == parent_gpu0) ? parent_gpu1 : parent_gpu0;
++        NvU64 need0 = max_gpu->max_allocatable_address ? (max_gpu->max_allocatable_address + 1) : 0;
++        NvU64 need1 = min_gpu->max_allocatable_address ? (min_gpu->max_allocatable_address + 1) : 0;
++
++        if (p2p_caps_params.bar1DmaSize[0] < UVM_ALIGN_DOWN(need0, UVM_PAGE_SIZE_2M)) {
++            p2p_caps_params.bar1DmaAddress[0] = 0;
++            p2p_caps_params.bar1DmaSize[0] = 0;
++        }
++        if (p2p_caps_params.bar1DmaSize[1] < UVM_ALIGN_DOWN(need1, UVM_PAGE_SIZE_2M)) {
++            p2p_caps_params.bar1DmaAddress[1] = 0;
++            p2p_caps_params.bar1DmaSize[1] = 0;
++        }
++        if ((p2p_caps_params.bar1DmaSize[0] == 0 && p2p_caps_params.peerIds[0] >= UVM_APERTURE_PEER_MAX) ||
++            (p2p_caps_params.bar1DmaSize[1] == 0 && p2p_caps_params.peerIds[1] >= UVM_APERTURE_PEER_MAX)) {
++            status = NV_ERR_NOT_SUPPORTED;
++            goto cleanup;
++        }
++    }
++
+     status = init_procfs_parent_peer_files(parent_gpu0, parent_gpu1);
+     if (status != NV_OK)
+         goto cleanup;
+@@ -2419,6 +2429,11 @@
+     parent_peer_caps->optimalNvlinkWriteCEs[0] = p2p_caps_params.optimalNvlinkWriteCEs[0];
+     parent_peer_caps->optimalNvlinkWriteCEs[1] = p2p_caps_params.optimalNvlinkWriteCEs[1];
+ 
++    parent_peer_caps->bar1_p2p_dma_base_address[0] = p2p_caps_params.bar1DmaAddress[0];
++    parent_peer_caps->bar1_p2p_dma_base_address[1] = p2p_caps_params.bar1DmaAddress[1];
++    parent_peer_caps->bar1_p2p_dma_size[0] = p2p_caps_params.bar1DmaSize[0];
++    parent_peer_caps->bar1_p2p_dma_size[1] = p2p_caps_params.bar1DmaSize[1];
++
+     return NV_OK;
+ 
+ cleanup:
+@@ -3077,15 +3106,46 @@
+     parent_peer_caps = parent_gpu_peer_caps(local_gpu->parent, remote_gpu->parent);
+     return parent_gpu_peer_aperture(local_gpu->parent, remote_gpu->parent, parent_peer_caps);
+ }
+ 
++NvU64 uvm_gpu_peer_bar1_dma_size(uvm_gpu_t *local_gpu, uvm_gpu_t *remote_gpu)
++{
++    uvm_parent_gpu_peer_t *parent_peer_caps;
++    size_t peer_index;
++
++    if (uvm_gpus_are_smc_peers(local_gpu, remote_gpu))
++        return 0;
++
++    parent_peer_caps = parent_gpu_peer_caps(local_gpu->parent, remote_gpu->parent);
++    peer_index = (uvm_parent_id_cmp(local_gpu->parent->id, remote_gpu->parent->id) < 0) ? 0 : 1;
++
++    return parent_peer_caps->bar1_p2p_dma_size[peer_index];
++}
++
+ uvm_gpu_phys_address_t uvm_gpu_peer_phys_address(uvm_gpu_t *owning_gpu, NvU64 address, uvm_gpu_t *accessing_gpu)
+ {
+     uvm_aperture_t aperture = uvm_gpu_peer_aperture(accessing_gpu, owning_gpu);
+ 
+     if (uvm_parent_gpus_are_direct_connected(accessing_gpu->parent, owning_gpu->parent))
+         address += owning_gpu->parent->peer_address_info.peer_gpa_memory_window_start;
+     else if (uvm_parent_gpus_are_nvswitch_connected(accessing_gpu->parent, owning_gpu->parent))
+         address += owning_gpu->parent->nvswitch_info.fabric_memory_window_start;
++    else if (uvm_aperture_is_sys(aperture)) {
++        uvm_parent_gpu_peer_t *parent_peer_caps = parent_gpu_peer_caps(accessing_gpu->parent, owning_gpu->parent);
++        size_t peer_index = (uvm_parent_id_cmp(accessing_gpu->parent->id, owning_gpu->parent->id) < 0) ? 0 : 1;
++        NvU64 dma_size = parent_peer_caps->bar1_p2p_dma_size[peer_index];
++
++        UVM_ASSERT(dma_size != 0);
++        UVM_ASSERT(address < dma_size);
++
++        if (unlikely(dma_size == 0 || address >= dma_size)) {
++            WARN_ON_ONCE(1);
++            uvm_global_set_fatal_error(NV_ERR_INVALID_ADDRESS);
++            return uvm_gpu_phys_address(aperture,
++                                        parent_peer_caps->bar1_p2p_dma_base_address[peer_index]);
++        }
++
++        address += parent_peer_caps->bar1_p2p_dma_base_address[peer_index];
++    }
+ 
+     return uvm_gpu_phys_address(aperture, address);
+ }
+@@ -3134,6 +3158,37 @@
+     return gpu_peer_caps(gpu0, gpu1)->ref_count;
+ }
+ 
++static bool gpu_phys_address_is_bar1p2p_peer(uvm_gpu_t *gpu, uvm_gpu_phys_address_t address)
++{
++    bool is_peer = false;
++    uvm_parent_processor_mask_t peer_parent_gpus;
++    uvm_parent_gpu_t *peer_parent_gpu;
++
++    if (!uvm_aperture_is_sys(address.aperture))
++        return false;
++
++    uvm_spin_lock(&gpu->peer_info.peer_gpu_lock);
++    uvm_parent_gpus_from_processor_mask(&peer_parent_gpus, &gpu->peer_info.peer_gpu_mask);
++    for_each_parent_gpu_in_mask(peer_parent_gpu, &peer_parent_gpus) {
++        const uvm_parent_gpu_peer_t *peer_caps = parent_gpu_peer_caps(gpu->parent, peer_parent_gpu);
++        const size_t peer_index = (uvm_parent_id_cmp(gpu->parent->id, peer_parent_gpu->id) < 0) ? 0 : 1;
++
++        UVM_ASSERT(peer_caps->ref_count > 0);
++        if (peer_caps->bar1_p2p_dma_size[peer_index] == 0)
++            continue;
++
++        if (address.address >= peer_caps->bar1_p2p_dma_base_address[peer_index] &&
++            address.address < (peer_caps->bar1_p2p_dma_base_address[peer_index] +
++                               peer_caps->bar1_p2p_dma_size[peer_index])) {
++            is_peer = true;
++            break;
++        }
++    }
++    uvm_spin_unlock(&gpu->peer_info.peer_gpu_lock);
++
++    return is_peer;
++}
++
+ bool uvm_gpu_address_is_peer(uvm_gpu_t *gpu, uvm_gpu_address_t address)
+ {
+     if (address.is_virtual) {
+@@ -3177,9 +3231,15 @@
+             uvm_spin_unlock(&gpu->peer_info.peer_gpu_lock);
+ 
+             return true;
+-        } else if (address.aperture == UVM_APERTURE_SYS) {
++        } else if (uvm_aperture_is_sys(address.aperture)) {
+             bool is_peer = false;
+ 
++            if (gpu_phys_address_is_bar1p2p_peer(gpu, uvm_gpu_phys_address(address.aperture, address.address)))
++                return true;
++
++            if (address.aperture != UVM_APERTURE_SYS)
++                return false;
++
+             // GPU uses DMA addresses, which might be translated by IOMMU/SMMU,
+             // either inline, or via ATS.
+             phys_addr = dma_to_phys(&gpu->parent->pci_dev->dev, (dma_addr_t)address.address);
+--- a/nvidia-uvm/uvm_mmu.c
++++ b/nvidia-uvm/uvm_mmu.c
+@@ -2388,23 +2388,45 @@
+     uvm_aperture_t aperture;
+     NvU64 phys_offset;
+     uvm_gpu_identity_mapping_t *peer_mapping;
++    uvm_gpu_phys_address_t phys_address;
++    NvU64 bar1_size = 0;
+ 
+     UVM_ASSERT(gpu->parent->peer_copy_mode < UVM_GPU_PEER_COPY_MODE_COUNT);
+ 
+     if (gpu->parent->peer_copy_mode != UVM_GPU_PEER_COPY_MODE_VIRTUAL || peer->mem_info.size == 0)
+         return NV_OK;
+ 
+-    aperture = uvm_gpu_peer_aperture(gpu, peer);
++    phys_address = uvm_gpu_peer_phys_address(peer, 0, gpu);
++    aperture = phys_address.aperture;
++    phys_offset = phys_address.address;
+     page_size = mmu_biggest_page_size(&gpu->address_space_tree, aperture);
++    if (phys_offset != 0) {
++        NvU64 align = phys_offset & (~phys_offset + 1);
++        if (align < page_size)
++            page_size = uvm_mmu_biggest_page_size_up_to(&gpu->address_space_tree, align);
++    }
++    if (aperture == UVM_APERTURE_SYS_NON_COHERENT) {
++        NvU64 need = peer->mem_info.max_allocatable_address + 1;
++        NvU64 size_align;
++
++        bar1_size = uvm_gpu_peer_bar1_dma_size(gpu, peer);
++        if (bar1_size == 0 || bar1_size < UVM_ALIGN_DOWN(need, UVM_PAGE_SIZE_2M))
++            return NV_ERR_NOT_SUPPORTED;
++        size_align = bar1_size & (~bar1_size + 1);
++        if (size_align < page_size)
++            page_size = uvm_mmu_biggest_page_size_up_to(&gpu->address_space_tree, size_align);
++    }
++    if (page_size == 0 || !IS_ALIGNED(phys_offset, page_size))
++        return NV_ERR_INVALID_ADDRESS;
+     size = UVM_ALIGN_UP(peer->mem_info.max_allocatable_address + 1, page_size);
++    if (aperture == UVM_APERTURE_SYS_NON_COHERENT) {
++        NvU64 bar1_aligned = UVM_ALIGN_DOWN(bar1_size, page_size);
++
++        if (bar1_aligned == 0)
++            return NV_ERR_NOT_SUPPORTED;
++        size = min(size, bar1_aligned);
++    }
+     peer_mapping = uvm_gpu_get_peer_mapping(gpu, peer->id);
+-    phys_offset = 0ULL;
+-
+-    if (uvm_parent_gpus_are_nvswitch_connected(gpu->parent, peer->parent)) {
+-        // Add the 47-bit physical address routing bits for this peer to the
+-        // generated PTEs
+-        phys_offset = peer->parent->nvswitch_info.fabric_memory_window_start;
+-    }
+ 
+     UVM_ASSERT(page_size);
+     UVM_ASSERT(size);
+--- a/nvidia-uvm/uvm_hopper_ce.c
++++ b/nvidia-uvm/uvm_hopper_ce.c
+@@ -28,18 +28,30 @@
+ #include "uvm_conf_computing.h"
+ #include "clc8b5.h"
+ 
++#ifndef NVC8B5_SET_SRC_PHYS_MODE_TARGET_NONCOHERENT_SYSMEM
++#define NVC8B5_SET_SRC_PHYS_MODE_TARGET_NONCOHERENT_SYSMEM (0x00000002)
++#endif
++#ifndef NVC8B5_SET_DST_PHYS_MODE_TARGET_NONCOHERENT_SYSMEM
++#define NVC8B5_SET_DST_PHYS_MODE_TARGET_NONCOHERENT_SYSMEM (0x00000002)
++#endif
++
+ static NvU32 ce_aperture(uvm_aperture_t aperture)
+ {
+     BUILD_BUG_ON(HWCONST(C8B5, SET_SRC_PHYS_MODE, TARGET, LOCAL_FB) !=
+                  HWCONST(C8B5, SET_DST_PHYS_MODE, TARGET, LOCAL_FB));
+     BUILD_BUG_ON(HWCONST(C8B5, SET_SRC_PHYS_MODE, TARGET, COHERENT_SYSMEM) !=
+                  HWCONST(C8B5, SET_DST_PHYS_MODE, TARGET, COHERENT_SYSMEM));
++    BUILD_BUG_ON(HWCONST(C8B5, SET_SRC_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM) !=
++                 HWCONST(C8B5, SET_DST_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM));
+     BUILD_BUG_ON(HWCONST(C8B5, SET_SRC_PHYS_MODE, TARGET, PEERMEM) !=
+                  HWCONST(C8B5, SET_DST_PHYS_MODE, TARGET, PEERMEM));
+ 
+     if (aperture == UVM_APERTURE_SYS) {
+         return HWCONST(C8B5, SET_SRC_PHYS_MODE, TARGET, COHERENT_SYSMEM);
+     }
++    else if (aperture == UVM_APERTURE_SYS_NON_COHERENT) {
++        return HWCONST(C8B5, SET_SRC_PHYS_MODE, TARGET, NONCOHERENT_SYSMEM);
++    }
+     else if (aperture == UVM_APERTURE_VID) {
+         return HWCONST(C8B5, SET_SRC_PHYS_MODE, TARGET, LOCAL_FB);
+     }

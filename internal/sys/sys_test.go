@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -167,5 +168,74 @@ func TestRealHostRun(t *testing.T) {
 	resFail, err := h.Run(context.Background(), "sh", "-c", "exit 7")
 	if err == nil || resFail.ExitCode != 7 {
 		t.Fatalf("expected exit 7, got res=%+v err=%v", resFail, err)
+	}
+}
+
+func TestAtomicWriteFileChmodToleranceOnVFATOnly(t *testing.T) {
+	origStatfs := statfsType
+	origChmod := chmodFile
+	t.Cleanup(func() {
+		statfsType = origStatfs
+		chmodFile = origChmod
+	})
+
+	// 1. VFAT (MSDOS_SUPER_MAGIC = 0x4d44) tolerates EPERM and ENOTSUP on Chmod.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"vfat_eperm", &os.PathError{Op: "chmod", Path: "tmp", Err: syscall.EPERM}},
+		{"vfat_enotsup", &os.PathError{Op: "chmod", Path: "tmp", Err: syscall.ENOTSUP}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			statfsType = func(string) (uint64, error) { return msdosSuperMagic, nil }
+			chmodFile = func(*os.File, fs.FileMode) error { return tc.err }
+
+			target := filepath.Join(dir, "go")
+			if err := AtomicWriteFile(target, []byte("#!/bin/bash\n"), 0o755); err != nil {
+				t.Fatalf("expected VFAT AtomicWriteFile to tolerate %v, got: %v", tc.err, err)
+			}
+			got, err := os.ReadFile(target)
+			if err != nil || string(got) != "#!/bin/bash\n" {
+				t.Fatalf("file content = %q (%v)", got, err)
+			}
+		})
+	}
+
+	// 2. VFAT still fails on unrelated errors like EIO.
+	t.Run("vfat_eio_fails", func(t *testing.T) {
+		dir := t.TempDir()
+		statfsType = func(string) (uint64, error) { return msdosSuperMagic, nil }
+		chmodFile = func(*os.File, fs.FileMode) error { return syscall.EIO }
+
+		if err := AtomicWriteFile(filepath.Join(dir, "fail"), []byte("x"), 0o644); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("expected EIO failure on VFAT, got: %v", err)
+		}
+	})
+
+	// 3. Non-VFAT filesystems (ext4, tmpfs, xfs, btrfs) MUST still fail on EPERM and clean up temp file.
+	for _, tc := range []struct {
+		name  string
+		magic uint64
+	}{
+		{"ext4", 0xef53},
+		{"tmpfs", 0x01021994},
+		{"xfs", 0x58465342},
+		{"btrfs", 0x9123683e},
+	} {
+		t.Run(tc.name+"_eperm_fails", func(t *testing.T) {
+			dir := t.TempDir()
+			statfsType = func(string) (uint64, error) { return tc.magic, nil }
+			chmodFile = func(*os.File, fs.FileMode) error { return syscall.EPERM }
+
+			err := AtomicWriteFile(filepath.Join(dir, "nope"), []byte("x"), 0o644)
+			if !errors.Is(err, syscall.EPERM) {
+				t.Fatalf("expected EPERM on %s, got: %v", tc.name, err)
+			}
+			if entries, rerr := os.ReadDir(dir); rerr != nil || len(entries) != 0 {
+				t.Fatalf("expected temp file cleaned up on failure, got %d entries (%v)", len(entries), rerr)
+			}
+		})
 	}
 }

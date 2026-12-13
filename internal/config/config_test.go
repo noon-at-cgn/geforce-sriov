@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -772,27 +773,31 @@ func TestConfigVFParamsFormattingAndExplicitVFTypes(t *testing.T) {
 	cfg := Default()
 	cfg.BDFs = []devices.BDF{ada, bw}
 	cfg.VFBAR1 = VFBAR1Auto
-	cfg.FRLPerCard[bw] = FRLOff
+	cfg.FRLPerCard[ada] = FRLDefault
 
 	if cfg.HasAnyExplicitVFTypes() {
 		t.Fatalf("expected HasAnyExplicitVFTypes=false on default type=auto config")
 	}
-	wantDefault := "0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
+	// Default() has p2p=on (enable_p2p_on_fractional_profile=1) and best-effort FRL=off (frame_rate_limiter=0).
+	// ada overrides frame_rate_cap=default so frame_rate_limiter=0 is omitted on ada, present on bw.
+	wantDefault := "0000:03:00.0=enable_p2p_on_fractional_profile=1,linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=enable_p2p_on_fractional_profile=1,frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
 	if got := cfg.FormatDefaultVGPUParams(); got != wantDefault {
 		t.Fatalf("FormatDefaultVGPUParams() = %q, want %q", got, wantDefault)
 	}
 
 	cfg.VFBAR1PerCard[ada] = VFBAR1Off
+	cfg.P2P = P2POff
 	wantBWOnly := "0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
 	if got := cfg.FormatDefaultVGPUParams(); got != wantBWOnly {
-		t.Fatalf("FormatDefaultVGPUParams(ada vf_bar1=off) = %q, want %q", got, wantBWOnly)
+		t.Fatalf("FormatDefaultVGPUParams(ada vf_bar1=off, p2p=off) = %q, want %q", got, wantBWOnly)
 	}
 
 	cfg.VFBAR1 = VFBAR1Off
+	cfg.FRL = FRLDefault
 	cfg.FRLPerCard = map[devices.BDF]FRLMode{}
 	wantIntOptOnly := "0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1"
 	if got := cfg.FormatDefaultVGPUParams(); got != wantIntOptOnly {
-		t.Fatalf("FormatDefaultVGPUParams(vf_bar1=off, frl=default) = %q, want %q", got, wantIntOptOnly)
+		t.Fatalf("FormatDefaultVGPUParams(vf_bar1=off, p2p=off, frl=default) = %q, want %q", got, wantIntOptOnly)
 	}
 	cfgEmpty := cfg
 	cfgEmpty.BDFs = nil
@@ -809,4 +814,242 @@ func TestConfigVFParamsFormattingAndExplicitVFTypes(t *testing.T) {
 	if !cfg.HasAnyExplicitVFTypes() {
 		t.Fatalf("expected HasAnyExplicitVFTypes=true when VFTypesPerCard set")
 	}
+}
+
+func TestConfigFormatDefaultVGPUParams32GPUsFitsKernelBuffer(t *testing.T) {
+	cfg := Default()
+	cfg.VFBAR1 = VFBAR1Auto
+	cfg.FRL = FRLOff
+	for i := 0; i < 32; i++ {
+		pf, err := devices.ParsePF(fmt.Sprintf("0000:%02x:00.0", i+1))
+		if err != nil {
+			t.Fatalf("parse pf %d: %v", i, err)
+		}
+		cfg.BDFs = append(cfg.BDFs, pf)
+	}
+	got := cfg.FormatDefaultVGPUParams()
+	clauses := strings.Split(got, ";")
+	if len(clauses) != 32 {
+		t.Fatalf("32-GPU FormatDefaultVGPUParams() clause count = %d, want 32", len(clauses))
+	}
+	// Must fit inside gs_default_vgpu_params[4096] with room for '\n' and '\0' (len < 4095).
+	if len(got) >= 4095 {
+		t.Fatalf("32-GPU FormatDefaultVGPUParams() len = %d, exceeds kernel buffer limit 4094", len(got))
+	}
+	if len(got) <= 1024 {
+		t.Fatalf("expected 32-GPU FormatDefaultVGPUParams() len > 1024 to exercise enlarged buffer, got %d", len(got))
+	}
+}
+
+func TestWaveDConfigHostDisplayGPUHostFBDevFRLAndFractionalP2P(t *testing.T) {
+	ada, _ := devices.ParsePF("0000:03:00.0")
+	bw, _ := devices.ParsePF("0000:04:00.0")
+
+	t.Run("default_frl_off_under_best_effort_and_explicit_on_default", func(t *testing.T) {
+		cfg := Default()
+		cfg.BDFs = []devices.BDF{ada, bw}
+		cfg.SchedulerPerCard[bw] = SchedEqualShare
+
+		if got := cfg.FRLFor(ada); got != FRLOff {
+			t.Fatalf("default best-effort FRLFor(ada) = %q, want off", got)
+		}
+		if got := cfg.FRLFor(bw); got != FRLDefault {
+			t.Fatalf("default equal-share FRLFor(bw) = %q, want default", got)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(default + equal-share per-card) failed: %v", err)
+		}
+
+		// Explicit frame_rate_cap=on and frame_rate_cap=default both re-enable NVIDIA's 60 FPS cap
+		// and round-trip cleanly through Format -> Parse.
+		for _, rawVal := range []string{"on", "ON", "default"} {
+			res, err := Parse([]byte("bdfs=0000:03:00.0\nframe_rate_cap=" + rawVal + "\n"))
+			if err != nil {
+				t.Fatalf("Parse(frame_rate_cap=%s): %v", rawVal, err)
+			}
+			if got := res.Config.FRLFor(ada); got != FRLDefault {
+				t.Fatalf("frame_rate_cap=%s: FRLFor = %q, want default", rawVal, got)
+			}
+			if params := FormatVFParams(res.Config.VFParamsForCard(ada)); strings.Contains(params, "frame_rate_limiter=0") {
+				t.Fatalf("frame_rate_cap=%s must not emit frame_rate_limiter=0, got %q", rawVal, params)
+			}
+			formatted, err := Format(res.Config)
+			if err != nil {
+				t.Fatalf("Format(frame_rate_cap=%s): %v", rawVal, err)
+			}
+			assertHookCompatible(t, formatted)
+			if !strings.Contains(string(formatted), "frame_rate_cap=default\n") {
+				t.Fatalf("Format(frame_rate_cap=%s) must persist frame_rate_cap=default:\n%s", rawVal, formatted)
+			}
+			rt, err := Parse(formatted)
+			if err != nil || rt.Config.FRLFor(ada) != FRLDefault {
+				t.Fatalf("round-trip frame_rate_cap=%s failed: err=%v frl=%q", rawVal, err, rt.Config.FRLFor(ada))
+			}
+		}
+
+		// Explicit frame_rate_cap=off with non-best-effort scheduler is still refused.
+		badCfg := Default()
+		badCfg.BDFs = []devices.BDF{ada}
+		badCfg.Scheduler = SchedEqualShare
+		badCfg.FRL = FRLOff
+		if err := badCfg.Validate(); err == nil {
+			t.Fatalf("expected explicit frame_rate_cap=off + scheduler=equal-share to fail Validate")
+		}
+	})
+
+	t.Run("fractional_p2p_vgpu_param", func(t *testing.T) {
+		for _, mode := range []string{P2POn, P2PCross} {
+			// Single-GPU host must NEVER emit enable_p2p_on_fractional_profile=1.
+			singleCfg := Default()
+			singleCfg.BDFs = []devices.BDF{ada}
+			singleCfg.P2P = mode
+			if singleCfg.MultiGPUP2PEnabled() {
+				t.Fatalf("p2p=%s single-GPU MultiGPUP2PEnabled() = true, want false", mode)
+			}
+			if single := FormatVFParams(singleCfg.VFParamsForCard(ada)); strings.Contains(single, "enable_p2p_on_fractional_profile") {
+				t.Fatalf("p2p=%s single-GPU must omit enable_p2p_on_fractional_profile: %q", mode, single)
+			}
+
+			// Multi-GPU host emits enable_p2p_on_fractional_profile=1 for non-MIG, omits for MIG.
+			cfg := Default()
+			cfg.BDFs = []devices.BDF{ada, bw}
+			cfg.P2P = mode
+			if !cfg.MultiGPUP2PEnabled() {
+				t.Fatalf("p2p=%s multi-GPU MultiGPUP2PEnabled() = false, want true", mode)
+			}
+			nonMIG := FormatVFParams(cfg.VFParamsForCard(ada))
+			if !strings.Contains(nonMIG, "enable_p2p_on_fractional_profile=1") {
+				t.Fatalf("p2p=%s multi-GPU non-MIG missing enable_p2p_on_fractional_profile=1: %q", mode, nonMIG)
+			}
+			mig := FormatVFParams(cfg.VFParamsForCardWithMIG(bw, true))
+			if strings.Contains(mig, "enable_p2p_on_fractional_profile") {
+				t.Fatalf("p2p=%s MIG card must omit enable_p2p_on_fractional_profile: %q", mode, mig)
+			}
+			defParams := cfg.FormatDefaultVGPUParamsWithMIG(func(b devices.BDF) bool { return b == bw })
+			if !strings.Contains(defParams, ada.String()+"=enable_p2p_on_fractional_profile=1") {
+				t.Fatalf("FormatDefaultVGPUParamsWithMIG missing non-MIG fractional P2P on %s: %q", ada, defParams)
+			}
+			if strings.Contains(defParams, bw.String()+"=enable_p2p_on_fractional_profile=1") {
+				t.Fatalf("FormatDefaultVGPUParamsWithMIG must omit fractional P2P on MIG card %s: %q", bw, defParams)
+			}
+		}
+		offCfg := Default()
+		offCfg.BDFs = []devices.BDF{ada, bw}
+		offCfg.P2P = P2POff
+		if got := FormatVFParams(offCfg.VFParamsForCard(ada)); strings.Contains(got, "enable_p2p_on_fractional_profile") {
+			t.Fatalf("p2p=off must omit enable_p2p_on_fractional_profile: %q", got)
+		}
+	})
+
+	t.Run("type_auto_and_host_display_on", func(t *testing.T) {
+		res, err := Parse([]byte("bdfs=0000:03:00.0,0000:04:00.0\ntype=auto\ntype.0000:04:00.0=AUTO\n"))
+		if err != nil {
+			t.Fatalf("Parse(type=auto): %v", err)
+		}
+		if res.Config.Type != 0 || res.Config.TypeFor(ada) != 0 || res.Config.TypeFor(bw) != 0 {
+			t.Fatalf("expected type=auto to leave Type/TypeFor == 0, got Type=%d ada=%d bw=%d",
+				res.Config.Type, res.Config.TypeFor(ada), res.Config.TypeFor(bw))
+		}
+		if len(res.Warnings) == 0 {
+			t.Fatalf("expected normalization warning for type.0000:04:00.0=AUTO")
+		}
+
+		// HostDisplayOn honors explicit host_display_gpu over boot_vga.
+		hdCfg := Default()
+		hdCfg.BDFs = []devices.BDF{ada, bw}
+		hdCfg.HostDisplay = HostDisplayDesktop
+		if !hdCfg.HostDisplayOn(ada, true) || hdCfg.HostDisplayOn(bw, false) {
+			t.Fatalf("auto HostDisplayOn failed: ada(boot)=%v bw(non-boot)=%v",
+				hdCfg.HostDisplayOn(ada, true), hdCfg.HostDisplayOn(bw, false))
+		}
+		hdCfg.HostDisplayGPU = []devices.BDF{bw}
+		if hdCfg.HostDisplayOn(ada, true) || !hdCfg.HostDisplayOn(bw, false) {
+			t.Fatalf("explicit host_display_gpu HostDisplayOn failed: ada(boot)=%v bw(explicit)=%v",
+				hdCfg.HostDisplayOn(ada, true), hdCfg.HostDisplayOn(bw, false))
+		}
+		hdCfg.HostDisplay = HostDisplayOff
+		if hdCfg.HostDisplayOn(bw, true) {
+			t.Fatalf("host_display=off must return HostDisplayOn=false")
+		}
+	})
+
+	t.Run("host_display_gpu_parse_validate_format", func(t *testing.T) {
+		resAuto, err := Parse([]byte("bdfs=0000:03:00.0\nhost_display=desktop\nhost_display_gpu=AUTO\n"))
+		if err != nil {
+			t.Fatalf("Parse(host_display_gpu=AUTO): %v", err)
+		}
+		if !resAuto.Config.HostDisplayGPUAuto() || len(resAuto.Config.HostDisplayGPU) != 0 {
+			t.Fatalf("expected auto host_display_gpu, got %v", resAuto.Config.HostDisplayGPU)
+		}
+
+		resList, err := Parse([]byte("bdfs=0000:03:00.0,0000:04:00.0\nhost_display=desktop\nhost_display_gpu=03:00.0, 0000:04:00.0\n"))
+		if err != nil {
+			t.Fatalf("Parse(host_display_gpu list): %v", err)
+		}
+		if resList.Config.HostDisplayGPUAuto() || !resList.Config.HasHostDisplayGPU(ada) || !resList.Config.HasHostDisplayGPU(bw) {
+			t.Fatalf("unexpected HostDisplayGPU: %v", resList.Config.HostDisplayGPU)
+		}
+		if !resList.Config.HostUseOn(bw, false) {
+			t.Fatalf("expected HostUseOn(bw, false)=true when bw is in host_display_gpu")
+		}
+		formatted, err := Format(resList.Config)
+		if err != nil {
+			t.Fatalf("Format(host_display_gpu): %v", err)
+		}
+		assertHookCompatible(t, formatted)
+		if !strings.Contains(string(formatted), "host_display_gpu=0000:03:00.0,0000:04:00.0\n") {
+			t.Fatalf("missing canonical host_display_gpu in Format:\n%s", formatted)
+		}
+
+		// Reject VF and duplicate entries.
+		for _, bad := range []string{
+			"host_display_gpu=0000:03:00.4\n",
+			"host_display_gpu=0000:03:00.0,0000:03:00.0\n",
+			"host_display_gpu=not-a-bdf\n",
+		} {
+			if _, err := Parse([]byte(bad)); err == nil {
+				t.Errorf("Parse(%q) should fail", bad)
+			}
+		}
+	})
+
+	t.Run("host_fbdev_parse_validate_format_and_policy", func(t *testing.T) {
+		def := Default()
+		def.HostDisplay = HostDisplayConsole
+		if !def.WantHostFBDev() {
+			t.Fatalf("auto + console should want fbdev=1")
+		}
+		def.HostDisplay = HostDisplayDesktop
+		if def.WantHostFBDev() {
+			t.Fatalf("auto + desktop should want fbdev=0")
+		}
+		def.HostFBDev = HostFBDevOn
+		if !def.WantHostFBDev() {
+			t.Fatalf("host_fbdev=on + desktop should want fbdev=1")
+		}
+		def.HostDisplay = HostDisplayConsole
+		def.HostFBDev = HostFBDevOff
+		if def.WantHostFBDev() {
+			t.Fatalf("host_fbdev=off + console should want fbdev=0")
+		}
+
+		res, err := Parse([]byte("bdfs=0000:03:00.0\nhost_display=desktop\nhost_fbdev=ON\n"))
+		if err != nil {
+			t.Fatalf("Parse(host_fbdev=ON): %v", err)
+		}
+		if res.Config.HostFBDev != HostFBDevOn || !res.Config.WantHostFBDev() {
+			t.Fatalf("unexpected HostFBDev: %q", res.Config.HostFBDev)
+		}
+		formatted, err := Format(res.Config)
+		if err != nil {
+			t.Fatalf("Format(host_fbdev=on): %v", err)
+		}
+		assertHookCompatible(t, formatted)
+		if !strings.Contains(string(formatted), "host_fbdev=on\n") {
+			t.Fatalf("expected host_fbdev=on in formatted config:\n%s", formatted)
+		}
+		if _, err := Parse([]byte("host_fbdev=maybe\n")); err == nil {
+			t.Fatalf("Parse(host_fbdev=maybe) should fail")
+		}
+	})
 }

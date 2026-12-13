@@ -387,7 +387,7 @@ static void write_sysfs(const char *root, const struct machine *m)
 	}
 }
 
-/* A fault injected into one attribution query of one GPU. */
+/* A fault simulated into one attribution query of one GPU. */
 struct fault {
 	const char *cmd; /* id, pci */
 	const char *gpu;
@@ -1062,6 +1062,8 @@ static const struct op ops_subsys_fallback_equal[] = {
 int main(int argc, char **argv)
 {
 	static char big[GS_HOOK_CONFIG_MAX_BYTES + 64];
+	static char many_keys[16384];
+	static char too_many_keys[16384];
 	const char *tmpdir = getenv("TMPDIR");
 	char too_many[600] = "bdfs=";
 
@@ -1096,6 +1098,19 @@ int main(int argc, char **argv)
 	memset(big, '#', sizeof(big) - 1);
 	memcpy(big, AB, strlen(AB));
 	big[sizeof(big) - 1] = '\0';
+
+	/* 250 keys (> old 128 limit, <= 512 MAX_KEYS): must succeed and stay active. */
+	{
+		size_t off = (size_t)snprintf(many_keys, sizeof(many_keys), "%s", AB);
+		for (int i = 0; i < 249 && off + 32 < sizeof(many_keys); i++)
+			off += (size_t)snprintf(many_keys + off, sizeof(many_keys) - off, "k%03d=1\n", i);
+	}
+	/* 513 keys (> 512 MAX_KEYS): must fail closed. */
+	{
+		size_t off = (size_t)snprintf(too_many_keys, sizeof(too_many_keys), "%s", AB);
+		for (int i = 0; i < 512 && off + 32 < sizeof(too_many_keys); i++)
+			off += (size_t)snprintf(too_many_keys + off, sizeof(too_many_keys) - off, "k%03d=1\n", i);
+	}
 
 	const struct scenario scenarios[] = {
 		/* The fixture itself: what every inert scenario must equal. */
@@ -1310,11 +1325,19 @@ int main(int argc, char **argv)
 		{ .name = "bdfs_not_display_class", .config = B01, .version = V580,
 		  .machine = m_not_display, OPS(ops_inert_01),
 		  .log_has = "PCI base class 06 is not display" },
-		{ .name = "invalid_leading_space", .config = " vfs=2\n" AB, .version = V580,
+		{ .name = "active_leading_space", .config = "  vfs=2  \n" AB, .version = V580,
+		  .map_a = true, .map_b = true, .log_has = "active for driver 580.159.01" },
+		{ .name = "active_space_around_equals", .config = "vfs = 2 # inline note\n" AB,
+		  .version = V580, .map_a = true, .map_b = true, .log_has = "active for driver 580.159.01" },
+		{ .name = "active_crlf", .config = "vfs=2\r\nbdfs=0000:01:00.0,0000:02:00.0\r\n",
+		  .version = V580, .map_a = true, .map_b = true, .log_has = "active for driver 580.159.01" },
+		{ .name = "active_250_keys", .config = many_keys, .version = V580,
+		  .map_a = true, .map_b = true, .log_has = "active for driver 580.159.01" },
+		{ .name = "invalid_too_many_keys", .config = too_many_keys, .version = V580,
+		  .log_has = "more than 512 keys" },
+		{ .name = "invalid_embedded_cr", .config = "vfs=2\r3\n" AB, .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_space_around_equals", .config = "vfs = 2\n" AB,
-		  .version = V580, .log_has = "invalid" },
-		{ .name = "invalid_crlf", .config = "vfs=2\r\n" AB, .version = V580,
+		{ .name = "invalid_space_inside_value", .config = "vfs=2 3\n" AB, .version = V580,
 		  .log_has = "invalid" },
 		{ .name = "invalid_duplicate_key", .config = "vfs=2\nvfs=3\n" AB, .version = V580,
 		  .log_has = "invalid" },

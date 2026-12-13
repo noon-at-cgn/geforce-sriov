@@ -357,7 +357,7 @@ func TestEnsureLivepatchCleanRmmodReloadVsBusyVFs(t *testing.T) {
 func TestAdaARIL0ArmingAndVFReBAR(t *testing.T) {
 	adaBDF, _ := devices.ParsePF("0000:03:00.0")
 
-	t.Run("unlocked_plms_fast_skip_arms_ari_msix_rebar_and_routes_vfcount", func(t *testing.T) {
+	t.Run("open_plms_fast_skip_arms_ari_msix_rebar_and_routes_vfcount", func(t *testing.T) {
 		fh := sys.NewFakeHost()
 		addFakeCard(fh, fakeCardSpec{
 			bdf:        "0000:03:00.0",
@@ -382,8 +382,8 @@ func TestAdaARIL0ArmingAndVFReBAR(t *testing.T) {
 		// Trap A: MSI-X hide bit 0x41C[29] initially set.
 		binary.LittleEndian.PutUint32(cfgBytes[0x41c:0x420], 0x20000005)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002, // cold 256 MiB
 		})
@@ -429,7 +429,7 @@ func TestAdaARIL0ArmingAndVFReBAR(t *testing.T) {
 				joined := strings.Join(call.Args, " ")
 				for _, arg := range call.Args[1:] {
 					if strings.HasPrefix(arg, "bdfs=") || strings.HasPrefix(arg, "blackwell_") {
-						t.Fatalf("ARI-unlocked Ada must NOT emit %q: %s", arg, joined)
+						t.Fatalf("ARI-enabled Ada must NOT emit %q: %s", arg, joined)
 					}
 				}
 				if strings.Contains(joined, "vfcount_bdfs=0000:03:00.0") &&
@@ -522,7 +522,7 @@ func TestAdaARIL0ArmingAndVFReBAR(t *testing.T) {
 	})
 }
 
-func TestAmpereARIUnlockedSkipsHelperAndHighVFUsesVFCount(t *testing.T) {
+func TestAmpereARIActiveSkipsHelperAndHighVFUsesVFCount(t *testing.T) {
 	ampBDF, _ := devices.ParsePF("0000:01:00.0")
 
 	t.Run("ampere_le_16_vfs_skips_geforce_sriov_ko", func(t *testing.T) {
@@ -549,8 +549,8 @@ func TestAmpereARIUnlockedSkipsHelperAndHighVFUsesVFCount(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		binary.LittleEndian.PutUint32(cfgBytes[0x41c:0x420], booter.CfgMSIXHideMask)
 		mockPCI.initCard(ampBDF, cfgBytes, map[uint32]uint32{
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
 		})
@@ -571,7 +571,7 @@ func TestAmpereARIUnlockedSkipsHelperAndHighVFUsesVFCount(t *testing.T) {
 		}
 		for _, call := range fh.Calls {
 			if call.Name == "modprobe" && len(call.Args) > 0 && call.Args[0] == "geforce_sriov" {
-				t.Fatalf("Ampere <=16 VFs with ARI unlocked must skip geforce_sriov.ko, got %+v", call)
+				t.Fatalf("Ampere <=16 VFs with ARI active must skip geforce_sriov.ko, got %+v", call)
 			}
 		}
 		// 12 VFs -> auto VF BAR1 scales to 2048 MiB (n=5 -> 0x02100005).
@@ -594,8 +594,8 @@ func TestAmpereARIUnlockedSkipsHelperAndHighVFUsesVFCount(t *testing.T) {
 		cfgBytes := make([]byte, 0x1000)
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(ampBDF, cfgBytes, map[uint32]uint32{
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
 		})
@@ -917,11 +917,13 @@ func TestGap3HeterogeneousStateMachine(t *testing.T) {
 			return sys.ExecResult{}, nil
 		}
 
-		// Clear vf_types (wantMixed=false) with VFBAR1=off and no type so only -shm 0 transition triggers refusal.
+		// Clear vf_types (wantMixed=false) with VFBAR1=off, P2P=off, FRL=default and no type so only -shm 0 transition triggers refusal.
 		cfg := config.Default()
 		cfg.BDFs = []devices.BDF{adaBDF}
 		cfg.VFs = 3
 		cfg.VFBAR1 = config.VFBAR1Off
+		cfg.P2P = config.P2POff
+		cfg.FRL = config.FRLDefault
 
 		var out bytes.Buffer
 		err := configureCardsVFs(context.Background(), fh, cfg, []CardInfo{InspectCard(fh, adaBDF)}, fastOpts(&out))
@@ -1346,11 +1348,11 @@ func mustParseBDF(t *testing.T, s string) devices.BDF {
 	return b
 }
 
-func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
+func TestAdaAmpereTensorFP32Rate(t *testing.T) {
 	adaBDF, _ := devices.ParsePF("0000:03:00.0")
 	ampBDF, _ := devices.ParsePF("0000:01:00.0")
 
-	t.Run("unlocked_half_rate_writes_ss0_ss1_and_verifies_readback", func(t *testing.T) {
+	t.Run("open_half_rate_writes_ss0_ss1_and_verifies_readback", func(t *testing.T) {
 		fh := sys.NewFakeHost()
 		addFakeCard(fh, fakeCardSpec{
 			bdf: "0000:03:00.0", deviceID: 0x2783, hasSRIOV: false, ariCapable: true,
@@ -1360,9 +1362,9 @@ func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:    0x194000a1,
-			booter.PLMSriovARI:     booter.PLMUnlocked,
-			booter.PLMVFBAR1:       booter.PLMUnlocked,
-			booter.PLMFeatOvr:      booter.PLMUnlocked,
+			booter.PLMSriovARI:     booter.PLMOpen,
+			booter.PLMVFBAR1:       booter.PLMOpen,
+			booter.PLMFeatOvr:      booter.PLMOpen,
 			booter.RegFeatReadout1: 0x01111111, // half-rate
 			booter.RegHideLatch:    booter.ValHideARI,
 			booter.RegVFBAR1Size:   0x02100002,
@@ -1407,7 +1409,7 @@ func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
 		mockAmp := newMockPCIAccessor()
 		mockAmp.initCard(ampBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:    0x172000a1,
-			booter.PLMFeatOvr:      booter.PLMUnlocked,
+			booter.PLMFeatOvr:      booter.PLMOpen,
 			booter.RegFeatReadout1: 0x01111111,
 		})
 		mockAmp.onBAR0Write = mockPCI.onBAR0Write
@@ -1445,7 +1447,7 @@ func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:    0x194000a1,
-			booter.PLMFeatOvr:      booter.PLMUnlocked,
+			booter.PLMFeatOvr:      booter.PLMOpen,
 			booter.RegFeatReadout1: 0x00000000, // already full rate
 		})
 		withMockPCIAccessor(t, mockPCI)
@@ -1484,8 +1486,8 @@ func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:  0x194000a1,
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.PLMFeatOvr:    0xffffff8f, // locked
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
@@ -1503,7 +1505,7 @@ func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("locked PLMFeatOvr must be non-fatal, got err: %v", err)
 		}
-		if !rescan[adaBDF] || !cards[0].ARIUnlocked {
+		if !rescan[adaBDF] || !cards[0].ARIActive {
 			t.Fatalf("ARI/VF-ReBAR must still succeed when PLMFeatOvr is locked: rescan=%v card=%+v", rescan, cards[0])
 		}
 		if got := mockPCI.bar0[adaBDF][booter.RegHideLatch]; got != booter.ValEnableARI {
@@ -1533,8 +1535,8 @@ func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:  0x194000a1,
-			booter.PLMSriovARI:   booter.PLMUnlocked,
-			booter.PLMVFBAR1:     booter.PLMUnlocked,
+			booter.PLMSriovARI:   booter.PLMOpen,
+			booter.PLMVFBAR1:     booter.PLMOpen,
 			booter.PLMFeatOvr:    0xbadf5040, // PRI fault
 			booter.RegHideLatch:  booter.ValHideARI,
 			booter.RegVFBAR1Size: 0x02100002,
@@ -1568,9 +1570,9 @@ func TestAdaAmpereTensorFP32Unlock(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:    0x194000a1,
-			booter.PLMSriovARI:     booter.PLMUnlocked,
-			booter.PLMVFBAR1:       booter.PLMUnlocked,
-			booter.PLMFeatOvr:      booter.PLMUnlocked,
+			booter.PLMSriovARI:     booter.PLMOpen,
+			booter.PLMVFBAR1:       booter.PLMOpen,
+			booter.PLMFeatOvr:      booter.PLMOpen,
 			booter.RegFeatReadout1: 0x01111111,
 			booter.RegHideLatch:    booter.ValHideARI,
 			booter.RegVFBAR1Size:   0x02100002,
@@ -1709,18 +1711,18 @@ func TestColdBootTwoServiceHiddenSpliceNoSpuriousReload(t *testing.T) {
 		}
 	})
 
-	t.Run("ari_unlocked_ada_transitions_cleanly_to_vfcount_bdfs", func(t *testing.T) {
+	t.Run("ari_active_ada_transitions_cleanly_to_vfcount_bdfs", func(t *testing.T) {
 		fh := sys.NewFakeHost()
 		seedTwoServiceColdBoot(fh)
 
 		cAda := InspectCard(fh, adaBDF)
 		cBW := InspectCard(fh, bwBDF)
-		// Simulate armCardsPreLoad unlocking ARI on Ada while geforce_sriov was
+		// Simulate armCardsPreLoad enabling ARI on Ada while geforce_sriov was
 		// previously loaded with bdfs=0000:03:00.0.
-		cAda.ARIUnlocked = true
+		cAda.ARIActive = true
 
 		if got := cAda.CardCaps().ChainTotalVFs; got != 1 {
-			t.Fatalf("expected ARI-unlocked Ada CardCaps().ChainTotalVFs=1, got %d", got)
+			t.Fatalf("expected ARI-enabled Ada CardCaps().ChainTotalVFs=1, got %d", got)
 		}
 
 		cfg := config.Default()
@@ -1731,17 +1733,17 @@ func TestColdBootTwoServiceHiddenSpliceNoSpuriousReload(t *testing.T) {
 
 		lp := PlanLivepatch(cfg, []CardInfo{cAda, cBW})
 		if len(lp.BDFs) != 0 {
-			t.Fatalf("ARI-unlocked Ada must leave bdfs= empty, got %v", lp.BDFs)
+			t.Fatalf("ARI-enabled Ada must leave bdfs= empty, got %v", lp.BDFs)
 		}
 		wantVFCount := []devices.BDF{adaBDF, bwBDF}
 		if !reflect.DeepEqual(lp.BlackwellBDFs, wantVFCount) {
-			t.Fatalf("ARI-unlocked Ada must route into vfcount_bdfs=%v, got %v", wantVFCount, lp.BlackwellBDFs)
+			t.Fatalf("ARI-enabled Ada must route into vfcount_bdfs=%v, got %v", wantVFCount, lp.BlackwellBDFs)
 		}
 		if lp.BlackwellVFs != 4 {
 			t.Fatalf("expected vfcount_vfs=4, got %d", lp.BlackwellVFs)
 		}
 		if mp := lp.CardPlans[adaBDF]; mp.UseLivepatch || !mp.UseVFCount {
-			t.Fatalf("unexpected MechPlan for ARI-unlocked Ada: %+v", mp)
+			t.Fatalf("unexpected MechPlan for ARI-enabled Ada: %+v", mp)
 		}
 	})
 }
@@ -1762,7 +1764,7 @@ func withMockPLMBooterPreparer(t *testing.T, prep plmBooterPreparer) {
 	t.Cleanup(func() { defaultPLMBooterPreparer = prev })
 }
 
-func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
+func TestPLMHelperExecutionAndTensorState(t *testing.T) {
 	adaBDF, _ := devices.ParsePF("0000:03:00.0")
 
 	t.Run("locked_plms_unloads_geforce_sriov_runs_and_unloads_plm_helper_arms_ari_and_tensor_active", func(t *testing.T) {
@@ -1815,9 +1817,9 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 				return sys.ExecResult{}, nil
 			case name == "modprobe" && len(args) >= 1 && args[0] == "geforce_sriov_plm":
 				// Simulate SEC2 Booter opening all 3 requested PLMs in BAR0!
-				mockPCI.bar0[adaBDF][booter.PLMSriovARI] = booter.PLMUnlocked
-				mockPCI.bar0[adaBDF][booter.PLMVFBAR1] = booter.PLMUnlocked
-				mockPCI.bar0[adaBDF][booter.PLMFeatOvr] = booter.PLMUnlocked
+				mockPCI.bar0[adaBDF][booter.PLMSriovARI] = booter.PLMOpen
+				mockPCI.bar0[adaBDF][booter.PLMVFBAR1] = booter.PLMOpen
+				mockPCI.bar0[adaBDF][booter.PLMFeatOvr] = booter.PLMOpen
 				return sys.ExecResult{}, nil
 			case name == "modprobe" && reflect.DeepEqual(args, []string{"-r", "geforce_sriov_plm"}):
 				return sys.ExecResult{}, nil
@@ -1838,8 +1840,8 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("armCardsPreLoad failed: %v\nlog:\n%s", err, out.String())
 		}
-		if !rescan[adaBDF] || !cards[0].ARIUnlocked {
-			t.Fatalf("expected ARIUnlocked=true and rescan=true, got card=%+v rescan=%v\nlog:\n%s", cards[0], rescan, out.String())
+		if !rescan[adaBDF] || !cards[0].ARIActive {
+			t.Fatalf("expected ARIActive=true and rescan=true, got card=%+v rescan=%v\nlog:\n%s", cards[0], rescan, out.String())
 		}
 
 		wantSeq := []string{
@@ -1913,8 +1915,8 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("missing geforce_sriov_plm must degrade gracefully, got err: %v", err)
 		}
-		if rescan[adaBDF] || cards[0].ARIUnlocked {
-			t.Fatalf("expected fallback with ARIUnlocked=false, rescan=false; got card=%+v rescan=%v", cards[0], rescan)
+		if rescan[adaBDF] || cards[0].ARIActive {
+			t.Fatalf("expected fallback with ARIActive=false, rescan=false; got card=%+v rescan=%v", cards[0], rescan)
 		}
 		if !strings.Contains(out.String(), "falling back to legacy 4-VF mode") {
 			t.Fatalf("expected fallback warning, got:\n%s", out.String())
@@ -1970,8 +1972,8 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 		if !sawUnload {
 			t.Fatalf("expected defer modprobe -r geforce_sriov_plm even when modprobe failed")
 		}
-		if rescan[adaBDF] || cards[0].ARIUnlocked {
-			t.Fatalf("expected fallback when PLM unlock failed")
+		if rescan[adaBDF] || cards[0].ARIActive {
+			t.Fatalf("expected fallback when PLM update failed")
 		}
 		st := ReadTensorFP32State(fh)
 		if got := st[adaBDF]; got != "skipped:plm-helper-failed" {
@@ -1979,7 +1981,7 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 		}
 	})
 
-	t.Run("already_unlocked_warm_reactivate_skips_plm_helper_completely", func(t *testing.T) {
+	t.Run("already_open_warm_reactivate_skips_plm_helper_completely", func(t *testing.T) {
 		fh := sys.NewFakeHost()
 		addFakeCard(fh, fakeCardSpec{
 			bdf: "0000:03:00.0", deviceID: 0x2783, hasSRIOV: false, numVFs: 0, ariCapable: true,
@@ -1989,9 +1991,9 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 		binary.LittleEndian.PutUint16(cfgBytes[0x04:0x06], pciCommandMemory)
 		mockPCI.initCard(adaBDF, cfgBytes, map[uint32]uint32{
 			booter.RegPMCBoot42:    0x194000a1,
-			booter.PLMSriovARI:     booter.PLMUnlocked,
-			booter.PLMVFBAR1:       booter.PLMUnlocked,
-			booter.PLMFeatOvr:      booter.PLMUnlocked,
+			booter.PLMSriovARI:     booter.PLMOpen,
+			booter.PLMVFBAR1:       booter.PLMOpen,
+			booter.PLMFeatOvr:      booter.PLMOpen,
 			booter.RegFeatReadout1: 0x00000000,
 			booter.RegHideLatch:    booter.ValHideARI,
 			booter.RegVFBAR1Size:   0x02100002,
@@ -1999,7 +2001,7 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 		withMockPCIAccessor(t, mockPCI)
 
 		fh.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
-			t.Fatalf("warm re-activate with unlocked PLMs must not execute %s %v", name, args)
+			t.Fatalf("warm re-activate with open PLMs must not execute %s %v", name, args)
 			return sys.ExecResult{}, nil
 		}
 
@@ -2012,7 +2014,7 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 			t.Fatalf("warm re-activate failed: %v", err)
 		}
 		if len(fh.Calls) != 0 {
-			t.Fatalf("expected 0 external calls when PLMs already unlocked, got %+v", fh.Calls)
+			t.Fatalf("expected 0 external calls when PLMs already open, got %+v", fh.Calls)
 		}
 		st := ReadTensorFP32State(fh)
 		if got := st[adaBDF]; got != "active" {
@@ -2045,8 +2047,8 @@ func TestPLMUnlockHelperExecutionAndTensorState(t *testing.T) {
 			}
 			if name == "modprobe" && len(args) >= 1 && args[0] == "geforce_sriov_plm" {
 				gotModprobeArgs = append([]string(nil), args...)
-				mockPCI.bar0[adaBDF][booter.PLMSriovARI] = booter.PLMUnlocked
-				mockPCI.bar0[adaBDF][booter.PLMVFBAR1] = booter.PLMUnlocked
+				mockPCI.bar0[adaBDF][booter.PLMSriovARI] = booter.PLMOpen
+				mockPCI.bar0[adaBDF][booter.PLMVFBAR1] = booter.PLMOpen
 				return sys.ExecResult{}, nil
 			}
 			return sys.ExecResult{}, nil

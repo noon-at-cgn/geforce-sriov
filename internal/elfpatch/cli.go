@@ -321,6 +321,10 @@ func runP2PCLI(args []string, stdout, stderr io.Writer) int {
 		for _, name := range rows {
 			site, err := locateObjectRow(obj, name)
 			if err != nil {
+				if name == "p2p-vgx-bar1" && errors.Is(err, errNotFound) && hasR580StaticBar1WithoutVGX(obj) {
+					fmt.Fprintf(stdout, "row=%s skipped=1 reason=not_present_on_early_r580\n", name)
+					continue
+				}
 				fmt.Fprintf(stderr, "geforce-sriov-patch: row %s: %s\n", name, err)
 				return 3
 			}

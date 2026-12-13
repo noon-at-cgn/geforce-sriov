@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/bits"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -35,7 +36,7 @@ const (
 )
 
 // errBAR0Unavailable is returned by osPCIAccessor on non-RealHost (virtual test)
-// hosts when no mock pciAccessor is injected, preventing tests from ever
+// hosts when no mock pciAccessor is provided, preventing tests from ever
 // touching real /sys/bus/pci/devices/*/resource0 files.
 var errBAR0Unavailable = errors.New("BAR0 MMIO unavailable on virtual host")
 
@@ -50,7 +51,7 @@ type pciAccessor interface {
 }
 
 // defaultPCIAccessor is the package-level PCI accessor used by pre-load ARI and
-// VF ReBAR arming. Tests may swap it temporarily to inject a mock implementation.
+// VF ReBAR arming. Tests may swap it temporarily to supply a mock implementation.
 var defaultPCIAccessor pciAccessor = osPCIAccessor{}
 
 // plmBooterPreparer verifies the 3 pinned chip-specific booter blobs and ensures
@@ -65,11 +66,11 @@ type osPLMBooterPreparer struct{}
 
 func (osPLMBooterPreparer) Prepare(host sys.Host, family booter.ChipFamily, preferredDriverVer string) (booter.GspImageInfo, error) {
 	fwDir := rootRel(host, booter.FirmwareDir)
-	if err := booter.VerifyInstalled(fwDir, family); err != nil {
+	if err := booter.VerifyInstalledWithHost(host, fwDir, family); err != nil {
 		return booter.GspImageInfo{}, err
 	}
 	nvDir := rootRel(host, booter.NvidiaFirmwareDir)
-	return booter.EnsureGspImageFrom(fwDir, nvDir, preferredDriverVer, family)
+	return booter.EnsureGspImageFromWithHost(host, fwDir, nvDir, preferredDriverVer, family)
 }
 
 type osPCIAccessor struct{}
@@ -253,13 +254,15 @@ func ensurePCIMemoryEnable(acc pciAccessor, host sys.Host, bdf devices.BDF) erro
 	return writeConfigU16(acc, host, bdf, pciCommandReg, cmd|pciCommandMemory)
 }
 
-// armCardsPreLoad runs pre-load PF BAR1 sizing (Ampere/Ada/Blackwell), Host
-// Level-0 ARI arming (Ampere/Ada), and VF ReBAR sizing (Ampere/Ada/Blackwell)
-// on unbound PFs (Driver == "" && NumVFs == 0) before PlanLivepatch /
-// geforce_sriov load / Arm B empty-bus rescan / nvidia.ko bind.
+// armCardsPreLoad runs pre-load Host Level-0 ARI / VF ReBAR / Tensor-FP32
+// arming and PF BAR1 sizing (Ampere/Ada/Blackwell) on unbound PFs
+// (Driver == "" && NumVFs == 0) before PlanLivepatch / geforce_sriov load /
+// Arm B empty-bus rescan / nvidia.ko bind.
 //
-// PF BAR1 resize always runs FIRST on each unbound PF so it executes before
-// VF BAR1 sizing (0x088CE0/0x148) and before nvidia.ko binds.
+// On Ampere and Ada, armAdaAmperePreLoad runs BEFORE PF BAR1 resize so
+// geforce_sriov_plm's pcie_flr() never clears Tier 2 0x610 FB_SIZE_OVERRIDE
+// back to 0x1001. On Blackwell (no PLM helper / no 0x610 override), PF BAR1
+// resize runs before VF ReBAR sizing (0x148) and before nvidia.ko binds.
 //
 // Returns a map of BDFs whose hardware registers were mutated and therefore need
 // an Arm B empty-bus rescan so Linux's pci_configure_ari() and
@@ -267,14 +270,20 @@ func ensurePCIMemoryEnable(acc pciAccessor, host sys.Host, bdf devices.BDF) erro
 // restoreBridges callback that restores any woken upstream PCIe bridge
 // power/control attributes once pre-load and rescan complete.
 func armCardsPreLoad(host sys.Host, cfg config.Config, cards []CardInfo, opts Options) (map[devices.BDF]bool, func(), error) {
+	return armCardsPreLoadCtx(context.Background(), host, cfg, cards, opts)
+}
+
+func armCardsPreLoadCtx(ctx context.Context, host sys.Host, cfg config.Config, cards []CardInfo, opts Options) (map[devices.BDF]bool, func(), error) {
 	acc := defaultPCIAccessor
 	if acc == nil {
 		acc = osPCIAccessor{}
 	}
 	rescan := make(map[devices.BDF]bool)
+	portableHost := sys.IsPortableChassis(host)
 	var restores []func()
+	var companionRestores []func()
 	addRestore := func(c *CardInfo, fn func()) {
-		if fn == nil || c.Device.Laptop || cfg.D3ColdOff {
+		if fn == nil || c.Device.Laptop || cfg.D3ColdOff || portableHost {
 			return
 		}
 		restores = append(restores, fn)
@@ -285,6 +294,12 @@ func armCardsPreLoad(host sys.Host, cfg config.Config, cards []CardInfo, opts Op
 			return
 		}
 		restored = true
+		// Reprobe unbound companion functions BEFORE restoring upstream bridge
+		// power/control back to "auto" so bridges remain held awake in D0 while
+		// companion drivers (e.g. snd_hda_intel) re-bind.
+		for i := len(companionRestores) - 1; i >= 0; i-- {
+			companionRestores[i]()
+		}
 		for i := len(restores) - 1; i >= 0; i-- {
 			restores[i]()
 		}
@@ -295,24 +310,67 @@ func armCardsPreLoad(host sys.Host, cfg config.Config, cards []CardInfo, opts Op
 		if c.Driver != "" || c.NumVFs != 0 {
 			continue
 		}
-		pfRestore, err := ensurePFBAR1SizeWithRestore(acc, host, cfg, c, opts)
-		addRestore(c, pfRestore)
-		if err != nil {
-			return rescan, restoreBridges, err
-		}
+		// Wake any runtime-suspended PF (for example unlisted laptops) to PCI_D0
+		// before BAR0 MMIO reads or geforce_sriov_plm runs.
+		addRestore(c, wakeSuspendedPF(host, *c, opts))
 		var (
-			need    bool
-			restore func()
+			need         bool
+			restore      func()
+			unboundComps []devices.BDF
+			err          error
 		)
 		switch c.Device.Generation {
 		case devices.GenAda, devices.GenAmpere:
-			need, restore, err = armAdaAmperePreLoad(acc, host, cfg, cards, c, opts)
+			// Run armAdaAmperePreLoad BEFORE PF BAR1 resize so geforce_sriov_plm's
+			// pcie_flr() never clears Tier 2 0x610 FB_SIZE_OVERRIDE back to 0x1001.
+			need, restore, unboundComps, err = armAdaAmperePreLoad(ctx, acc, host, cfg, cards, c, opts)
+			addRestore(c, restore)
+			if err != nil {
+				if len(unboundComps) > 0 && !errors.Is(err, errPLMModulePinned) {
+					reprobeCompanionBDFs(host, c.BDF, unboundComps, opts)
+				}
+				return rescan, restoreBridges, err
+			}
+			pfRestore, pfErr := ensurePFBAR1SizeWithRestore(acc, host, cfg, c, opts)
+			addRestore(c, pfRestore)
+			if pfErr != nil {
+				if len(unboundComps) > 0 {
+					reprobeCompanionBDFs(host, c.BDF, unboundComps, opts)
+				}
+				return rescan, restoreBridges, pfErr
+			}
+			if len(unboundComps) > 0 {
+				if !need {
+					// No Arm B PCI remove/rescan will follow: reprobe unbound companions
+					// (e.g. snd_hda_intel .1) immediately after PLM + PF-BAR1 complete.
+					reprobeCompanionBDFs(host, c.BDF, unboundComps, opts)
+				} else {
+					// Keep companions unbound through Arm B rescanCard() and guarantee
+					// reprobe when restoreBridges() runs after prepareCardsPCIWithRescan.
+					pfBDF := c.BDF
+					comps := append([]devices.BDF(nil), unboundComps...)
+					companionRestores = append(companionRestores, func() {
+						reprobeCompanionBDFs(host, pfBDF, comps, opts)
+					})
+				}
+			}
 		case devices.GenBlackwell:
+			pfRestore, pfErr := ensurePFBAR1SizeWithRestore(acc, host, cfg, c, opts)
+			addRestore(c, pfRestore)
+			if pfErr != nil {
+				return rescan, restoreBridges, pfErr
+			}
 			need, restore, err = armBlackwellVFReBAR(acc, host, cfg, c, opts)
-		}
-		addRestore(c, restore)
-		if err != nil {
-			return rescan, restoreBridges, err
+			addRestore(c, restore)
+			if err != nil {
+				return rescan, restoreBridges, err
+			}
+		default:
+			pfRestore, pfErr := ensurePFBAR1SizeWithRestore(acc, host, cfg, c, opts)
+			addRestore(c, pfRestore)
+			if pfErr != nil {
+				return rescan, restoreBridges, pfErr
+			}
 		}
 		if need {
 			rescan[c.BDF] = true
@@ -339,7 +397,7 @@ func computeAutoVFBAR1MiB(wantVFs int) uint64 {
 	return uint64(1) << (63 - bits.LeadingZeros64(limit))
 }
 
-func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, cards []CardInfo, c *CardInfo, opts Options) (bool, func(), error) {
+func armAdaAmperePreLoad(ctx context.Context, acc pciAccessor, host sys.Host, cfg config.Config, cards []CardInfo, c *CardInfo, opts Options) (bool, func(), []devices.BDF, error) {
 	wantARI := cfg.ARI
 	wantVFBAR1 := cfg.VFBAR1Enabled(c.BDF)
 	wantTensorFP32 := cfg.TensorFP32
@@ -347,7 +405,7 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 		if !opts.DryRun {
 			_ = recordTensorFP32State(host, c.BDF, "off")
 		}
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 	if opts.DryRun {
 		if wantTensorFP32 {
@@ -357,7 +415,7 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 			opts.logf("[dry-run] %s: would probe XVE PLMs (0x%06x/0x%06x), run geforce_sriov_plm if locked, and arm L0 ARI/VF-ReBAR",
 				c.BDF, booter.PLMSriovARI, booter.PLMVFBAR1)
 		}
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 
 	// Wake every upstream PCIe ancestor bridge top-down before BAR0 MMIO reads.
@@ -367,7 +425,7 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 	_ = ensurePCIMemoryEnable(acc, host, c.BDF)
 
 	// Check PMC_BOOT_42 (0x00000a00) for PCIe bus loss (0xffffffff) or PRI fault
-	// before reading PLMs so a valid unlocked PLM value of 0xffffffff is never
+	// before reading PLMs so a valid open PLM value of 0xffffffff is never
 	// confused with PCIe bus loss.
 	pmcBoot42, err := acc.ReadBAR0U32(host, c.BDF, booter.RegPMCBoot42)
 	if err != nil {
@@ -375,23 +433,23 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 			opts.warnf("%s: could not read BAR0 PMC_BOOT_42 0x%06x (%v); falling back to legacy 4-VF mode",
 				c.BDF, booter.RegPMCBoot42, err)
 		}
-		c.ARIUnlocked = false
+		c.ARIActive = false
 		if wantTensorFP32 {
 			_ = recordTensorFP32State(host, c.BDF, "skipped:bar0-unavailable")
 		} else {
 			_ = recordTensorFP32State(host, c.BDF, "off")
 		}
-		return false, restore, nil
+		return false, restore, nil, nil
 	}
 	if pmcBoot42 == 0xffffffff {
-		c.ARIUnlocked = false
-		return false, restore, exitErr(ExitFail,
+		c.ARIActive = false
+		return false, restore, nil, exitErr(ExitFail,
 			"%s: BAR0 PMC_BOOT_42 (0x%06x) read 0xffffffff (PCIe bus loss or device in D3); aborting BAR0 access",
 			c.BDF, booter.RegPMCBoot42)
 	}
 	if booter.IsPRIFault(pmcBoot42) {
-		c.ARIUnlocked = false
-		return false, restore, exitErr(ExitFail,
+		c.ARIActive = false
+		return false, restore, nil, exitErr(ExitFail,
 			"%s: BAR0 PMC_BOOT_42 (0x%06x) returned PRI fault 0x%08x; aborting BAR0 access",
 			c.BDF, booter.RegPMCBoot42, pmcBoot42)
 	}
@@ -405,17 +463,17 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 				opts.warnf("%s: could not read BAR0 PLM 0x%06x (%v); falling back to legacy 4-VF mode",
 					c.BDF, booter.PLMSriovARI, err)
 			}
-			c.ARIUnlocked = false
+			c.ARIActive = false
 			if wantTensorFP32 {
 				_ = recordTensorFP32State(host, c.BDF, "skipped:bar0-unavailable")
 			} else {
 				_ = recordTensorFP32State(host, c.BDF, "off")
 			}
-			return false, restore, nil
+			return false, restore, nil, nil
 		}
 		if booter.IsPRIFault(ariPLM) {
-			c.ARIUnlocked = false
-			return false, restore, exitErr(ExitFail,
+			c.ARIActive = false
+			return false, restore, nil, exitErr(ExitFail,
 				"%s: BAR0 PLM 0x%06x returned PRI fault 0x%08x; aborting BAR0 access",
 				c.BDF, booter.PLMSriovARI, ariPLM)
 		}
@@ -425,17 +483,17 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 				opts.warnf("%s: could not read BAR0 PLM 0x%06x (%v); falling back to legacy 4-VF mode",
 					c.BDF, booter.PLMVFBAR1, err)
 			}
-			c.ARIUnlocked = false
+			c.ARIActive = false
 			if wantTensorFP32 {
 				_ = recordTensorFP32State(host, c.BDF, "skipped:bar0-unavailable")
 			} else {
 				_ = recordTensorFP32State(host, c.BDF, "off")
 			}
-			return false, restore, nil
+			return false, restore, nil, nil
 		}
 		if booter.IsPRIFault(bar1PLM) {
-			c.ARIUnlocked = false
-			return false, restore, exitErr(ExitFail,
+			c.ARIActive = false
+			return false, restore, nil, exitErr(ExitFail,
 				"%s: BAR0 PLM 0x%06x returned PRI fault 0x%08x; aborting BAR0 access",
 				c.BDF, booter.PLMVFBAR1, bar1PLM)
 		}
@@ -447,12 +505,12 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 		featPLM, err = acc.ReadBAR0U32(host, c.BDF, booter.PLMFeatOvr)
 		if err != nil {
 			if !errors.Is(err, errBAR0Unavailable) {
-				opts.warnf("%s: could not read BAR0 PLM 0x%06x (%v); skipping FP32 Tensor unlock",
+				opts.warnf("%s: could not read BAR0 PLM 0x%06x (%v); skipping FP32 Tensor configuration",
 					c.BDF, booter.PLMFeatOvr, err)
 			}
 		} else if booter.IsPRIFault(featPLM) {
-			c.ARIUnlocked = false
-			return false, restore, exitErr(ExitFail,
+			c.ARIActive = false
+			return false, restore, nil, exitErr(ExitFail,
 				"%s: BAR0 PLM 0x%06x returned PRI fault 0x%08x; aborting BAR0 access",
 				c.BDF, booter.PLMFeatOvr, featPLM)
 		} else {
@@ -461,20 +519,21 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 	}
 
 	// Execute one-shot geforce_sriov_plm helper when any required BAR0 PLM is cold-locked.
-	needXVE := (wantARI || wantVFBAR1) && !booter.PLMsUnlocked(ariPLM, bar1PLM)
-	needFeat := wantTensorFP32 && featPLMOK && featPLM != booter.PLMUnlocked
+	needXVE := (wantARI || wantVFBAR1) && !booter.PLMsOpen(ariPLM, bar1PLM)
+	needFeat := wantTensorFP32 && featPLMOK && featPLM != booter.PLMOpen
 	plmHelperRan := false
 	plmHelperWarned := false
 	plmSkipReason := ""
+	var unboundComps []devices.BDF
 
 	if needXVE || needFeat {
 		var ran bool
-		ran, plmSkipReason, plmHelperWarned, err = runPLMUnlockHelper(
-			acc, host, cards, c, wantARI || wantVFBAR1, wantTensorFP32, &ariPLM, &bar1PLM, &featPLM, opts,
+		ran, plmSkipReason, plmHelperWarned, unboundComps, err = runPLMHelperWithCompanions(
+			ctx, acc, host, cards, c, wantARI || wantVFBAR1, wantTensorFP32, &ariPLM, &bar1PLM, &featPLM, opts,
 		)
 		if err != nil {
-			c.ARIUnlocked = false
-			return false, restore, err
+			c.ARIActive = false
+			return false, restore, unboundComps, err
 		}
 		plmHelperRan = ran
 	}
@@ -483,15 +542,15 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 
 	// Group A: ARI / MSI-X / VF ReBAR (gated behind XVE PLMs 0x088FEC and 0x088FE8).
 	if wantARI || wantVFBAR1 {
-		if !booter.PLMsUnlocked(ariPLM, bar1PLM) {
+		if !booter.PLMsOpen(ariPLM, bar1PLM) {
 			if !plmHelperWarned {
 				opts.warnf("%s: XVE PLMs remain locked (0x%06x=0x%08x, 0x%06x=0x%08x); falling back to legacy 4-VF mode",
 					c.BDF, booter.PLMSriovARI, ariPLM, booter.PLMVFBAR1, bar1PLM)
 			}
-			c.ARIUnlocked = false
+			c.ARIActive = false
 		} else {
 			if !plmHelperRan {
-				opts.logf("%s: XVE PLMs already unlocked (0x%06x/0x%06x=0xffffffff); skipping SEC2 booter helper",
+				opts.logf("%s: XVE PLMs already open (0x%06x/0x%06x=0xffffffff); skipping SEC2 booter helper",
 					c.BDF, booter.PLMSriovARI, booter.PLMVFBAR1)
 			}
 
@@ -501,10 +560,10 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 				if err := acc.WriteBAR0U32(host, c.BDF, booter.RegHideLatch, booter.ValEnableARI); err != nil {
 					opts.warnf("%s: writing ARI hide latch 0x%06x failed (%v); falling back to legacy 4-VF mode",
 						c.BDF, booter.RegHideLatch, err)
-					c.ARIUnlocked = false
+					c.ARIActive = false
 					ariWriteFailed = true
 				} else {
-					c.ARIUnlocked = true
+					c.ARIActive = true
 					needsRescan = true
 					opts.logf("%s: armed hardware ARI/SR-IOV latch (BAR0 0x%06x = 0x%08x)",
 						c.BDF, booter.RegHideLatch, booter.ValEnableARI)
@@ -557,7 +616,7 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 		}
 	}
 
-	// Group B: Ampere/Ada 2x FP32-accumulate Tensor Core unlock (BAR0 0x0082381c/0x00823820).
+	// Group B: Ampere/Ada 2x FP32-accumulate Tensor Core rate (BAR0 0x0082381c/0x00823820).
 	// Survives PF FLR and requires no extra PCI rescan on its own.
 	if !wantTensorFP32 {
 		_ = recordTensorFP32State(host, c.BDF, "off")
@@ -566,21 +625,24 @@ func armAdaAmperePreLoad(acc pciAccessor, host sys.Host, cfg config.Config, card
 	} else {
 		tensorState, err := armAdaAmpereTensorFP32(acc, host, c.BDF, featPLM, plmSkipReason, opts)
 		if err != nil {
-			return needsRescan, restore, err
+			return needsRescan, restore, unboundComps, err
 		}
 		if tensorState != "" {
 			_ = recordTensorFP32State(host, c.BDF, tensorState)
 		}
 	}
 
-	return needsRescan, restore, nil
+	return needsRescan, restore, unboundComps, nil
 }
 
-// runPLMUnlockHelper verifies booter firmware (+ stages gsp_ga10x.bin), safely
-// unloads geforce_sriov if loaded with zero active VFs, invokes the one-shot
-// geforce_sriov_plm kernel helper (always unloading it afterwards via defer),
-// and re-reads PMC_BOOT_42 + requested BAR0 PLMs.
-func runPLMUnlockHelper(
+// runPLMHelper verifies booter firmware (+ stages gsp_ga10x.bin), safely
+// unloads geforce_sriov if loaded with zero active VFs, unbinds sibling PCI
+// companion functions (e.g. snd_hda_intel .1) before pcie_flr(), invokes the
+// one-shot geforce_sriov_plm kernel helper (explicitly unloading it afterwards
+// and aborting with ExitColdCycle + prepare-attempt if the kernel module
+// remains pinned), and re-reads PMC_BOOT_42 + requested BAR0 PLMs.
+func runPLMHelper(
+	ctx context.Context,
 	acc pciAccessor,
 	host sys.Host,
 	cards []CardInfo,
@@ -590,9 +652,26 @@ func runPLMUnlockHelper(
 	ariPLM, bar1PLM, featPLM *uint32,
 	opts Options,
 ) (ran bool, skipReason string, warned bool, err error) {
+	ran, skipReason, warned, _, err = runPLMHelperWithCompanions(
+		ctx, acc, host, cards, c, wantXVE, wantTensorFP32, ariPLM, bar1PLM, featPLM, opts,
+	)
+	return ran, skipReason, warned, err
+}
+
+func runPLMHelperWithCompanions(
+	ctx context.Context,
+	acc pciAccessor,
+	host sys.Host,
+	cards []CardInfo,
+	c *CardInfo,
+	wantXVE bool,
+	wantTensorFP32 bool,
+	ariPLM, bar1PLM, featPLM *uint32,
+	opts Options,
+) (ran bool, skipReason string, warned bool, unboundComps []devices.BDF, err error) {
 	family, ok := booter.ChipFamilyForGeneration(c.Device.Generation)
 	if !ok {
-		return false, "unsupported-generation", false, nil
+		return false, "unsupported-generation", false, nil, nil
 	}
 
 	prep := defaultPLMBooterPreparer
@@ -606,44 +685,61 @@ func runPLMUnlockHelper(
 			opts.warnf("%s: XVE PLMs locked (0x%06x=0x%08x, 0x%06x=0x%08x) and booter firmware for %s not ready in %s (%v); falling back to legacy 4-VF mode",
 				c.BDF, booter.PLMSriovARI, *ariPLM, booter.PLMVFBAR1, *bar1PLM, family, booter.FirmwareDir, prepErr)
 		} else {
-			opts.warnf("%s: FEAT_OVR PLM locked (0x%06x=0x%08x) and booter firmware for %s not ready in %s (%v); skipping FP32 Tensor unlock",
+			opts.warnf("%s: FEAT_OVR PLM locked (0x%06x=0x%08x) and booter firmware for %s not ready in %s (%v); skipping FP32 Tensor configuration",
 				c.BDF, booter.PLMFeatOvr, *featPLM, family, booter.FirmwareDir, prepErr)
 		}
-		return false, "booter-missing", true, nil
+		return false, "booter-missing", true, nil, nil
 	}
 	if gspInfo.Staged {
 		opts.logf("%s: staged %s into %s from %s (%d B)", c.BDF, booter.PinnedGspGa10xName, booter.FirmwareDir, gspInfo.Source, gspInfo.Size)
 	}
 
-	ctx := context.Background()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	modRes, modErr := host.Run(ctx, "modinfo", "geforce_sriov_plm")
 	if modErr != nil || modRes.ExitCode != 0 {
 		opts.warnf("%s: geforce_sriov_plm kernel module is not installed (modinfo exit %d); falling back to legacy 4-VF mode",
 			c.BDF, modRes.ExitCode)
-		return false, "plm-helper-missing", true, nil
+		return false, "plm-helper-missing", true, nil, nil
 	}
 
-	if idle, busyBDF, numVFs := allSelectedPFsZeroVFs(host, cards); !idle {
+	if idle, busyBDF, numVFs := allHostPFsZeroVFs(host, cards); !idle {
 		opts.warnf("%s: cannot run geforce_sriov_plm while %s has %d active VF(s); falling back to legacy 4-VF mode",
 			c.BDF, busyBDF, numVFs)
-		return false, "active-vfs", true, nil
+		return false, "active-vfs", true, nil, nil
 	}
 
 	// Unload geforce_sriov before running geforce_sriov_plm so pcie_flr() runs
 	// against raw PCI bus->ops. ensureLivepatch() reloads it afterwards cleanly.
 	if moduleLoaded(host, "geforce_sriov") {
-		opts.logf("%s: unloading geforce_sriov before SEC2 PLM unlock (all managed PFs have sriov_numvfs=0)", c.BDF)
+		opts.logf("%s: unloading geforce_sriov before SEC2 PLM update (all host NVIDIA PFs have sriov_numvfs=0)", c.BDF)
 		rmRes, rmErr := host.Run(ctx, "modprobe", "-r", "geforce_sriov")
 		if rmErr != nil || rmRes.ExitCode != 0 {
 			opts.warnf("%s: modprobe -r geforce_sriov failed (exit %d: %s); skipping geforce_sriov_plm and falling back to legacy 4-VF mode",
 				c.BDF, rmRes.ExitCode, strings.TrimSpace(rmRes.Stderr))
-			return false, "livepatch-unload-failed", true, nil
+			return false, "livepatch-unload-failed", true, nil, nil
 		}
 	}
 
+	// Unbind sibling PCI companion functions (e.g. snd_hda_intel .1, USB-C/UCSI .2/.3)
+	// before geforce_sriov_plm triggers pcie_flr() on PF .0 so shared HDA/codec state
+	// does not time out or go silent. Callers reprobe them once PLM / PF-BAR1 finish.
+	var compErr error
+	unboundComps, compErr = unbindCompanions(host, c, opts)
+	if compErr != nil {
+		reprobeCompanionBDFs(host, c.BDF, unboundComps, opts)
+		opts.warnf("%s: skipping geforce_sriov_plm because companion function could not be unbound (%v); falling back to legacy 4-VF mode", c.BDF, compErr)
+		return false, "companion-unbind-failed", true, nil, nil
+	}
+
 	if runErr := invokePLMModule(ctx, host, c.BDF, wantTensorFP32, opts); runErr != nil {
-		opts.warnf("%s: SEC2 PLM unlock helper failed (%v); falling back to legacy 4-VF mode", c.BDF, runErr)
-		return true, "plm-helper-failed", true, nil
+		if errors.Is(runErr, errPLMModulePinned) {
+			writePLMPinnedPrepareAttempt(host, c.BDF)
+			return true, "plm-pinned", true, nil, runErr
+		}
+		opts.warnf("%s: SEC2 PLM helper failed (%v); falling back to legacy 4-VF mode", c.BDF, runErr)
+		return true, "plm-helper-failed", true, unboundComps, nil
 	}
 
 	// Re-enable PCI_COMMAND_MEMORY if FLR restored it cleared, then re-read BAR0 PLMs.
@@ -651,15 +747,15 @@ func runPLMUnlockHelper(
 	pmcBoot42, rerr := acc.ReadBAR0U32(host, c.BDF, booter.RegPMCBoot42)
 	if rerr != nil {
 		opts.warnf("%s: could not re-read BAR0 PMC_BOOT_42 after geforce_sriov_plm (%v); falling back to legacy 4-VF mode", c.BDF, rerr)
-		return true, "bar0-unavailable", true, nil
+		return true, "bar0-unavailable", true, unboundComps, nil
 	}
 	if pmcBoot42 == 0xffffffff {
-		return true, "bus-lost", true, exitErr(ExitFail,
+		return true, "bus-lost", true, unboundComps, exitErr(ExitFail,
 			"%s: BAR0 PMC_BOOT_42 (0x%06x) read 0xffffffff after geforce_sriov_plm; aborting BAR0 access",
 			c.BDF, booter.RegPMCBoot42)
 	}
 	if booter.IsPRIFault(pmcBoot42) {
-		return true, "pri-fault", true, exitErr(ExitFail,
+		return true, "pri-fault", true, unboundComps, exitErr(ExitFail,
 			"%s: BAR0 PMC_BOOT_42 (0x%06x) returned PRI fault 0x%08x after geforce_sriov_plm; aborting BAR0 access",
 			c.BDF, booter.RegPMCBoot42, pmcBoot42)
 	}
@@ -669,10 +765,10 @@ func runPLMUnlockHelper(
 		if err != nil {
 			opts.warnf("%s: re-reading BAR0 PLM 0x%06x after geforce_sriov_plm failed (%v); falling back to legacy 4-VF mode",
 				c.BDF, booter.PLMSriovARI, err)
-			return true, "bar0-unavailable", true, nil
+			return true, "bar0-unavailable", true, unboundComps, nil
 		}
 		if booter.IsPRIFault(v) {
-			return true, "pri-fault", true, exitErr(ExitFail,
+			return true, "pri-fault", true, unboundComps, exitErr(ExitFail,
 				"%s: BAR0 PLM 0x%06x returned PRI fault 0x%08x after geforce_sriov_plm",
 				c.BDF, booter.PLMSriovARI, v)
 		}
@@ -682,10 +778,10 @@ func runPLMUnlockHelper(
 		if err != nil {
 			opts.warnf("%s: re-reading BAR0 PLM 0x%06x after geforce_sriov_plm failed (%v); falling back to legacy 4-VF mode",
 				c.BDF, booter.PLMVFBAR1, err)
-			return true, "bar0-unavailable", true, nil
+			return true, "bar0-unavailable", true, unboundComps, nil
 		}
 		if booter.IsPRIFault(v) {
-			return true, "pri-fault", true, exitErr(ExitFail,
+			return true, "pri-fault", true, unboundComps, exitErr(ExitFail,
 				"%s: BAR0 PLM 0x%06x returned PRI fault 0x%08x after geforce_sriov_plm",
 				c.BDF, booter.PLMVFBAR1, v)
 		}
@@ -695,28 +791,80 @@ func runPLMUnlockHelper(
 	if wantTensorFP32 {
 		v, err := acc.ReadBAR0U32(host, c.BDF, booter.PLMFeatOvr)
 		if err != nil {
-			opts.warnf("%s: re-reading BAR0 PLM 0x%06x after geforce_sriov_plm failed (%v); skipping FP32 Tensor unlock",
+			opts.warnf("%s: re-reading BAR0 PLM 0x%06x after geforce_sriov_plm failed (%v); skipping FP32 Tensor configuration",
 				c.BDF, booter.PLMFeatOvr, err)
-			return true, "bar0-unavailable", false, nil
+			return true, "bar0-unavailable", false, unboundComps, nil
 		}
 		if booter.IsPRIFault(v) {
-			return true, "pri-fault", true, exitErr(ExitFail,
+			return true, "pri-fault", true, unboundComps, exitErr(ExitFail,
 				"%s: BAR0 PLM 0x%06x returned PRI fault 0x%08x after geforce_sriov_plm",
 				c.BDF, booter.PLMFeatOvr, v)
 		}
 		*featPLM = v
 	}
 
-	if (!wantXVE || booter.PLMsUnlocked(*ariPLM, *bar1PLM)) &&
-		(!wantTensorFP32 || *featPLM == booter.PLMUnlocked) {
-		opts.logf("%s: SEC2 PLM unlock succeeded via geforce_sriov_plm (0x%06x=0x%08x, 0x%06x=0x%08x, 0x%06x=0x%08x)",
+	if (!wantXVE || booter.PLMsOpen(*ariPLM, *bar1PLM)) &&
+		(!wantTensorFP32 || *featPLM == booter.PLMOpen) {
+		opts.logf("%s: SEC2 PLM update succeeded via geforce_sriov_plm (0x%06x=0x%08x, 0x%06x=0x%08x, 0x%06x=0x%08x)",
 			c.BDF, booter.PLMSriovARI, *ariPLM, booter.PLMVFBAR1, *bar1PLM, booter.PLMFeatOvr, *featPLM)
-		return true, "", false, nil
+		return true, "", false, unboundComps, nil
 	}
-	return true, "plm-locked", false, nil
+	return true, "plm-locked", false, unboundComps, nil
+}
+
+var errPLMModulePinned = errors.New("geforce_sriov_plm remains pinned in kernel (unquiesced firmware/DMA)")
+
+func writePrepareAttemptReason(host sys.Host, reason string) {
+	attemptPath := rootRel(host, config.PrepareAttemptPath)
+	bootID, _ := host.BootID()
+	_ = host.MkdirAll(filepath.Dir(attemptPath), 0o755)
+	_ = host.AtomicWriteFile(attemptPath, config.FormatPrepareAttempt(config.PrepareAttempt{
+		BootID: bootID,
+		Reason: reason,
+	}), 0o644)
+}
+
+func writePLMPinnedPrepareAttempt(host sys.Host, bdf devices.BDF) {
+	writePrepareAttemptReason(host,
+		config.PLMPinnedReasonPrefix+bdf.String()+": geforce_sriov_plm pinned (unquiesced firmware/DMA); cold power cycle required")
+}
+
+func plmPinnedError(bdf devices.BDF, rmRes sys.ExecResult, rmErr error, preExisting bool) error {
+	msg := strings.TrimSpace(rmRes.Stderr)
+	if msg == "" && rmErr != nil {
+		msg = rmErr.Error()
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("modprobe -r exit %d", rmRes.ExitCode)
+	}
+	prefix := ""
+	if bdf != (devices.BDF{}) {
+		prefix = bdf.String() + ": "
+	}
+	if preExisting {
+		return &ExitError{
+			Code: ExitColdCycle,
+			Msg:  fmt.Sprintf("%sgeforce_sriov_plm is already loaded and pinned (%s); cold power cycle required before touching GPU", prefix, msg),
+			Err:  errPLMModulePinned,
+		}
+	}
+	return &ExitError{
+		Code: ExitColdCycle,
+		Msg:  fmt.Sprintf("%sgeforce_sriov_plm could not be unloaded (%s) — firmware/DMA retained pinned in kernel; cold power cycle required before touching GPU", prefix, msg),
+		Err:  errPLMModulePinned,
+	}
 }
 
 func invokePLMModule(ctx context.Context, host sys.Host, bdf devices.BDF, tensorFP32 bool, opts Options) error {
+	// If geforce_sriov_plm is already loaded before we invoke it, attempt a clean
+	// unload first; if it stays loaded, it is pinned from an unquiesced GPU run.
+	if moduleLoaded(host, "geforce_sriov_plm") {
+		rmRes, rmErr := host.Run(ctx, "modprobe", "-r", "geforce_sriov_plm")
+		if moduleLoaded(host, "geforce_sriov_plm") {
+			return plmPinnedError(bdf, rmRes, rmErr, true)
+		}
+	}
+
 	args := []string{
 		"geforce_sriov_plm",
 		"targets=" + bdf.String(),
@@ -724,14 +872,19 @@ func invokePLMModule(ctx context.Context, host sys.Host, bdf devices.BDF, tensor
 	}
 	opts.logf("%s: modprobe %s", bdf, strings.Join(args, " "))
 	res, err := host.Run(ctx, "modprobe", args...)
-	defer func() {
-		rmRes, rmErr := host.Run(ctx, "modprobe", "-r", "geforce_sriov_plm")
-		if (rmErr != nil || rmRes.ExitCode != 0) && moduleLoaded(host, "geforce_sriov_plm") {
-			opts.warnf("%s: modprobe -r geforce_sriov_plm failed (exit %d: %s)",
-				bdf, rmRes.ExitCode, strings.TrimSpace(rmRes.Stderr))
-		}
-	}()
-	if err != nil || res.ExitCode != 0 {
+
+	// Explicitly unload geforce_sriov_plm (never hide unload failures in a defer).
+	// kernel-plm intentionally pins itself with __module_get(THIS_MODULE) and
+	// exits 0 when firmware fails to quiesce so userspace detects the pin via
+	// modprobe -r failure / retained /sys/module/geforce_sriov_plm and aborts
+	// with ExitColdCycle before touching BAR0, rescanning PCI, or loading nvidia.
+	rmRes, rmErr := host.Run(ctx, "modprobe", "-r", "geforce_sriov_plm")
+	modprobeOK := err == nil && res.ExitCode == 0
+	unloadFailed := rmErr != nil || rmRes.ExitCode != 0
+	if moduleLoaded(host, "geforce_sriov_plm") || (modprobeOK && unloadFailed) {
+		return plmPinnedError(bdf, rmRes, rmErr, false)
+	}
+	if !modprobeOK {
 		msg := strings.TrimSpace(res.Stderr)
 		if msg == "" && err != nil {
 			msg = err.Error()
@@ -754,9 +907,9 @@ func readInstalledDriverVersion(host sys.Host) string {
 }
 
 func armAdaAmpereTensorFP32(acc pciAccessor, host sys.Host, bdf devices.BDF, featPLM uint32, skipReason string, opts Options) (string, error) {
-	if featPLM != booter.PLMUnlocked {
-		opts.warnf("%s: FP32 Tensor unlock skipped: requires 4-slot booter PLM unlock (BAR0 0x%06x=0x%08x, expected 0x%08x)",
-			bdf, booter.PLMFeatOvr, featPLM, booter.PLMUnlocked)
+	if featPLM != booter.PLMOpen {
+		opts.warnf("%s: FP32 Tensor configuration skipped: requires 4-slot booter PLM update (BAR0 0x%06x=0x%08x, expected 0x%08x)",
+			bdf, booter.PLMFeatOvr, featPLM, booter.PLMOpen)
 		if skipReason == "" {
 			skipReason = "plm-locked"
 		}
@@ -766,7 +919,7 @@ func armAdaAmpereTensorFP32(acc pciAccessor, host sys.Host, bdf devices.BDF, fea
 	readout1, err := acc.ReadBAR0U32(host, bdf, booter.RegFeatReadout1)
 	if err != nil {
 		if !errors.Is(err, errBAR0Unavailable) {
-			opts.warnf("%s: reading FP32 Tensor readout 0x%06x failed (%v); skipping FP32 Tensor unlock",
+			opts.warnf("%s: reading FP32 Tensor readout 0x%06x failed (%v); skipping FP32 Tensor configuration",
 				bdf, booter.RegFeatReadout1, err)
 		}
 		return "skipped:bar0-unavailable", nil
@@ -805,7 +958,7 @@ func armAdaAmpereTensorFP32(acc pciAccessor, host sys.Host, bdf devices.BDF, fea
 			bdf, booter.RegFeatReadout1, after)
 	}
 	if booter.TensorFP32FullRate(after) {
-		opts.logf("%s: unlocked 2x FP32-accumulate Tensor Core rate (BAR0 0x%06x=0x%08x, 0x%06x=0x%08x; readout 0x%06x=0x%08x, full-rate verified)",
+		opts.logf("%s: enabled 2x FP32-accumulate Tensor Core rate (BAR0 0x%06x=0x%08x, 0x%06x=0x%08x; readout 0x%06x=0x%08x, full-rate verified)",
 			bdf, booter.RegSpeedSelect0, booter.ValSpeedSelect0Full, booter.RegSpeedSelect1, booter.ValSpeedSelect1Full, booter.RegFeatReadout1, after)
 		return "active", nil
 	}

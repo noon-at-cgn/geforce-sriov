@@ -1,6 +1,7 @@
 package booter
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"debug/elf"
 	"encoding/hex"
@@ -12,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
 
 const (
@@ -45,7 +48,13 @@ type GspImageInfo struct {
 // required 4096-byte .fwsignature_{ad10x,ga10x} section for family (or at least
 // one of them when family is empty).
 func ValidateGspImage(filePath string, family ChipFamily) (GspImageInfo, error) {
-	fi, err := os.Stat(filePath)
+	return ValidateGspImageWithHost(sys.NewRealHost("", ""), filePath, family)
+}
+
+// ValidateGspImageWithHost is the sys.Host-isolated equivalent of ValidateGspImage.
+func ValidateGspImageWithHost(h sys.Host, filePath string, family ChipFamily) (GspImageInfo, error) {
+	h = defaultHost(h)
+	fi, err := h.Stat(filePath)
 	if err != nil {
 		return GspImageInfo{}, err
 	}
@@ -56,11 +65,25 @@ func ValidateGspImage(filePath string, family ChipFamily) (GspImageInfo, error) 
 		return GspImageInfo{}, fmt.Errorf("%s is too small (%d B) to be an ELF64 GSP image", filePath, fi.Size())
 	}
 
-	ef, err := elf.Open(filePath)
-	if err != nil {
-		return GspImageInfo{}, fmt.Errorf("parse ELF %s: %w", filePath, err)
+	var ef *elf.File
+	var sha string
+	if isRealHost(h) {
+		ef, err = elf.Open(filePath)
+		if err != nil {
+			return GspImageInfo{}, fmt.Errorf("parse ELF %s: %w", filePath, err)
+		}
+		defer ef.Close()
+	} else {
+		data, rerr := h.ReadFile(filePath)
+		if rerr != nil {
+			return GspImageInfo{}, rerr
+		}
+		ef, err = elf.NewFile(bytes.NewReader(data))
+		if err != nil {
+			return GspImageInfo{}, fmt.Errorf("parse ELF %s: %w", filePath, err)
+		}
+		sha = sha256Hex(data)
 	}
-	defer ef.Close()
 
 	if ef.Class != elf.ELFCLASS64 || ef.Data != elf.ELFDATA2LSB {
 		return GspImageInfo{}, fmt.Errorf("%s is not a 64-bit little-endian ELF (class=%v data=%v)", filePath, ef.Class, ef.Data)
@@ -102,9 +125,11 @@ func ValidateGspImage(filePath string, family ChipFamily) (GspImageInfo, error) 
 		return GspImageInfo{}, fmt.Errorf("unsupported booter chip family %q", family)
 	}
 
-	sha, err := fileSHA256(filePath)
-	if err != nil {
-		return GspImageInfo{}, err
+	if sha == "" {
+		sha, err = fileSHA256WithHost(h, filePath)
+		if err != nil {
+			return GspImageInfo{}, err
+		}
 	}
 	pinned := fi.Size() == PinnedGspGa10xSize && sha == PinnedGspGa10xSHA256
 
@@ -123,7 +148,14 @@ func ValidateGspImage(filePath string, family ChipFamily) (GspImageInfo, error) 
 // searching /lib/firmware/nvidia/*/gsp_ga10x.bin (and sibling pinned locations)
 // if absent.
 func EnsureGspImage(fwDir string, family ChipFamily) (GspImageInfo, error) {
-	return EnsureGspImageFrom(fwDir, NvidiaFirmwareDir, "", family)
+	return EnsureGspImageWithHost(sys.NewRealHost("", ""), fwDir, family)
+}
+
+// EnsureGspImageWithHost is the sys.Host-isolated equivalent of EnsureGspImage.
+func EnsureGspImageWithHost(h sys.Host, fwDir string, family ChipFamily) (GspImageInfo, error) {
+	h = defaultHost(h)
+	nvidiaFwDir := h.RootPath(strings.TrimPrefix(NvidiaFirmwareDir, "/"))
+	return EnsureGspImageFromWithHost(h, fwDir, nvidiaFwDir, "", family)
 }
 
 // EnsureGspImageFrom ensures a valid ELF64 gsp_ga10x.bin is staged in fwDir.
@@ -134,15 +166,21 @@ func EnsureGspImage(fwDir string, family ChipFamily) (GspImageInfo, error) {
 //  3. preferredDriverVer under nvidiaFwDir (when non-empty).
 //  4. Newest version directory under nvidiaFwDir containing a valid ELF64 gsp_ga10x.bin.
 func EnsureGspImageFrom(fwDir, nvidiaFwDir, preferredDriverVer string, family ChipFamily) (GspImageInfo, error) {
+	return EnsureGspImageFromWithHost(sys.NewRealHost("", ""), fwDir, nvidiaFwDir, preferredDriverVer, family)
+}
+
+// EnsureGspImageFromWithHost is the sys.Host-isolated equivalent of EnsureGspImageFrom.
+func EnsureGspImageFromWithHost(h sys.Host, fwDir, nvidiaFwDir, preferredDriverVer string, family ChipFamily) (GspImageInfo, error) {
+	h = defaultHost(h)
 	dst := filepath.Join(fwDir, PinnedGspGa10xName)
-	if info, err := ValidateGspImage(dst, family); err == nil {
+	if info, err := ValidateGspImageWithHost(h, dst, family); err == nil {
 		return info, nil
 	}
 
-	candidates := collectGspCandidates(nvidiaFwDir, preferredDriverVer)
+	candidates := collectGspCandidatesWithHost(h, nvidiaFwDir, preferredDriverVer)
 	var firstValid *GspImageInfo
 	for _, cand := range candidates {
-		info, err := ValidateGspImage(cand, family)
+		info, err := ValidateGspImageWithHost(h, cand, family)
 		if err != nil {
 			continue
 		}
@@ -160,10 +198,10 @@ func EnsureGspImageFrom(fwDir, nvidiaFwDir, preferredDriverVer string, family Ch
 		return GspImageInfo{}, fmt.Errorf("%w (checked %s and %s/*/%s)", ErrGspImageNotFound, dst, nvidiaFwDir, PinnedGspGa10xName)
 	}
 
-	if err := os.MkdirAll(fwDir, 0o755); err != nil {
+	if err := h.MkdirAll(fwDir, 0o755); err != nil {
 		return GspImageInfo{}, fmt.Errorf("create booter firmware dir %q: %w", fwDir, err)
 	}
-	if err := copyFileAtomic(firstValid.Path, dst, 0o644); err != nil {
+	if err := copyFileAtomicWithHost(h, firstValid.Path, dst, 0o644); err != nil {
 		return GspImageInfo{}, fmt.Errorf("stage %s -> %s: %w", firstValid.Path, dst, err)
 	}
 	out := *firstValid
@@ -176,17 +214,23 @@ func EnsureGspImageFrom(fwDir, nvidiaFwDir, preferredDriverVer string, family Ch
 // VerifyInstalledWithGsp verifies both the 3 pinned chip-specific derived
 // blobs for family AND a valid ELF64 gsp_ga10x.bin in dir.
 func VerifyInstalledWithGsp(dir string, family ChipFamily) (GspImageInfo, error) {
-	if err := VerifyInstalled(dir, family); err != nil {
+	return VerifyInstalledWithGspWithHost(sys.NewRealHost("", ""), dir, family)
+}
+
+// VerifyInstalledWithGspWithHost is the sys.Host-isolated equivalent of VerifyInstalledWithGsp.
+func VerifyInstalledWithGspWithHost(h sys.Host, dir string, family ChipFamily) (GspImageInfo, error) {
+	h = defaultHost(h)
+	if err := VerifyInstalledWithHost(h, dir, family); err != nil {
 		return GspImageInfo{}, err
 	}
-	info, err := ValidateGspImage(filepath.Join(dir, PinnedGspGa10xName), family)
+	info, err := ValidateGspImageWithHost(h, filepath.Join(dir, PinnedGspGa10xName), family)
 	if err != nil {
 		return GspImageInfo{}, fmt.Errorf("verify %s: %w", PinnedGspGa10xName, err)
 	}
 	return info, nil
 }
 
-func collectGspCandidates(nvidiaFwDir, preferredDriverVer string) []string {
+func collectGspCandidatesWithHost(h sys.Host, nvidiaFwDir, preferredDriverVer string) []string {
 	var out []string
 	seen := make(map[string]bool)
 	add := func(p string) {
@@ -198,18 +242,12 @@ func collectGspCandidates(nvidiaFwDir, preferredDriverVer string) []string {
 		out = append(out, clean)
 	}
 
-	// Check sibling pinned 610.43.03 location if present under the same /lib/firmware root.
-	if nvidiaFwDir != "" {
-		fwRoot := filepath.Dir(filepath.Clean(nvidiaFwDir))
-		add(filepath.Join(fwRoot, "gpu-unlock", PinnedSourceVersion, PinnedGspGa10xName))
-	}
-
 	if preferredDriverVer != "" && nvidiaFwDir != "" {
 		add(filepath.Join(nvidiaFwDir, preferredDriverVer, PinnedGspGa10xName))
 	}
 
 	if nvidiaFwDir != "" {
-		entries, err := os.ReadDir(nvidiaFwDir)
+		entries, err := h.ReadDir(nvidiaFwDir)
 		if err == nil {
 			var dirs []string
 			for _, e := range entries {
@@ -249,7 +287,7 @@ func compareDriverVersionDesc(a, b string) bool {
 }
 
 func splitVersionNums(s string) []int {
-	// Strip any trailing suffix after '-' (e.g. "580.159.01-lab620").
+	// Strip any trailing suffix after '-' (e.g. "580.159.01-custom").
 	base := s
 	if idx := strings.IndexByte(base, '-'); idx >= 0 {
 		base = base[:idx]
@@ -266,20 +304,34 @@ func splitVersionNums(s string) []int {
 	return nums
 }
 
-func fileSHA256(filePath string) (string, error) {
-	f, err := os.Open(filePath)
+func fileSHA256WithHost(h sys.Host, filePath string) (string, error) {
+	if isRealHost(h) {
+		f, err := os.Open(filePath)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		sum := sha256.New()
+		if _, err := io.Copy(sum, f); err != nil {
+			return "", err
+		}
+		return hex.EncodeToString(sum.Sum(nil)), nil
+	}
+	data, err := h.ReadFile(filePath)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return sha256Hex(data), nil
 }
 
-func copyFileAtomic(src, dst string, mode os.FileMode) error {
+func copyFileAtomicWithHost(h sys.Host, src, dst string, mode os.FileMode) error {
+	if !isRealHost(h) {
+		data, err := h.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		return h.AtomicWriteFile(dst, data, mode)
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err

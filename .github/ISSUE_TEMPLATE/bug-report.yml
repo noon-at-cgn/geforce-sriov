@@ -32,7 +32,7 @@ body:
     attributes:
       label: Versions (optional if included in report above)
       description: "`geforce-sriov --version`, `uname -r`, `modinfo -F version nvidia`"
-      placeholder: "geforce-sriov 0.6.0, kernel 6.8, NVIDIA 620.70.04"
+      placeholder: "geforce-sriov 0.6.4, kernel 6.8, NVIDIA 620.70.04"
   - type: checkboxes
     id: privacy
     attributes:

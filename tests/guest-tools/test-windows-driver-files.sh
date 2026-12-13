@@ -90,7 +90,7 @@ $saved = Join-Path (Get-SavedDir '32.0.15.9991') 'example.dll'
 $s1 = Join-Path $root 's1.dll'
 [IO.File]::WriteAllText($s1, 'source one')
 
-[IO.File]::WriteAllText($saved, 'tampered')
+[IO.File]::WriteAllText($saved, 'modified')
 $rc = Quiet { Invoke-Replace 'example.dll' $s1 }
 $msg = (& { Invoke-Replace 'example.dll' $s1 } 6>&1 | Out-String)
 Check ($rc -eq 1 -and (Get-Sha256 $dll) -eq $h0 -and $msg -like '*Nothing was changed*') 'a damaged saved original did not stop the replace with nothing changed'
@@ -120,6 +120,25 @@ Check ((Quiet { Invoke-DriversApply }) -eq 1) 'a mismatch did not exit 1'
 Remove-Item -LiteralPath $dll -Force
 $msg = (& { Invoke-DriversApply } 6>&1 | Out-String)
 Check ((Quiet { Invoke-DriversApply }) -eq 1 -and $msg -like '*example.dll is not in the active driver package*') 'a row file missing from the package did not exit 1'
+
+# Blind-audit Slice 3 P1-1: real driver-rows.tsv must never match Linux literal rows (nvidia-gridd, nvidia_drv.so)
+# on 580.xx or 620.xx Windows guests.
+$script:ROWS = Join-Path (Split-Path -Parent $env:GS_DIR) 'driver-rows.tsv'
+$r580 = @(Get-RowFiles '580.88')
+Check ($r580.Count -eq 1 -and $r580[0] -eq 'nvxdapix.dll') "580.88 Windows row files included non-Windows entries: $($r580 -join ', ')"
+$r620 = @(Get-RowFiles '620.14')
+$u620 = @(Get-UnchangedFiles '620.14')
+Check ($r620.Count -eq 0 -and $u620.Count -eq 1 -and $u620[0] -eq 'nvxdapix.dll') "620.14 Windows row files included non-Windows entries: apply=$($r620 -join ',') unchanged=$($u620 -join ',')"
+$nvx = Join-Path $pkgDir 'nvxdapix.dll'
+[IO.File]::WriteAllBytes($nvx, [byte[]](0..63))
+$global:nv.DriverVersion = '32.0.15.8088'
+$tmpd = New-TempDir
+$plan580 = Get-DriversPlan $tmpd
+Check ($plan580.Rc -eq 0 -and $plan580.Version -eq '580.88' -and $plan580.Skipped.Count -eq 1 -and $plan580.Skipped[0].Name -eq 'nvxdapix.dll') "580.88 Windows Get-DriversPlan failed or looked up Linux rows: Rc=$($plan580.Rc)"
+$global:nv.DriverVersion = '32.0.16.2014'
+$tmpd = New-TempDir
+$plan620 = Get-DriversPlan $tmpd
+Check ($plan620.Rc -eq 0 -and $plan620.Version -eq '620.14' -and $plan620.Items.Count -eq 0 -and $plan620.Unchanged.Count -eq 1 -and $plan620.Unchanged[0] -eq 'nvxdapix.dll') "620.14 Windows Get-DriversPlan failed or looked up Linux rows: Rc=$($plan620.Rc)"
 exit $fail
 EOF2
 "$pwsh" -NoProfile -File "$t/t.ps1" || { echo "windows driver-files: FAILED"; exit 1; }

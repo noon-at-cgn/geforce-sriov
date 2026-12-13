@@ -208,8 +208,14 @@ func parseQEMUCmdline(pid string, args []string) VMInfo {
 		if strings.Contains(arg, "OVMF") || strings.Contains(arg, "edk2") {
 			vm.BIOS = "ovmf"
 		}
-		if strings.HasPrefix(arg, "vfio-pci,") {
-			for _, tok := range strings.Split(arg[len("vfio-pci,"):], ",") {
+		if strings.HasPrefix(arg, "vfio-pci,") || strings.HasPrefix(arg, "driver=vfio-pci,") {
+			rest := arg
+			if strings.HasPrefix(rest, "driver=vfio-pci,") {
+				rest = rest[len("driver=vfio-pci,"):]
+			} else {
+				rest = rest[len("vfio-pci,"):]
+			}
+			for _, tok := range strings.Split(rest, ",") {
 				k, v, ok := strings.Cut(tok, "=")
 				if ok && k == "host" {
 					if bdf, err := devices.ParseBDF(v); err == nil {
@@ -225,6 +231,15 @@ func parseQEMUCmdline(pid string, args []string) VMInfo {
 		if arg == "-cdrom" && i+1 < len(args) && IsGuestToolsISO(args[i+1]) {
 			vm.ISOAttached = true
 			vm.ISOPath = args[i+1]
+		}
+		if arg == "-drive" && i+1 < len(args) && strings.Contains(args[i+1], "media=cdrom") {
+			for _, tok := range strings.Split(args[i+1], ",") {
+				k, v, ok := strings.Cut(tok, "=")
+				if ok && k == "file" && IsGuestToolsISO(v) {
+					vm.ISOAttached = true
+					vm.ISOPath = v
+				}
+			}
 		}
 		if strings.Contains(arg, "X-PciMmio64Mb") {
 			vm.HasOVMFMMIO64 = true

@@ -11,7 +11,7 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
 )
 
-// HostDisplayMode configures host console and desktop support on the boot display GPU.
+// HostDisplayMode configures host console and desktop support on the host display GPU(s).
 type HostDisplayMode string
 
 const (
@@ -19,6 +19,33 @@ const (
 	HostDisplayConsole HostDisplayMode = "console"
 	HostDisplayDesktop HostDisplayMode = "desktop"
 )
+
+// HostDisplayGPUAuto selects automatic display GPU detection for host_display_gpu.
+const HostDisplayGPUAuto = "auto"
+
+// HostFBDevMode controls nvidia_drm's fbdev=0|1 parameter when host display modules load.
+type HostFBDevMode string
+
+const (
+	HostFBDevAuto HostFBDevMode = "auto" // console -> fbdev=1, desktop -> fbdev=0
+	HostFBDevOn   HostFBDevMode = "on"   // force fbdev=1
+	HostFBDevOff  HostFBDevMode = "off"  // force fbdev=0
+)
+
+// NormalizeHostFBDev validates and normalizes host_fbdev ("", "auto", "on", "off").
+func NormalizeHostFBDev(val string) (HostFBDevMode, error) {
+	lv := strings.ToLower(strings.TrimSpace(val))
+	switch HostFBDevMode(lv) {
+	case "", HostFBDevAuto:
+		return HostFBDevAuto, nil
+	case HostFBDevOn:
+		return HostFBDevOn, nil
+	case HostFBDevOff:
+		return HostFBDevOff, nil
+	default:
+		return "", fmt.Errorf("host_fbdev must be auto, on, or off (got %q)", val)
+	}
+}
 
 // SchedulerPolicy selects the NVIDIA vGPU scheduling policy.
 type SchedulerPolicy string
@@ -29,11 +56,13 @@ const (
 	SchedFixedShare SchedulerPolicy = "fixed-share"
 )
 
-// FRLMode controls the best-effort frame-rate limiter.
+// FRLMode controls the best-effort frame-rate limiter (which caps all D3D,
+// Vulkan, OpenGL, and compositor rendering in a VM to 60 FPS / 45 FPS on B types).
 type FRLMode string
 
 const (
 	FRLDefault FRLMode = "default"
+	FRLOn      FRLMode = "on"
 	FRLOff     FRLMode = "off"
 )
 
@@ -128,7 +157,7 @@ type Config struct {
 	VFTypesPerCard    map[devices.BDF][]int
 	Scheduler         SchedulerPolicy // global default ("best-effort")
 	SchedulerPerCard  map[devices.BDF]SchedulerPolicy
-	FRL               FRLMode // optional global default ("default")
+	FRL               FRLMode // optional global override ("" = auto: off under best-effort, default otherwise; explicit: off|on|default)
 	FRLPerCard        map[devices.BDF]FRLMode
 	VFBAR1            string // global default ("auto": auto|off|64m..32g)
 	VFBAR1PerCard     map[devices.BDF]string
@@ -136,11 +165,13 @@ type Config struct {
 	ARI               bool            // default true
 	MSIX              bool            // default true
 	HostDisplay       HostDisplayMode // default "off" (off|console|desktop)
+	HostDisplayGPU    []devices.BDF   // optional explicit display GPU BDF(s); empty = auto
+	HostFBDev         HostFBDevMode   // default "auto" (auto|on|off)
 	HostCUDA          bool            // default false
 	P2P               string          // default "on" per D-DEFAULT-DC-WS (off|on|cross)
 	LiveMigration     bool            // default true per D-DEFAULT-DC-WS
 	DCUnlocks         bool            // default true per D-DEFAULT-DC-WS
-	TensorFP32        bool            // default true per D-DEFAULT-DC-WS (Ampere/Ada 2x FP32-accumulate Tensor Core unlock)
+	TensorFP32        bool            // default true per D-DEFAULT-DC-WS (Ampere/Ada 2x FP32-accumulate Tensor Core rate)
 	BlackwellMIG      bool            // default true per D-DEFAULT-DC-WS (R620+ Blackwell Universal MIG)
 	OpenCScheduler    bool            // default false (zero-timer binary scheduler/nopmudis edit; set openc_scheduler=on for open-C cprm-nostall-nvc.patch)
 	D3ColdOff         bool            // d3cold=off
@@ -157,7 +188,7 @@ func Default() Config {
 		VFTypesPerCard:    make(map[devices.BDF][]int),
 		Scheduler:         SchedBestEffort,
 		SchedulerPerCard:  make(map[devices.BDF]SchedulerPolicy),
-		FRL:               FRLDefault,
+		FRL:               "",
 		FRLPerCard:        make(map[devices.BDF]FRLMode),
 		VFBAR1:            VFBAR1Auto,
 		VFBAR1PerCard:     make(map[devices.BDF]string),
@@ -165,6 +196,7 @@ func Default() Config {
 		ARI:               true,
 		MSIX:              true,
 		HostDisplay:       HostDisplayOff,
+		HostFBDev:         HostFBDevAuto,
 		HostCUDA:          false,
 		P2P:               P2POn,
 		LiveMigration:     true,
@@ -274,6 +306,9 @@ func Parse(data []byte) (ParseResult, error) {
 			return ParseResult{}, fmt.Errorf("line %d: duplicate key %q (first seen on line %d)", lineNo, normKey, prev)
 		}
 		seenKeys[normKey] = lineNo
+		if len(seenKeys) == MaxConfigKeys+1 {
+			warnings = append(warnings, fmt.Sprintf("line %d: config exceeds hook limit of %d keys; extra keys may be ignored by hook", lineNo, MaxConfigKeys))
+		}
 
 		if isPerCard {
 			prefix, _, _ := strings.Cut(normKey, ".")
@@ -442,10 +477,12 @@ func parseFRL(key, val string, lineNo int, warnings *[]string) (FRLMode, error) 
 		*warnings = append(*warnings, fmt.Sprintf("line %d: normalized %s=%q to %q", lineNo, key, val, lv))
 	}
 	switch FRLMode(lv) {
-	case FRLDefault, FRLOff:
-		return FRLMode(lv), nil
+	case FRLDefault, FRLOn:
+		return FRLDefault, nil
+	case FRLOff:
+		return FRLOff, nil
 	default:
-		return "", fmt.Errorf("line %d: %s must be default or off (got %q)", lineNo, key, val)
+		return "", fmt.Errorf("line %d: %s must be off, on, or default (got %q)", lineNo, key, val)
 	}
 }
 
@@ -496,6 +533,13 @@ func applyGlobalKey(cfg *Config, key, val string, lineNo int, warnings *[]string
 		return nil
 
 	case "type":
+		if strings.EqualFold(val, "auto") {
+			if val != "auto" {
+				*warnings = append(*warnings, fmt.Sprintf("line %d: normalized type=%q to \"auto\"", lineNo, val))
+			}
+			cfg.Type = 0
+			return nil
+		}
 		n, err := parseTypeID("type", val, lineNo)
 		if err != nil {
 			return err
@@ -532,6 +576,54 @@ func applyGlobalKey(cfg *Config, key, val string, lineNo int, warnings *[]string
 		default:
 			return fmt.Errorf("line %d: host_display must be off, console, or desktop (got %q)", lineNo, val)
 		}
+
+	case "host_display_gpu":
+		lv := strings.ToLower(val)
+		if lv == HostDisplayGPUAuto {
+			if lv != val {
+				*warnings = append(*warnings, fmt.Sprintf("line %d: normalized host_display_gpu=%q to %q", lineNo, val, lv))
+			}
+			cfg.HostDisplayGPU = nil
+			return nil
+		}
+		parts := strings.Split(val, ",")
+		if len(parts) > devices.MaxPFs {
+			return fmt.Errorf("line %d: host_display_gpu lists %d cards (max %d)", lineNo, len(parts), devices.MaxPFs)
+		}
+		seen := make(map[devices.BDF]bool, len(parts))
+		bdfs := make([]devices.BDF, 0, len(parts))
+		for _, rawPart := range parts {
+			p := strings.TrimSpace(rawPart)
+			if p != rawPart {
+				*warnings = append(*warnings, fmt.Sprintf("line %d: trimmed whitespace inside host_display_gpu list", lineNo))
+			}
+			bdf, err := devices.ParsePF(p)
+			if err != nil {
+				return fmt.Errorf("line %d: host_display_gpu: %w", lineNo, err)
+			}
+			if p != bdf.String() {
+				*warnings = append(*warnings, fmt.Sprintf("line %d: normalized BDF %q to %q", lineNo, p, bdf.String()))
+			}
+			if seen[bdf] {
+				return fmt.Errorf("line %d: duplicate BDF %s in host_display_gpu", lineNo, bdf)
+			}
+			seen[bdf] = true
+			bdfs = append(bdfs, bdf)
+		}
+		cfg.HostDisplayGPU = bdfs
+		return nil
+
+	case "host_fbdev":
+		lv := strings.ToLower(val)
+		if lv != val {
+			*warnings = append(*warnings, fmt.Sprintf("line %d: normalized host_fbdev=%q to %q", lineNo, val, lv))
+		}
+		mode, err := NormalizeHostFBDev(lv)
+		if err != nil {
+			return fmt.Errorf("line %d: %w", lineNo, err)
+		}
+		cfg.HostFBDev = mode
+		return nil
 
 	case "display":
 		lv := strings.ToLower(val)
@@ -629,11 +721,19 @@ func applyGlobalKey(cfg *Config, key, val string, lineNo int, warnings *[]string
 
 	case "d3cold":
 		lv := strings.ToLower(val)
-		if lv != "off" {
-			return fmt.Errorf("line %d: d3cold must be off (got %q)", lineNo, val)
+		if lv != val {
+			*warnings = append(*warnings, fmt.Sprintf("line %d: normalized d3cold=%q to %q", lineNo, val, lv))
 		}
-		cfg.D3ColdOff = true
-		return nil
+		switch lv {
+		case "off":
+			cfg.D3ColdOff = true
+			return nil
+		case "on", "auto":
+			cfg.D3ColdOff = false
+			return nil
+		default:
+			return fmt.Errorf("line %d: d3cold must be auto, on, or off (got %q)", lineNo, val)
+		}
 
 	case "scheduler":
 		p, err := parseScheduler("scheduler", val, lineNo, warnings)
@@ -696,6 +796,13 @@ func applyPerCardKey(cfg *Config, prefix string, bdf devices.BDF, val string, li
 		return nil
 
 	case "type":
+		if strings.EqualFold(val, "auto") {
+			if val != "auto" {
+				*warnings = append(*warnings, fmt.Sprintf("line %d: normalized %s=%q to \"auto\"", lineNo, fullKey, val))
+			}
+			delete(cfg.TypePerCard, bdf)
+			return nil
+		}
 		n, err := parseTypeID(fullKey, val, lineNo)
 		if err != nil {
 			return err
@@ -792,6 +899,24 @@ func (c Config) validate(bootBDFs map[devices.BDF]bool, haveHost bool) error {
 	default:
 		return fmt.Errorf("invalid host_display mode %q (expected off, console, or desktop)", c.HostDisplay)
 	}
+	if len(c.HostDisplayGPU) > devices.MaxPFs {
+		return fmt.Errorf("host_display_gpu lists %d cards (max %d)", len(c.HostDisplayGPU), devices.MaxPFs)
+	}
+	if len(c.HostDisplayGPU) > 0 {
+		seenDisp := make(map[devices.BDF]bool, len(c.HostDisplayGPU))
+		for _, b := range c.HostDisplayGPU {
+			if b.Func != 0 {
+				return fmt.Errorf("host_display_gpu entry %s must be function 0", b)
+			}
+			if seenDisp[b] {
+				return fmt.Errorf("duplicate BDF %s in host_display_gpu", b)
+			}
+			seenDisp[b] = true
+		}
+	}
+	if _, err := NormalizeHostFBDev(string(c.HostFBDev)); err != nil {
+		return err
+	}
 	if _, err := NormalizeP2P(c.P2P); err != nil {
 		return err
 	}
@@ -810,6 +935,15 @@ func (c Config) validate(bootBDFs map[devices.BDF]bool, haveHost bool) error {
 			}
 		}
 	}
+	if len(c.BDFs) == 0 {
+		sched := c.Scheduler
+		if sched == "" {
+			sched = SchedBestEffort
+		}
+		if c.FRL == FRLOff && sched != SchedBestEffort {
+			return fmt.Errorf("frame_rate_cap=off cannot be combined with scheduler %s (only best-effort has a frame-rate cap)", sched)
+		}
+	}
 	for _, bdf := range c.BDFs {
 		if c.FRLFor(bdf) == FRLOff && c.SchedulerFor(bdf) != SchedBestEffort {
 			return fmt.Errorf("frame_rate_cap.%s=off cannot be combined with scheduler %s (only best-effort has a frame-rate cap)", bdf, c.SchedulerFor(bdf))
@@ -819,7 +953,9 @@ func (c Config) validate(bootBDFs map[devices.BDF]bool, haveHost bool) error {
 				return fmt.Errorf("vf_types.%s cannot be combined with host_cuda=on (host CUDA allocates CHID 0 and collides with mixed-size placement 0 with NV_ERR_NO_MEMORY 0x51); re-run with --host-cuda off or --vf-types %s=default", bdf, bdf)
 			}
 			bootConflict := false
-			if haveHost {
+			if len(c.HostDisplayGPU) > 0 {
+				bootConflict = c.KeepBootDisplay() && c.HasHostDisplayGPU(bdf)
+			} else if haveHost {
 				bootConflict = c.KeepBootDisplay() && bootBDFs[bdf]
 			} else {
 				bootConflict = c.KeepBootDisplay() && len(c.BDFs) == 1
@@ -839,7 +975,7 @@ func (c Config) validate(bootBDFs map[devices.BDF]bool, haveHost bool) error {
 }
 
 // Format serializes Config in strict canonical format 100% compatible with hook/gs_hook.c:
-// lowercase BDFs, no spaces around '=', LF endings, deterministic key order, <= 128 keys, <= 65536 bytes.
+// lowercase BDFs, no spaces around '=', LF endings, deterministic key order, <= 512 keys, <= 65536 bytes.
 func Format(cfg Config) ([]byte, error) {
 	var lines []string
 	add := func(k, v string) error {
@@ -903,6 +1039,35 @@ func Format(cfg Config) ([]byte, error) {
 	if err := add("host_display", string(hd)); err != nil {
 		return nil, err
 	}
+	if len(cfg.HostDisplayGPU) > 0 {
+		if len(cfg.HostDisplayGPU) > devices.MaxPFs {
+			return nil, fmt.Errorf("too many host_display_gpu entries (%d > %d)", len(cfg.HostDisplayGPU), devices.MaxPFs)
+		}
+		seenDisp := make(map[devices.BDF]bool, len(cfg.HostDisplayGPU))
+		parts := make([]string, 0, len(cfg.HostDisplayGPU))
+		for _, b := range cfg.HostDisplayGPU {
+			if b.Func != 0 {
+				return nil, fmt.Errorf("host_display_gpu entry %s must be function 0", b)
+			}
+			if seenDisp[b] {
+				return nil, fmt.Errorf("duplicate BDF %s in host_display_gpu", b)
+			}
+			seenDisp[b] = true
+			parts = append(parts, b.String())
+		}
+		if err := add("host_display_gpu", strings.Join(parts, ",")); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.HostFBDev != "" && cfg.HostFBDev != HostFBDevAuto {
+		fbMode, err := NormalizeHostFBDev(string(cfg.HostFBDev))
+		if err != nil {
+			return nil, err
+		}
+		if err := add("host_fbdev", string(fbMode)); err != nil {
+			return nil, err
+		}
+	}
 	if err := add("msix", onOff(cfg.MSIX)); err != nil {
 		return nil, err
 	}
@@ -964,10 +1129,18 @@ func Format(cfg Config) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if cfg.FRL == FRLOff {
+	switch cfg.FRL {
+	case "":
+	case FRLDefault, FRLOn:
+		if err := add("frame_rate_cap", string(FRLDefault)); err != nil {
+			return nil, err
+		}
+	case FRLOff:
 		if err := add("frame_rate_cap", string(FRLOff)); err != nil {
 			return nil, err
 		}
+	default:
+		return nil, fmt.Errorf("invalid frame_rate_cap %q", cfg.FRL)
 	}
 	if !cfg.GuestTools {
 		if err := add("guest_tools", "off"); err != nil {
@@ -1062,11 +1235,17 @@ func Format(cfg Config) ([]byte, error) {
 			}
 		}
 		if f, ok := cfg.FRLPerCard[b]; ok && f != "" {
-			if f != FRLDefault && f != FRLOff {
+			switch f {
+			case FRLDefault, FRLOn:
+				if err := add("frame_rate_cap."+addr, string(FRLDefault)); err != nil {
+					return nil, err
+				}
+			case FRLOff:
+				if err := add("frame_rate_cap."+addr, string(FRLOff)); err != nil {
+					return nil, err
+				}
+			default:
 				return nil, fmt.Errorf("invalid frame_rate_cap.%s=%q", addr, f)
-			}
-			if err := add("frame_rate_cap."+addr, string(f)); err != nil {
-				return nil, err
 			}
 		}
 		if vb, ok := cfg.VFBAR1PerCard[b]; ok && vb != "" {
@@ -1146,12 +1325,23 @@ func (c Config) SchedulerFor(bdf devices.BDF) SchedulerPolicy {
 }
 
 // FRLFor returns the effective frame-rate cap setting for bdf.
+// When unset (""), defaults to FRLOff (frame_rate_limiter=0) under best-effort
+// and FRLDefault under equal-share/fixed-share (which do not apply FRL).
 func (c Config) FRLFor(bdf devices.BDF) FRLMode {
 	if f, ok := c.FRLPerCard[bdf]; ok && f != "" {
+		if f == FRLOn {
+			return FRLDefault
+		}
 		return f
 	}
 	if c.FRL != "" {
+		if c.FRL == FRLOn {
+			return FRLDefault
+		}
 		return c.FRL
+	}
+	if c.SchedulerFor(bdf) == SchedBestEffort {
+		return FRLOff
 	}
 	return FRLDefault
 }
@@ -1180,7 +1370,7 @@ func (c Config) VFBAR1Enabled(bdf devices.BDF) bool {
 }
 
 // VFParam represents a single key=value parameter written to a VF's
-// nvidia/vgpu_params sysfs attribute or injected via nvidia_vgpu_vfio's
+// nvidia/vgpu_params sysfs attribute or applied via nvidia_vgpu_vfio's
 // default_vgpu_params module parameter.
 type VFParam struct {
 	Key   string
@@ -1188,18 +1378,33 @@ type VFParam struct {
 }
 
 const (
-	vfParamFRLKey          = "frame_rate_limiter"
-	vfParamFRLOff          = "0"
-	vfParamLinuxIntOptKey  = "linux_interrupt_optimization"
-	vfParamLinuxIntOptOn   = "1"
-	vfParamBAR1OverrideKey = "override_bar1_size"
-	vfParamBAR1OverrideOn  = "1"
+	vfParamFRLKey           = "frame_rate_limiter"
+	vfParamFRLOff           = "0"
+	vfParamLinuxIntOptKey   = "linux_interrupt_optimization"
+	vfParamLinuxIntOptOn    = "1"
+	vfParamBAR1OverrideKey  = "override_bar1_size"
+	vfParamBAR1OverrideOn   = "1"
+	vfParamFractionalP2PKey = "enable_p2p_on_fractional_profile"
+	vfParamFractionalP2POn  = "1"
 )
 
 // VFParamsForCard returns the deterministic, key-sorted list of nvidia/vgpu_params
-// entries configured for card pf. Always includes linux_interrupt_optimization=1
-// (enables Linux guest RM interrupt event FDs; ignored safely by Windows guests).
+// entries configured for card pf assuming non-MIG fractional/full vGPU operation.
+// Always includes linux_interrupt_optimization=1 (enables Linux guest RM interrupt
+// event FDs; ignored safely by Windows guests), disables the best-effort 60 FPS
+// frame-rate cap by default (frame_rate_limiter=0), sets override_bar1_size=1
+// when VF BAR1 ReBAR is enabled, and enables enable_p2p_on_fractional_profile=1
+// when multi-GPU P2P is active (p2p=on|cross and len(BDFs) >= 2).
 func (c Config) VFParamsForCard(pf devices.BDF) []VFParam {
+	return c.VFParamsForCardWithMIG(pf, false)
+}
+
+// VFParamsForCardWithMIG returns the deterministic, key-sorted list of
+// nvidia/vgpu_params entries configured for card pf. When isMIG is true or
+// fewer than 2 GPUs are selected, enable_p2p_on_fractional_profile=1 is omitted
+// because single-GPU hosts have no inter-GPU P2P and MIG VFs do not support
+// fractional-profile P2P.
+func (c Config) VFParamsForCardWithMIG(pf devices.BDF, isMIG bool) []VFParam {
 	params := []VFParam{
 		{Key: vfParamLinuxIntOptKey, Value: vfParamLinuxIntOptOn},
 	}
@@ -1208,6 +1413,9 @@ func (c Config) VFParamsForCard(pf devices.BDF) []VFParam {
 	}
 	if c.VFBAR1Enabled(pf) {
 		params = append(params, VFParam{Key: vfParamBAR1OverrideKey, Value: vfParamBAR1OverrideOn})
+	}
+	if c.MultiGPUP2PEnabled() && !isMIG {
+		params = append(params, VFParam{Key: vfParamFractionalP2PKey, Value: vfParamFractionalP2POn})
 	}
 	sort.Slice(params, func(i, j int) bool { return params[i].Key < params[j].Key })
 	return params
@@ -1242,19 +1450,27 @@ func FormatVFParams(params []VFParam) string {
 	return strings.Join(parts, ",")
 }
 
+// FormatDefaultVGPUParamsWithMIG builds the nvidia_vgpu_vfio default_vgpu_params
+// string across all selected cards ("bdf=k1=v1,k2=v2;..."), omitting
+// enable_p2p_on_fractional_profile=1 on any card for which isMIG(bdf) returns true.
+func (c Config) FormatDefaultVGPUParamsWithMIG(isMIG func(devices.BDF) bool) string {
+	var clauses []string
+	for _, bdf := range c.BDFs {
+		migCard := isMIG != nil && isMIG(bdf)
+		paramsText := FormatVFParams(c.VFParamsForCardWithMIG(bdf, migCard))
+		if paramsText == "" {
+			continue
+		}
+		clauses = append(clauses, bdf.String()+"="+paramsText)
+	}
+	return strings.Join(clauses, ";")
+}
+
 // FormatDefaultVGPUParams builds the nvidia_vgpu_vfio default_vgpu_params string
 // across all selected cards with configured VF parameters ("bdf=k1=v1,k2=v2;..."),
 // or "" if no selected card needs any VF parameters.
 func (c Config) FormatDefaultVGPUParams() string {
-	var clauses []string
-	for _, bdf := range c.BDFs {
-		payload := FormatVFParams(c.VFParamsForCard(bdf))
-		if payload == "" {
-			continue
-		}
-		clauses = append(clauses, bdf.String()+"="+payload)
-	}
-	return strings.Join(clauses, ";")
+	return c.FormatDefaultVGPUParamsWithMIG(nil)
 }
 
 // HasAnyVFParams reports whether any selected card requires vgpu_params.
@@ -1305,10 +1521,64 @@ func (c Config) WantHostDesktop() bool {
 	return c.HostDisplay == HostDisplayDesktop
 }
 
+// HostDisplayGPUAuto reports whether host_display_gpu is set to automatic detection.
+func (c Config) HostDisplayGPUAuto() bool {
+	return len(c.HostDisplayGPU) == 0
+}
+
+// HasHostDisplayGPU reports whether bdf is explicitly listed in host_display_gpu.
+func (c Config) HasHostDisplayGPU(bdf devices.BDF) bool {
+	for _, b := range c.HostDisplayGPU {
+		if b == bdf {
+			return true
+		}
+	}
+	return false
+}
+
+// HostFBDevPolicy returns the normalized host_fbdev setting ("auto", "on", or "off").
+func (c Config) HostFBDevPolicy() HostFBDevMode {
+	m, err := NormalizeHostFBDev(string(c.HostFBDev))
+	if err != nil {
+		return HostFBDevAuto
+	}
+	return m
+}
+
+// WantHostFBDev reports whether nvidia_drm should be loaded with fbdev=1.
+// Under host_fbdev=auto (default), console mode uses fbdev=1 and desktop mode
+// uses fbdev=0 to avoid fbcon VT-switch lockups on affected kernels.
+func (c Config) WantHostFBDev() bool {
+	switch c.HostFBDevPolicy() {
+	case HostFBDevOn:
+		return true
+	case HostFBDevOff:
+		return false
+	default:
+		return c.HostDisplay == HostDisplayConsole
+	}
+}
+
+// HostDisplayOn reports whether the host keeps console or desktop display
+// active on bdf, honoring explicit host_display_gpu overrides when set and
+// falling back to isBootGPU when host_display_gpu=auto.
+func (c Config) HostDisplayOn(bdf devices.BDF, isBootGPU bool) bool {
+	if !c.KeepBootDisplay() {
+		return false
+	}
+	if len(c.HostDisplayGPU) > 0 {
+		return c.HasHostDisplayGPU(bdf)
+	}
+	return isBootGPU
+}
+
 // HostUseOn reports whether the host itself uses bdf (host CUDA on any card,
-// or host display when bdf is the boot GPU).
-func (c Config) HostUseOn(_ devices.BDF, isBootGPU bool) bool {
-	return c.HostCUDA || (c.KeepBootDisplay() && isBootGPU)
+// or host display when bdf is the boot GPU or explicitly listed in host_display_gpu).
+func (c Config) HostUseOn(bdf devices.BDF, isBootGPU bool) bool {
+	if c.HostCUDA {
+		return true
+	}
+	return c.HostDisplayOn(bdf, isBootGPU)
 }
 
 // P2PMode returns the normalized P2P mode ("off", "on", or "cross"), defaulting
@@ -1325,4 +1595,10 @@ func (c Config) P2PMode() string {
 func (c Config) P2PEnabled() bool {
 	m := c.P2PMode()
 	return m == P2POn || m == P2PCross
+}
+
+// MultiGPUP2PEnabled reports whether multi-GPU P2P is active for this config
+// (p2p=on or p2p=cross with at least two selected GPUs).
+func (c Config) MultiGPUP2PEnabled() bool {
+	return c.P2PEnabled() && len(c.BDFs) >= 2
 }

@@ -39,11 +39,74 @@ function Set-RegVal($path, $name, $value, $type) {
 }
 function Remove-RegVal($path, $name) { Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue }
 function Get-RegSubkeys($path) { Get-ChildItem -LiteralPath $path -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName } }
-function Get-NvDisplayDevices {   # present NVIDIA display devices (also with Code 43), each with its class key resolved from the device
-	foreach ($d in @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\VEN_10DE*' })) {
+function Test-NvClassKey($classKey) {   # excludes Microsoft Basic Display Adapter class keys (MatchingDeviceId PCI\CC_0300, ProviderName Microsoft, basicdisplay.inf / display.inf)
+	if (-not $classKey) { return $false }
+	$matchId = "$(Get-RegVal $classKey 'MatchingDeviceId')"
+	if ($matchId) { return ($matchId -like 'pci\ven_10de*') }
+	$provider = "$(Get-RegVal $classKey 'ProviderName')"
+	if ($provider) { return ($provider -like '*NVIDIA*') }
+	$infPath = "$(Get-RegVal $classKey 'InfPath')"
+	if ($infPath -and $infPath -match '(?:^|[\\/])(?:basic)?display\.inf$') { return $false }
+	$svc = "$(Get-RegVal $classKey 'Service')"
+	if ($svc -and $svc -ieq 'BasicDisplay') { return $false }
+	$desc = "$(Get-RegVal $classKey 'DriverDesc')"
+	if ($desc -and $desc -like '*Basic Display*') { return $false }
+	$true
+}
+function Resolve-NvClassKey($instanceId, $hwIds, [switch]$SkipFallback) {
+	if ($instanceId) {
+		$enumDrv = Get-RegVal ('HKLM:\SYSTEM\CurrentControlSet\Enum\' + $instanceId) 'Driver'
+		if ($enumDrv) {
+			$cand = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $enumDrv
+			if (Test-NvClassKey $cand) { return $cand }
+			return $null
+		}
+	}
+	if ($SkipFallback) { return $null }
+	$idPatterns = @()
+	foreach ($h in @($hwIds)) {
+		if ("$h" -match '^(PCI\\VEN_10DE&DEV_[0-9A-Fa-f]{4})') { $idPatterns += $Matches[1] }
+	}
+	if ("$instanceId" -match '^(PCI\\VEN_10DE&DEV_[0-9A-Fa-f]{4})') { $idPatterns += $Matches[1] }
+	$idPatterns = @($idPatterns | Select-Object -Unique)
+	if (-not $idPatterns.Count) { return $null }
+	foreach ($k in @(Get-NvClassKeys)) {
+		$m = "$(Get-RegVal $k 'MatchingDeviceId')"
+		foreach ($pat in $idPatterns) {
+			if ($m -like "$pat*") { return $k }
+		}
+	}
+	$null
+}
+function Get-NvDisplayDevices {   # present NVIDIA display devices (also with Code 43 or pending-reboot without DEVPKEY_Device_Driver)
+	param([switch]$IncludeUnbound)
+	$pnpDevs = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+		$_.InstanceId -like 'PCI\VEN_10DE*' -and "$($_.Class)" -notin 'MEDIA', 'USB', 'System', 'AudioEndpoint'
+	})
+	if ($IncludeUnbound) {
+		$seenIds = @{}
+		foreach ($d in $pnpDevs) { if ($d.InstanceId) { $seenIds[$d.InstanceId] = $true } }
+		$extra = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+			$_.InstanceId -like 'PCI\VEN_10DE*' -and
+			-not $seenIds.ContainsKey($_.InstanceId) -and
+			"$($_.Class)" -notin 'MEDIA', 'USB', 'System', 'AudioEndpoint' -and (
+				"$($_.Class)" -in 'Display', 'Unknown', '' -or
+				"$($_.InstanceId)" -match 'DEV_(?:2[02-8B-Fb-f][0-9A-Fa-f]{2})'
+			)
+		})
+		if ($extra.Count) { $pnpDevs = @($pnpDevs) + @($extra) }
+	}
+	foreach ($d in $pnpDevs) {
 		$drv = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data
-		if (-not $drv) { continue }   # no driver installed on this device yet
-		[pscustomobject]@{ InstanceId = $d.InstanceId; Name = $d.FriendlyName; Status = "$($d.Status)"; ClassKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv }
+		$classKey = if ($drv) { 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv } else { $null }
+		$nonNvBound = $false
+		if ($classKey -and -not (Test-NvClassKey $classKey)) { $classKey = $null; $nonNvBound = $true }
+		if (-not $classKey -and -not $nonNvBound) {
+			$hwIds = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_HardwareIds -ErrorAction SilentlyContinue).Data
+			$classKey = Resolve-NvClassKey $d.InstanceId $hwIds -SkipFallback:($d.ConfigManagerErrorCode -eq 28)
+		}
+		if (-not $classKey -and -not $IncludeUnbound) { continue }   # no driver installed on this device yet
+		[pscustomobject]@{ InstanceId = $d.InstanceId; Name = $d.FriendlyName; Status = "$($d.Status)"; ClassKey = $classKey }
 	}
 }
 function Get-NvClassKeys {   # the class key of every NVIDIA display device instance Windows knows, present or not
@@ -58,7 +121,14 @@ function Get-GuestKeys($devs) {   # the service key, the present devices' class 
 		if ($k -and -not $seen.ContainsKey($k)) { $seen[$k] = $true; $k }
 	}
 }
-function Restart-NvDevice($id) { $o = & pnputil.exe /restart-device "$id" 2>&1; if ($LASTEXITCODE -ne 0) { throw "pnputil /restart-device failed ($LASTEXITCODE): $o" } }
+function Restart-NvDevice($id) {
+	$prevEap = $ErrorActionPreference
+	$ErrorActionPreference = 'Continue'
+	try {
+		$o = & pnputil.exe /restart-device "$id" 2>&1
+		if ($LASTEXITCODE -ne 0) { throw "pnputil /restart-device failed ($LASTEXITCODE): $o" }
+	} finally { $ErrorActionPreference = $prevEap }
+}
 function Test-BlackwellDevice($d) {   # the Blackwell PCI ID range of the host device table (2b00 to 2fff): the vGPU ID 2BB5 and native IDs alike
 	"$($d.InstanceId)" -match '^PCI\\VEN_10DE&DEV_2[B-F][0-9A-F]{2}(?:&|\\|$)'
 }
@@ -66,8 +136,8 @@ function Get-HagsSentenceForValues($values) {
 	$hw = $values | Where-Object Name -eq 'HwSchMode' | Select-Object -First 1
 	if ($hw -and $hw.Value -eq 1) { $HAGS_OFF_SENTENCE } else { $HAGS_SENTENCE }
 }
-function Test-AmpereDevice($d) {   # Ampere PCI IDs: GA10x (2200 to 25ff) and GA100 (20b0 to 20ff)
-	"$($d.InstanceId)" -match '^PCI\\VEN_10DE&DEV_(?:2[2-5][0-9A-F]{2}|20[B-F][0-9A-F])(?:&|\\|$)'
+function Test-AmpereDevice($d) {   # Ampere PCI IDs: GA10x (2200 to 22ff, 2400 to 25ff; excludes 2300 to 23ff Hopper) and GA100 (20b0 to 20ff)
+	"$($d.InstanceId)" -match '^PCI\\VEN_10DE&DEV_(?:2[245][0-9A-F]{2}|20[B-F][0-9A-F])(?:&|\\|$)'
 }
 function Test-AmpereOnlyDevices {   # at least one detected NVIDIA display device, and every one is Ampere
 	param($Devs)
@@ -100,9 +170,13 @@ function Get-VideoControllerDriverPaths($infName) {
 	} catch {}
 }
 function Invoke-PnpUtilEnumDrivers {
-	$o = & pnputil.exe /enum-drivers 2>&1
-	if ($LASTEXITCODE -ne 0) { throw "pnputil /enum-drivers failed ($LASTEXITCODE)" }
-	@($o | ForEach-Object { "$_" })
+	$prevEap = $ErrorActionPreference
+	$ErrorActionPreference = 'Continue'
+	try {
+		$o = & pnputil.exe /enum-drivers 2>&1
+		if ($LASTEXITCODE -ne 0) { throw "pnputil /enum-drivers failed ($LASTEXITCODE)" }
+		@($o | ForEach-Object { "$_" })
+	} finally { $ErrorActionPreference = $prevEap }
 }
 function Test-GridInfPackage {   # fast zero-DISM check whether $InfName is NVIDIA's vGPU package (nvgridsw.inf)
 	param(
@@ -191,6 +265,7 @@ function Get-HagsQualifyingDevices {   # present Blackwell adapters (also with C
 		# When install.ps1 just installed a 62x vGPU driver from the disc and setup.exe returned reboot-pending (1/3010),
 		# the registry may still hold the previous driver version (e.g. 582.53) or an empty DriverVersion/InfPath until reboot.
 		if ($expect21x) { $d; continue }
+		if (-not $d.ClassKey) { continue }
 		# This adapter's own driver, not another NVIDIA package on the guest. 32.0.16.2140 means 621.40 (21.x), 32.0.15.8253 582.53 (19.x).
 		if ((Get-RegVal $d.ClassKey 'DriverVersion') -notmatch '^\d+\.\d+\.\d*6\.2\d{3}$') { continue }
 		# The bound INF decides, not the ID: a consumer or passthrough driver of the same version is not NVIDIA's vGPU driver.
@@ -216,6 +291,10 @@ function Get-HagsSkipReason {   # human-readable explanation why present Blackwe
 	if ($null -eq $Cache) { $Cache = @{} }
 	$reasons = @()
 	foreach ($d in @($BlackwellDevs)) {
+		if (-not $d.ClassKey) {
+			$reasons += "$($d.InstanceId): display class key is not yet bound in registry"
+			continue
+		}
 		$ver = Get-RegVal $d.ClassKey 'DriverVersion'
 		if (-not $ver) {
 			$reasons += "$($d.InstanceId): DriverVersion is empty/not yet bound in registry"
@@ -265,6 +344,9 @@ function Get-HagsExpectedValue($v, $savedEntry) {
 	$target = Get-ObjProp $savedEntry 'Target'
 	if ($null -ne $target) {
 		[pscustomobject]@{ Key = $v.Key; Name = $v.Name; Value = $target }
+	} elseif ($v.Name -eq 'HwSchMode') {
+		# Legacy v0.6.0 hags.xml records predate Target and always wrote HwSchMode=1.
+		[pscustomobject]@{ Key = $v.Key; Name = $v.Name; Value = 1 }
 	} else { $v }
 }
 function Save-HagsRecord($record, $current, $values = $HAGS_VALUES) {
@@ -275,7 +357,7 @@ function Save-HagsRecord($record, $current, $values = $HAGS_VALUES) {
 		[pscustomobject]@{ Name = $v.Name; Kind = $c.Kind; Value = $c.Value; Target = $v.Value }
 	}
 	New-Item -ItemType Directory -Force -Path (Split-Path -Parent $record) | Out-Null
-	$part = "$record.$PID.part"
+	$part = "$record.$([guid]::NewGuid().ToString('N')).part"
 	try {
 		$found | Export-Clixml -LiteralPath $part   # one object per value (-InputObject would store one list)
 		Move-Item -LiteralPath $part -Destination $record -Force
@@ -289,14 +371,14 @@ function Update-HagsRecordTargets($record, $values) {   # preserve saved origina
 		if (-not $v) { $p; continue }
 		$base = $HAGS_VALUES | Where-Object Name -eq $p.Name
 		$oldTarget = (Get-HagsExpectedValue $base $p).Value
-		if ($oldTarget -ne $v.Value) {
+		if ($oldTarget -ne $v.Value -or $null -eq (Get-ObjProp $p 'Target')) {
 			$changed = $true
 			if ($p.Kind -eq 'Absent') { [pscustomobject]@{ Name = $p.Name; Kind = 'Absent'; Target = $v.Value } }
 			else { [pscustomobject]@{ Name = $p.Name; Kind = $p.Kind; Value = $p.Value; Target = $v.Value } }
 		} else { $p }
 	}
 	if (-not $changed) { return }
-	$part = "$record.$PID.part"
+	$part = "$record.$([guid]::NewGuid().ToString('N')).part"
 	try {
 		$updated | Export-Clixml -LiteralPath $part
 		Move-Item -LiteralPath $part -Destination $record -Force
@@ -365,8 +447,8 @@ function Test-GuestDwordsNeeded($devs) {   # any key that does not hold every DW
 	}
 	$false
 }
-function Invoke-GspApply([switch]$ForcePatch, [switch]$SkipHags) {
-	$devs = @(Get-NvDisplayDevices)
+function Invoke-GspApply([switch]$ForcePatch, [switch]$SkipHags, [switch]$IncludeUnbound) {
+	$devs = @(Get-NvDisplayDevices -IncludeUnbound:$IncludeUnbound)
 	if (-not $devs.Count) { Write-Host 'No NVIDIA display adapter with an installed driver was found. Install the NVIDIA vGPU guest driver first, then run this again.'; return 1 }
 	if (-not $ForcePatch -and (Test-AmpereOnlyDevices $devs)) {
 		Write-Host "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no guest patches on Ampere. Skipping $NAME (pass -ForcePatch to apply it anyway)."
@@ -399,10 +481,11 @@ function Invoke-GspApply([switch]$ForcePatch, [switch]$SkipHags) {
 	# a present device is restarted when its key or the service key changed, or it is not OK; one that cannot be restarted is not a
 	# failure: the setting is in the registry and a computer restart applies it
 	foreach ($d in $devs) {
-		if (-not $changed.ContainsKey($d.ClassKey) -and -not $changed.ContainsKey($SVC) -and $d.Status -eq 'OK') { Write-Host "$($d.Name): status OK, not restarted."; continue }
+		$keyChanged = [bool]($d.ClassKey -and $changed.ContainsKey($d.ClassKey))
+		if (-not $keyChanged -and -not $changed.ContainsKey($SVC) -and $d.Status -eq 'OK') { Write-Host "$($d.Name): status OK, not restarted."; continue }
 		try { Restart-NvDevice $d.InstanceId; Write-Host "$($d.Name): restarted." } catch { Write-Host "$($d.Name): could not be restarted ($_). Restart the computer to apply the setting." }
 	}
-	foreach ($d in @(Get-NvDisplayDevices)) { Write-Host "$($d.Name): status $($d.Status)" }
+	foreach ($d in @(Get-NvDisplayDevices -IncludeUnbound:$IncludeUnbound)) { Write-Host "$($d.Name): status $($d.Status)" }
 	0
 }
 function Test-GspPresent {   # any key that holds the value
@@ -415,7 +498,7 @@ function Invoke-GspRemove {   # removes the setting from every key apply writes 
 	}
 	0
 }
-function Get-GspStatus { Get-NvDisplayDevices | ForEach-Object { "$($_.Name) status=$($_.Status) class=$(Get-RegVal $_.ClassKey $NAME)" }; "nvlddmkm=$(Get-RegVal $SVC $NAME)" }
+function Get-GspStatus { Get-NvDisplayDevices | ForEach-Object { $cv = if ($_.ClassKey) { Get-RegVal $_.ClassKey $NAME } else { 'unbound' }; "$($_.Name) status=$($_.Status) class=$cv" }; "nvlddmkm=$(Get-RegVal $SVC $NAME)" }
 switch ($Action) {
 	'apply' { exit (Invoke-GspApply -ForcePatch:$ForcePatch -SkipHags:$SkipHags) }
 	'status' { Get-GspStatus; Get-HagsStatus }

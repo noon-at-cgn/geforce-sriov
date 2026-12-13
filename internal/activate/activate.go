@@ -11,6 +11,7 @@ import (
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
+	"github.com/noon-at-cgn/geforce-sriov/internal/driver"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
 
@@ -144,6 +145,9 @@ func (o Options) warnf(format string, args ...any) {
 func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (retErr error) {
 	opts = opts.withDefaults()
 
+	if opts.Stage == StageBeforeDaemons && opts.StopDM {
+		return exitErr(ExitUsage, "--stop-display-manager cannot be combined with --before-daemons (display manager would not be restarted until --after-daemons)")
+	}
 	if hasKernelSkip(host) {
 		opts.logf("geforce_sriov.skip is set on the kernel command line; skipping activation")
 		return nil
@@ -163,7 +167,11 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 		defer release()
 	}
 
-	if err := checkPrepareAttempt(host, opts); err != nil {
+	prevAttemptReason, err := checkPrepareAttempt(host, opts)
+	if err != nil {
+		return err
+	}
+	if err := checkPinnedPLMModule(ctx, host, prevAttemptReason, opts); err != nil {
 		return err
 	}
 	if err := checkGSPOff(host); err != nil {
@@ -189,16 +197,16 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 		}
 	}
 
-	dmStopped := false
+	dmStoppedUnit := ""
 	if !opts.DryRun {
 		defer func() {
 			if !(opts.Stage == StageBeforeDaemons && retErr == nil) {
 				_ = host.Remove(activatingPath)
 			}
-			if dmStopped && retErr != nil {
+			if dmStoppedUnit != "" && retErr != nil && sys.HasSystemd(host) {
 				if _, err := host.Stat(rootRel(host, config.PrepareAttemptPath)); err != nil {
-					opts.logf("restarting display-manager.service after activation failure")
-					_, _ = host.Run(ctx, "systemctl", "start", "display-manager.service")
+					opts.logf("restarting %s after activation failure", dmStoppedUnit)
+					_, _ = host.Run(ctx, "systemctl", "start", dmStoppedUnit)
 				}
 			}
 		}()
@@ -218,6 +226,36 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 			}
 		}
 
+		// Refuse (or stop, when --stop-display-manager was passed) an active display
+		// manager BEFORE armCardsPreLoadCtx / PLM FLR / PCI rescan / driver load can
+		// unbind a live framebuffer or desktop on a selected boot GPU.
+		if needsDisplayManagerGuard(cfg, cards) {
+			var err error
+			dmStoppedUnit, err = stopActiveDisplayManager(ctx, host, opts)
+			if err != nil {
+				return err
+			}
+		}
+
+		// D152: Write the host-display-off SSH/WebGUI notice to /dev/tty0 BEFORE
+		// armCardsPreLoad, because geforce_sriov_plm calls
+		// aperture_remove_conflicting_pci_devices() and tears down efifb/simplefb early.
+		// P0-2: Guard laptop GPUs (and d3cold_off hosts) against D3cold/D3hot BEFORE
+		// armCardsPreLoad touches BAR0 MMIO (PMC_BOOT_42) or invokes geforce_sriov_plm.
+		for i := range cards {
+			if !cfg.KeepBootDisplay() && cards[i].BootVGA && hasActiveFirmwareFB(host, cards[i]) {
+				writeBootDisplayOffScreenNote(host, cards[i], opts)
+			}
+			ensureLaptopD3ColdGuard(host, cfg, cards[i], opts)
+		}
+
+		// Optional boot auto-rebuild guard BEFORE armCardsPreLoadCtx (modprobe geforce_sriov_plm)
+		// and ensureLivepatch (modprobe geforce_sriov), so a freshly booted non-DKMS kernel heals
+		// missing helper modules alongside nvidia.ko before attempting to modprobe them.
+		if !opts.DryRun && opts.BeforeLoadDriver != nil {
+			opts.BeforeLoadDriver(ctx)
+		}
+
 		// Pre-load PF BAR1 resize (Ampere/Ada/Blackwell), ARI L0 arming (Ada/Ampere),
 		// and VF ReBAR sizing (Ada/Ampere/Blackwell) on unbound PFs before planning
 		// geforce_sriov so Ada routes to vfcount_bdfs= and Ampere <=16 VFs skips
@@ -226,7 +264,7 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 			rebarRescan map[devices.BDF]bool
 			err         error
 		)
-		rebarRescan, restoreBridges, err = armCardsPreLoad(host, cfg, cards, opts)
+		rebarRescan, restoreBridges, err = armCardsPreLoadCtx(ctx, host, cfg, cards, opts)
 		if err != nil {
 			return err
 		}
@@ -239,6 +277,7 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 
 	lpPlan := PlanLivepatch(cfg, cards)
 
+	vgpudConfigChanged := false
 	if opts.Stage == StageFull || opts.Stage == StageBeforeDaemons {
 		reloaded, err := ensureLivepatch(ctx, host, cards, lpPlan, opts)
 		if err != nil {
@@ -259,13 +298,13 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 		}
 		restoreBridges()
 
-		// Optional boot auto-rebuild guard right before loading nvidia (after unbound PCI rescan).
-		if !opts.DryRun && opts.BeforeLoadDriver != nil {
-			opts.BeforeLoadDriver(ctx)
-		}
+		// Sync multi-GPU static-BAR1 modprobe reservation (RMIncreaseRsvdMemorySizeMB)
+		// after PF BAR1 resize and BAR0 VRAM reads, right BEFORE modprobe nvidia loads
+		// on Boot 1 (for hosts where setup ran before PF BAR1 was resized from 256 MiB).
+		syncPreLoadModprobe(host, cfg, cards, opts)
 
-		// Handle display manager & load nvidia kernel driver.
-		dmStopped, err = loadDriverForActivation(ctx, host, cfg, cards, opts)
+		// Handle firmware framebuffer handoff & load nvidia kernel driver.
+		dmStoppedUnit, err = loadDriverForActivationWithDM(ctx, host, cfg, cards, dmStoppedUnit, opts)
 		if err != nil {
 			return err
 		}
@@ -278,12 +317,11 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 			return err
 		}
 
-		// Install nvidia-vgpud drop-in (conditionally omitting LD_PRELOAD when no card needs identity rewrite).
-		if err := InstallVGPUDDropIn(ctx, host, len(cfg.BDFs) > 0, lpPlan.AnyIdentity, opts); err != nil {
-			return err
-		}
+		vgpudBefore := snapshotVGPUDConfigState(host)
 
-		// Generate scaled vgpuConfig.xml before daemons start (if callback provided).
+		// Generate scaled vgpuConfig.xml before installing the nvidia-vgpud drop-in so
+		// InstallVGPUDDropIn detects any GEFORCE_SRIOV_SUBSYSTEM_* / NV_VGPU_CFG_FILE
+		// entries and keeps LD_PRELOAD active even on native target PCI ID cards.
 		if opts.GenerateTypeTable != nil {
 			if opts.DryRun {
 				opts.logf("[dry-run] would generate scaled vgpuConfig.xml type table")
@@ -295,6 +333,16 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 			}
 		}
 
+		// Install nvidia-vgpud drop-in (enabling LD_PRELOAD whenever any card needs identity
+		// rewrite OR scaled vgpuConfig.xml / GEFORCE_SRIOV_SUBSYSTEM_* overrides are present).
+		if err := InstallVGPUDDropIn(ctx, host, len(cfg.BDFs) > 0, lpPlan.NeedsVGPUDHook(host), opts); err != nil {
+			return err
+		}
+
+		if !opts.DryRun {
+			vgpudConfigChanged = !vgpudConfigStateEqual(vgpudBefore, snapshotVGPUDConfigState(host))
+		}
+
 		if opts.Stage == StageBeforeDaemons {
 			opts.logf("before-daemons activation complete; waiting for vGPU daemons")
 			return nil
@@ -302,7 +350,7 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 	}
 
 	if opts.Stage == StageFull {
-		if err := ensureDaemons(ctx, host, cards, opts); err != nil {
+		if err := ensureDaemonsWithRefresh(ctx, host, cards, vgpudConfigChanged, opts); err != nil {
 			return err
 		}
 	}
@@ -311,7 +359,7 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 	if err := configureCardsVFs(ctx, host, cfg, cards, opts); err != nil {
 		return err
 	}
-	if err := finishDisplayAndCUDA(ctx, host, cfg, cards, dmStopped, opts); err != nil {
+	if err := finishDisplayAndCUDA(ctx, host, cfg, cards, dmStoppedUnit, opts); err != nil {
 		return err
 	}
 
@@ -320,6 +368,39 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 	}
 	opts.logf("activation complete (%d GPU(s) ready)", len(cards))
 	return nil
+}
+
+// syncPreLoadModprobe updates /etc/modprobe.d/geforce-sriov-registry.conf right
+// before modprobe nvidia runs when multi-GPU P2P is active and post-resize PF BAR1
+// plus live BAR0 VRAM now require RMIncreaseRsvdMemorySizeMB.
+func syncPreLoadModprobe(host sys.Host, cfg config.Config, cards []CardInfo, opts Options) {
+	if opts.DryRun || !cfg.P2PEnabled() || len(cfg.BDFs) < 2 || moduleLoaded(host, "nvidia") {
+		return
+	}
+	regPath := rootRel(host, driver.ModprobeRegistryPath)
+	if _, err := host.Stat(regPath); err != nil {
+		return
+	}
+	drvCards := make([]driver.CardInfo, 0, len(cards))
+	for _, c := range cards {
+		drvCards = append(drvCards, driver.CardInfo{
+			BDF:        c.BDF,
+			Device:     c.Device,
+			IsBootGPU:  c.BootVGA,
+			FBTotalMiB: c.FBTotalMiB,
+			BAR1Size:   c.BAR1Size,
+			HWTotalVFs: c.HWTotalVFs,
+		})
+	}
+	driver.PopulateCardsFBTotalMiB(nil, host, drvCards)
+	res, err := driver.SyncRegistryModprobe(host, cfg, drvCards...)
+	if err != nil {
+		opts.warnf("pre-load registry modprobe sync failed: %v", err)
+		return
+	}
+	if res != nil && len(res.Changed) > 0 {
+		opts.logf("updated %s with post-resize static BAR1 P2P settings before loading nvidia", strings.Join(res.Changed, ", "))
+	}
 }
 
 // hasKernelSkip reports whether geforce_sriov.skip appears as a standalone parameter in /proc/cmdline.
@@ -338,24 +419,36 @@ func hasKernelSkip(host sys.Host) bool {
 
 // checkPrepareAttempt handles /var/lib/geforce-sriov/prepare-attempt.
 // Auto-ignores records from earlier boots; refuses on same-boot lock unless --force or --clear-lock.
-func checkPrepareAttempt(host sys.Host, opts Options) error {
+// Returns any same-boot reason that was present prior to clearing so callers
+// (notably checkPinnedPLMModule) can preserve a plm-pinned lock if the kernel
+// module is still pinned.
+func checkPrepareAttempt(host sys.Host, opts Options) (string, error) {
 	attemptPath := rootRel(host, config.PrepareAttemptPath)
 	activatingPath := rootRel(host, config.ActivatingPath)
+
+	var prevSameBootReason string
+	if data, err := host.ReadFile(attemptPath); err == nil {
+		rec := config.ParsePrepareAttempt(data)
+		curBoot, bootErr := host.BootID()
+		if bootErr != nil || rec.BootID == "" || rec.BootID == curBoot {
+			prevSameBootReason = rec.Reason
+		}
+	}
 
 	if opts.ClearLock {
 		if opts.DryRun {
 			opts.logf("[dry-run] would clear activation lock files")
-			return nil
+			return prevSameBootReason, nil
 		}
 		_ = host.Remove(attemptPath)
 		_ = host.Remove(activatingPath)
 		opts.logf("cleared activation lock files")
-		return nil
+		return prevSameBootReason, nil
 	}
 
 	data, err := host.ReadFile(attemptPath)
 	if err != nil {
-		return nil // no stale lock
+		return "", nil // no stale lock
 	}
 	rec := config.ParsePrepareAttempt(data)
 	curBoot, bootErr := host.BootID()
@@ -364,7 +457,7 @@ func checkPrepareAttempt(host sys.Host, opts Options) error {
 			_ = host.Remove(attemptPath)
 		}
 		opts.logf("ignoring prepare-attempt from previous boot (%s)", rec.BootID)
-		return nil
+		return "", nil
 	}
 
 	if opts.Force {
@@ -372,12 +465,51 @@ func checkPrepareAttempt(host sys.Host, opts Options) error {
 		if !opts.DryRun {
 			_ = host.Remove(attemptPath)
 		}
-		return nil
+		return rec.Reason, nil
 	}
 
-	return exitErr(ExitColdCycle,
+	if config.IsPLMPinnedReason(rec.Reason) {
+		return "", exitErr(ExitColdCycle,
+			"activation lock %s is set from this boot (%s); a cold power cycle is required",
+			attemptPath, rec.Reason)
+	}
+
+	return "", exitErr(ExitColdCycle,
 		"activation lock %s is set from this boot (%s); a cold power cycle may be required, or pass --clear-lock / --force",
 		attemptPath, rec.Reason)
+}
+
+// checkPinnedPLMModule is a top-level, non-bypassable safety guard (never
+// skipped by --clear-lock or --force): if geforce_sriov_plm is currently loaded
+// and cannot be unloaded cleanly, firmware/DMA remains pinned in the kernel and
+// activation MUST abort immediately with ExitColdCycle before any BAR0 access,
+// PF BAR1 resize, livepatch reload, PCI rescan, or nvidia module load.
+func checkPinnedPLMModule(ctx context.Context, host sys.Host, prevReason string, opts Options) error {
+	if !moduleLoaded(host, "geforce_sriov_plm") {
+		return nil
+	}
+	if opts.DryRun {
+		return &ExitError{
+			Code: ExitColdCycle,
+			Msg:  "geforce_sriov_plm is currently loaded in the kernel; if pinned (unquiesced firmware/DMA), a cold power cycle is required before touching GPUs",
+			Err:  errPLMModulePinned,
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rmRes, rmErr := host.Run(ctx, "modprobe", "-r", "geforce_sriov_plm")
+	unloadFailed := rmErr != nil || rmRes.ExitCode != 0
+	if !moduleLoaded(host, "geforce_sriov_plm") && !unloadFailed {
+		opts.logf("unloaded leftover geforce_sriov_plm module")
+		return nil
+	}
+	reason := prevReason
+	if !config.IsPLMPinnedReason(reason) {
+		reason = config.PLMPinnedReasonPrefix + " geforce_sriov_plm pinned in kernel (unquiesced firmware/DMA); cold power cycle required"
+	}
+	writePrepareAttemptReason(host, reason)
+	return plmPinnedError(devices.BDF{}, rmRes, rmErr, true)
 }
 
 // checkGSPOff enforces Hard Safety Refusal #4: CPU-RM requires NVreg_EnableGpuFirmware == 0.
@@ -409,16 +541,29 @@ func checkGSPOff(host sys.Host) error {
 
 // warnBuildRecordDrift checks driver-build metadata and emits non-fatal warnings (Bloat #8 & #9).
 func warnBuildRecordDrift(host sys.Host, opts Options) {
-	data, err := host.ReadFile(rootRel(host, config.DriverBuildPath))
-	if err != nil {
-		return
+	kver, kerr := host.KernelRelease()
+	recPath := config.DriverBuildPath
+	var data []byte
+	var err error
+	if kerr == nil && kver != "" {
+		perKernel := config.DriverBuildPathForKernel(kver)
+		if d, rerr := host.ReadFile(rootRel(host, perKernel)); rerr == nil {
+			data = d
+			recPath = perKernel
+		}
+	}
+	if data == nil {
+		data, err = host.ReadFile(rootRel(host, config.DriverBuildPath))
+		if err != nil {
+			return
+		}
 	}
 	rec, err := config.ParseBuildRecord(data)
 	if err != nil {
-		opts.warnf("could not parse %s: %v", config.DriverBuildPath, err)
+		opts.warnf("could not parse %s: %v", recPath, err)
 		return
 	}
-	if kver, err := host.KernelRelease(); err == nil && rec.Kernel != "" && rec.Kernel != kver {
+	if kerr == nil && rec.Kernel != "" && rec.Kernel != kver {
 		opts.warnf("driver-build record is for kernel %s, running %s (run `sudo geforce-sriov rebuild` if needed)", rec.Kernel, kver)
 	}
 	if rec.PluginPath != "" && rec.PluginSHA256 != "" {

@@ -570,6 +570,9 @@ func buildFullSyntheticObject(major int) []byte {
 	b.emitDisplayIdx39()
 	if major >= 620 {
 		b.emitConfigAccept()
+		addSyntheticConsumerPF(b, layoutR62070, true)
+	} else {
+		addSyntheticConsumerPF(b, layoutR580, true)
 	}
 	return b.build()
 }
@@ -657,11 +660,11 @@ func TestScheduler580And620AndRevert(t *testing.T) {
 		t.Fatalf("reverted bytes do not match stock")
 	}
 
-	// Tampered byte outside patch site must refuse revert.
-	tampered := append([]byte(nil), patched...)
-	tampered[site.FileOffset-1] ^= 0xff
-	if _, err := RevertScheduler(tampered, stock); err == nil {
-		t.Fatalf("expected RevertScheduler refusal on tampered image")
+	// Modified byte outside patch site must refuse revert.
+	modified := append([]byte(nil), patched...)
+	modified[site.FileOffset-1] ^= 0xff
+	if _, err := RevertScheduler(modified, stock); err == nil {
+		t.Fatalf("expected RevertScheduler refusal on modified image")
 	}
 
 	// 580 narrow followed by NOP padding settles back to width 2 when patched.
@@ -774,12 +777,12 @@ func TestAdaPlacementHardenedB5(t *testing.T) {
 			t.Fatalf("major620=%v re-inspect: site=%+v err=%v", major620, s2, err)
 		}
 
-		// Audit B5 invariant (mirrors test_patch_ada.c:664): stride tamper MUST refuse.
+		// Audit B5 invariant (mirrors test_patch_ada.c:664): stride modification MUST refuse.
 		badStride := append([]byte(nil), stock...)
 		winFileOff := s.FileOffset - 19
 		badStride[winFileOff+4] ^= 0x10
 		if _, err := InspectRow(badStride, "ada-placement"); err == nil {
-			t.Fatalf("major620=%v expected stride tamper refusal (at=%d)", major620, winOff)
+			t.Fatalf("major620=%v expected stride mismatch refusal (at=%d)", major620, winOff)
 		}
 
 		// Base register mismatch between load and store MUST refuse.
@@ -928,8 +931,9 @@ func TestPatchObject580And620AndValidateBeforeMutate(t *testing.T) {
 	if !bytes.Equal(stock580, stock580Copy) {
 		t.Fatalf("PatchObject mutated caller input slice")
 	}
-	if len(res580.Sites) != 8 {
-		t.Fatalf("expected 8 sites for full 580 plan, got %d", len(res580.Sites))
+	// 580 full plan: 7 core rows (8 sites incl ada-slot-heap) + 14 Consumer-PF baseline rows (19 sites incl swrl-overrun-guard-jae, host-scrub-on-free-gm107, host-scrub-on-free-blacklist-off & vgx-timeout-restore-long) + 3 Consumer-PF display rows (3 sites) = 30 sites
+	if len(res580.Sites) != 30 {
+		t.Fatalf("expected 30 sites for full 580 plan, got %d", len(res580.Sites))
 	}
 	if len(res580.PatchsetHash) != 64 {
 		t.Fatalf("expected 64-char sha256 PatchsetHash, got %q", res580.PatchsetHash)
@@ -959,8 +963,9 @@ func TestPatchObject580And620AndValidateBeforeMutate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PatchObject 620: %v", err)
 	}
-	if len(res620.Sites) != 9 {
-		t.Fatalf("expected 9 sites for full 620 plan, got %d", len(res620.Sites))
+	// 620 full plan: 8 core rows (9 sites incl ada-slot-heap) + 14 Consumer-PF baseline rows (18 sites incl host-scrub-on-free-gm107, host-scrub-on-free-blacklist-off & vgx-timeout-restore-long) + 3 Consumer-PF display rows (3 sites) = 30 sites
+	if len(res620.Sites) != 30 {
+		t.Fatalf("expected 30 sites for full 620 plan, got %d", len(res620.Sites))
 	}
 	if res620.PatchsetHash == res580.PatchsetHash {
 		t.Fatalf("expected distinct PatchsetHash between 580 and 620 plans")
@@ -990,13 +995,13 @@ func TestPatchObject580And620AndValidateBeforeMutate(t *testing.T) {
 	for _, s := range headlessRes.Sites {
 		siteNames[s.Name] = true
 	}
-	for _, want := range []string{"scheduler", "module-gate", "vf-count", "ada-placement", "ada-slot", "ada-slot-heap", "type-table-accept", "config-accept"} {
+	for _, want := range []string{"scheduler", "module-gate", "vf-count", "ada-placement", "ada-slot", "ada-slot-heap", "type-table-accept", "config-accept", "swrl-overrun-guard", "host-scrub-on-free", "swrl-pf-maxcount", "p2p-sriov-gfid", "p2p-vgx-bar1"} {
 		if !siteNames[want] {
 			t.Fatalf("headless 620 build missing %s: %v", want, siteNames)
 		}
 	}
-	if siteNames["display-idx39"] || siteNames["type-group-seed"] {
-		t.Fatalf("headless 620 build unexpectedly included display-idx39 or retired type-group-seed: %v", siteNames)
+	if siteNames["display-idx39"] || siteNames["vgx-primary-device-restore"] || siteNames["display-deferred-vblank"] || siteNames["display-nvfbc-host"] || siteNames["type-group-seed"] {
+		t.Fatalf("headless 620 build unexpectedly included display rows or retired type-group-seed: %v", siteNames)
 	}
 	if err := CompareText(stock620, headlessRes.Data, headlessRes.Sites); err != nil {
 		t.Fatalf("CompareText headless 620 failed: %v", err)
@@ -1131,6 +1136,7 @@ func TestCompareTextShiftedAndFailures(t *testing.T) {
 	bObj.emitTypeTableAccept()
 	bObj.emitConfigAccept()
 	bObj.emitDisplayIdx39()
+	addSyntheticConsumerPF(bObj, layoutR62070, true)
 	objStock := bObj.build()
 
 	plan := PatchPlan{Major: 620, KeepBootDisplay: true}
@@ -1660,6 +1666,19 @@ func TestABICheck_NoModversions(t *testing.T) {
 	}
 	if err := ABICheck(badKcrcPath, []string{badKcrcPath}, symversPath, vm); err == nil || !strings.Contains(err.Error(), "__kcrctab present without __ksymtab") {
 		t.Fatalf("expected __kcrctab without __ksymtab error, got %v", err)
+	}
+
+	// 8. Optional Module.symvers (e.g. Unraid make modules_prepare without CONFIG_MODVERSIONS):
+	//    empty symversPath skips kernel-only unresolved symbols while still validating
+	//    vermagic, license, and nvidia.ko / companion module exports & depends.
+	if err := ABICheck(corePath, []string{corePath, modesetPath, drmPath}, "", "7.3.6-200.fc44.x86_64"); err != nil {
+		t.Fatalf("ABICheck with empty symversPath failed on valid modules: %v", err)
+	}
+	if err := ABICheck(corePath, []string{corePath, modesetPath}, "", "6.12.24-Unraid"); err == nil || !strings.Contains(err.Error(), "failure=vermagic") {
+		t.Fatalf("ABICheck with empty symversPath must still reject vermagic mismatch, got %v", err)
+	}
+	if err := ABICheck(corePath, []string{badDep}, "", vm); err == nil || !strings.Contains(err.Error(), "failure=dependency") {
+		t.Fatalf("ABICheck with empty symversPath must still check nvidia.ko export depends, got %v", err)
 	}
 }
 

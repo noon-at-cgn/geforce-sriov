@@ -29,7 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -45,9 +45,37 @@
 #include "gs_devices.h"
 #include "gs_hook.h"
 
+/*
+ * Pin dlsym and dlerror to the baseline glibc symbol version when building on
+ * glibc >= 2.34 so the shared object still loads under LD_PRELOAD on older
+ * hosts such as Unraid 6.12 (glibc 2.33).
+ */
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+# if defined(__x86_64__)
+__asm__(".symver gs_dlsym_compat, dlsym@GLIBC_2.2.5");
+__asm__(".symver gs_dlerror_compat, dlerror@GLIBC_2.2.5");
+extern void *gs_dlsym_compat(void *handle, const char *symbol);
+extern char *gs_dlerror_compat(void);
+#  define gs_dlsym gs_dlsym_compat
+#  define gs_dlerror gs_dlerror_compat
+# elif defined(__aarch64__)
+__asm__(".symver gs_dlsym_compat, dlsym@GLIBC_2.17");
+__asm__(".symver gs_dlerror_compat, dlerror@GLIBC_2.17");
+extern void *gs_dlsym_compat(void *handle, const char *symbol);
+extern char *gs_dlerror_compat(void);
+#  define gs_dlsym gs_dlsym_compat
+#  define gs_dlerror gs_dlerror_compat
+# endif
+#endif
+#ifndef gs_dlsym
+# define gs_dlsym dlsym
+# define gs_dlerror dlerror
+#endif
+
 #define GS_HOOK_EXPORT __attribute__((visibility("default")))
-/* The keys of one config: global CLI keys plus up to 7 per-card keys (vfs, type, vf_types, scheduler, frame_rate_cap, vf_bar1, force) per GS_MAX_PFS card. */
-#define MAX_KEYS 128
+/* The keys of one config: global CLI keys plus up to 8 per-card keys (vfs, type, vf_types, scheduler, frame_rate_cap, vf_bar1, force, ...) per GS_MAX_PFS card. */
+#define MAX_KEYS 512
+_Static_assert(MAX_KEYS >= 32 + 8 * GS_MAX_PFS, "MAX_KEYS must cover all global + per-card keys for GS_MAX_PFS GPUs");
 /* Any non-zero value: a query whose status the driver did not write is never NV_OK. */
 #define QUERY_STATUS_UNSET 0xffffffffu
 /* id_holders() reasons: a whole sysfs entry name (up to NAME_MAX) plus the text around it. */
@@ -89,7 +117,7 @@ struct config {
 	unsigned int force_mask[GS_MAX_PFS];
 };
 
-/* Written once under hook_once, read-only afterwards (apart from the log-once flags). */
+/* Written once under ensure_hook_init(), read-only afterwards (apart from the log-once flags). */
 static struct {
 	ioctl_fn next;
 	bool active;
@@ -98,7 +126,13 @@ static struct {
 	char devices[PATH_MAX]; /* <sysfs root>/bus/pci/devices */
 } hook;
 
-static pthread_once_t hook_once = PTHREAD_ONCE_INIT;
+enum {
+	HOOK_INIT_UNINIT = 0,
+	HOOK_INIT_RUNNING = 1,
+	HOOK_INIT_DONE = 2,
+};
+
+static atomic_int hook_init_state = HOOK_INIT_UNINIT;
 static atomic_bool logged_pci_size, logged_finn, logged_unmapped, logged_pci_other,
 	logged_pci_mismatch, logged_pci_fallback, logged_pci_unattributed, logged_pci_fallback_refused;
 
@@ -218,12 +252,18 @@ static unsigned int forced(const struct config *cfg, const struct gs_bdf *b)
 }
 
 /*
- * The shared key=value format (agreed with the CLI): '\n'-separated lines, empty lines and
- * lines whose first byte is '#' ignored, otherwise key=value with key [a-z0-9_.:]+ (the dot and
- * the colon only for the per-card keys such as vfs.<address>; the hook reads bdfs and force.<address>),
- * a non-empty value, no whitespace or '\r' anywhere, no duplicate key. Keys the hook does not use
- * are ignored. Any violation makes the whole file invalid.
+ * The shared key=value format (agreed with the CLI's config.Parse()): '\n'-separated lines
+ * (optional trailing '\r' for CRLF), leading/trailing spaces or tabs trimmed, empty lines and
+ * '#' comments (including inline '#' comments) ignored, otherwise key = value with optional
+ * spaces/tabs around '=', key [a-z0-9_.:]+, non-empty value with no internal whitespace or
+ * control characters, and no duplicate keys. Keys the hook does not use are ignored. Any
+ * violation makes the whole file invalid.
  */
+static bool is_hws(unsigned char c)
+{
+	return c == ' ' || c == '\t';
+}
+
 static bool parse_config(const char *text, size_t len, struct config *cfg, char *why,
 			 size_t why_len)
 {
@@ -236,39 +276,74 @@ static bool parse_config(const char *text, size_t len, struct config *cfg, char 
 		const char *nl = memchr(line, '\n', len - pos);
 		size_t n = nl ? (size_t)(nl - line) : len - pos;
 		const char *eq;
-		size_t key_n, val_n;
+		const char *hash;
+		const char *key;
 		const char *val;
+		size_t key_n, val_n;
 
 		pos += n + 1;
 		line_no++;
-		if (n == 0 || line[0] == '#')
-			continue;
+		if (n > 0 && line[n - 1] == '\r')
+			n--;
 		for (size_t i = 0; i < n; i++) {
 			unsigned char c = (unsigned char)line[i];
 
-			if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f' || c == '\0') {
-				snprintf(why, why_len, "line %zu: whitespace or NUL", line_no);
+			if (c == '\r' || c == '\v' || c == '\f' || c == '\0') {
+				snprintf(why, why_len, "line %zu: control character or NUL", line_no);
 				return false;
 			}
 		}
+		while (n > 0 && is_hws((unsigned char)line[0])) {
+			line++;
+			n--;
+		}
+		while (n > 0 && is_hws((unsigned char)line[n - 1]))
+			n--;
+		if (n == 0 || line[0] == '#')
+			continue;
+		hash = memchr(line, '#', n);
+		if (hash) {
+			n = (size_t)(hash - line);
+			while (n > 0 && is_hws((unsigned char)line[n - 1]))
+				n--;
+			if (n == 0)
+				continue;
+		}
 		eq = memchr(line, '=', n);
-		if (!eq || eq == line || eq == line + n - 1) {
+		if (!eq) {
 			snprintf(why, why_len, "line %zu: not key=value", line_no);
 			return false;
 		}
+		key = line;
 		key_n = (size_t)(eq - line);
+		while (key_n > 0 && is_hws((unsigned char)key[key_n - 1]))
+			key_n--;
 		val = eq + 1;
-		val_n = n - key_n - 1;
+		val_n = (size_t)((line + n) - val);
+		while (val_n > 0 && is_hws((unsigned char)val[0])) {
+			val++;
+			val_n--;
+		}
+		if (key_n == 0 || val_n == 0) {
+			snprintf(why, why_len, "line %zu: not key=value", line_no);
+			return false;
+		}
 		for (size_t i = 0; i < key_n; i++) {
-			char c = line[i];
+			char c = key[i];
 
 			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':')) {
 				snprintf(why, why_len, "line %zu: key is not [a-z0-9_.:]+", line_no);
 				return false;
 			}
 		}
+		for (size_t i = 0; i < val_n; i++) {
+			if (is_hws((unsigned char)val[i])) {
+				snprintf(why, why_len, "line %zu: whitespace inside value", line_no);
+				return false;
+			}
+		}
 		for (size_t i = 0; i < n_keys; i++) {
-			if (keys[i].n == key_n && memcmp(keys[i].p, line, key_n) == 0) {
+			if (keys[i].n == key_n && memcmp(keys[i].p, key, key_n) == 0) {
 				snprintf(why, why_len, "line %zu: duplicate key", line_no);
 				return false;
 			}
@@ -277,17 +352,17 @@ static bool parse_config(const char *text, size_t len, struct config *cfg, char 
 			snprintf(why, why_len, "more than %d keys", MAX_KEYS);
 			return false;
 		}
-		keys[n_keys].p = line;
+		keys[n_keys].p = key;
 		keys[n_keys++].n = key_n;
 
-#define KEY_IS(lit) (key_n == sizeof(lit) - 1 && memcmp(line, lit, key_n) == 0)
+#define KEY_IS(lit) (key_n == sizeof(lit) - 1 && memcmp(key, lit, key_n) == 0)
 		if (KEY_IS("bdfs") && !parse_bdfs(val, val_n, cfg)) {
 			snprintf(why, why_len,
 				 "line %zu: bdfs must be 1-%u distinct dddd:bb:ss.0, comma-separated",
 				 line_no, GS_MAX_PFS);
 			return false;
 		}
-		if (key_n > 6 && memcmp(line, "force.", 6) == 0 && !parse_force(line + 6, key_n - 6, val, val_n, cfg)) {
+		if (key_n > 6 && memcmp(key, "force.", 6) == 0 && !parse_force(key + 6, key_n - 6, val, val_n, cfg)) {
 			snprintf(why, why_len, "line %zu: force.<address> needs a PF dddd:bb:ss.0 and a list of livepatch, identity, vfcount",
 				 line_no);
 			return false;
@@ -736,6 +811,25 @@ static size_t build_cards(const struct config *cfg)
 	return hook.n_cards;
 }
 
+/* Parse leading "<digits>." without strtoul (avoids __isoc23_strtoul@GLIBC_2.38). */
+static unsigned long parse_driver_major(const char *ver)
+{
+	unsigned long major = 0;
+	const char *p = ver;
+
+	if (*p < '0' || *p > '9')
+		return 0;
+	while (*p >= '0' && *p <= '9') {
+		unsigned int d = (unsigned int)(*p - '0');
+
+		if (major > (ULONG_MAX - d) / 10)
+			return 0;
+		major = major * 10 + d;
+		p++;
+	}
+	return *p == '.' ? major : 0;
+}
+
 /* Gates after the process check, in order; on any failure the hook stays inactive. */
 static void decide(void)
 {
@@ -765,7 +859,7 @@ static void decide(void)
 		hook_log(LOG_ERR, "driver version unknown (%s): every ioctl passes through", why);
 		return;
 	}
-	supported = gs_version_admitted(version);
+	supported = gs_major_admitted(parse_driver_major(version));
 	if (!supported) {
 		hook_log(LOG_ERR, "driver %s is not supported: every ioctl passes through",
 			 version);
@@ -796,33 +890,59 @@ static int sys_ioctl(int fd, unsigned long request, ...)
 	return (int)syscall(SYS_ioctl, fd, request, argp);
 }
 
+/*
+ * Re-entrancy guard for hook_init(): syslog()/fprintf()/dlsym() inside ensure_hook_init()
+ * can invoke ioctl() (e.g. TCGETS on stderr or an interposer). Re-entering ensure_hook_init()
+ * on the same thread would deadlock, so forward straight to the underlying ioctl while
+ * hook_init() is running on the current thread.
+ */
+static _Thread_local bool in_hook_init;
+
 static void hook_init(void)
 {
 	char comm[64];
 	ssize_t n;
 
-	hook.next = (ioctl_fn)dlsym(RTLD_NEXT, test_env_or(GS_HOOK_TEST_ENV_NEXT_IOCTL, "ioctl"));
+	in_hook_init = true;
+	hook.next = (ioctl_fn)gs_dlsym(RTLD_NEXT, test_env_or(GS_HOOK_TEST_ENV_NEXT_IOCTL, "ioctl"));
 	if (!hook.next) {
-		const char *why = dlerror();
+		const char *why = gs_dlerror();
 
 		hook_log(LOG_ERR, "dlsym(RTLD_NEXT, \"ioctl\") failed (%s): every ioctl goes straight to the kernel",
 			 why ? why : "no error text");
 		hook.next = sys_ioctl;
+		in_hook_init = false;
 		return;
 	}
 	n = read_path("/proc/self/comm", comm, sizeof(comm) - 1);
 	if (n > 0 && comm[n - 1] == '\n')
 		comm[--n] = '\0';
-	if (n <= 0 || strcmp(comm, GS_HOOK_TARGET_PROCESS) != 0)
-		return; /* any other process: pass through, silently */
-	decide();
+	if (n > 0 && strcmp(comm, GS_HOOK_TARGET_PROCESS) == 0)
+		decide();
+	in_hook_init = false;
+}
+
+static void ensure_hook_init(void)
+{
+	int expected = HOOK_INIT_UNINIT;
+
+	if (atomic_load_explicit(&hook_init_state, memory_order_acquire) == HOOK_INIT_DONE)
+		return;
+	if (atomic_compare_exchange_strong_explicit(&hook_init_state, &expected, HOOK_INIT_RUNNING,
+						    memory_order_acq_rel, memory_order_acquire)) {
+		hook_init();
+		atomic_store_explicit(&hook_init_state, HOOK_INIT_DONE, memory_order_release);
+		return;
+	}
+	while (atomic_load_explicit(&hook_init_state, memory_order_acquire) != HOOK_INIT_DONE)
+		sched_yield();
 }
 
 __attribute__((constructor)) static void hook_ctor(void)
 {
 	int err = errno;
 
-	pthread_once(&hook_once, hook_init);
+	ensure_hook_init();
 	errno = err;
 }
 
@@ -1037,7 +1157,13 @@ GS_HOOK_EXPORT int ioctl(int fd, unsigned long request, ...)
 	argp = va_arg(ap, void *);
 	va_end(ap);
 
-	pthread_once(&hook_once, hook_init);
+	if (in_hook_init) {
+		ioctl_fn next = hook.next ? hook.next : sys_ioctl;
+
+		errno = err;
+		return next(fd, request, argp);
+	}
+	ensure_hook_init();
 	errno = err;
 	ret = hook.next(fd, request, argp);
 	if (ret < 0 || !hook.active || request != GS_NV_ESC_RM_CONTROL || !argp)

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # geforce-sriov @VERSION@: the VF parameter keeper (VF-BAR1 override_bar1_size=1 and frame-rate cap).
-# After Proxmox stops a VM on a GPU whose VF-BAR1 ReBAR is enabled or whose frame-rate cap is off, it sets the VF's
-# vGPU type again and reapplies override_bar1_size=1 and/or frame_rate_limiter=0, so the VM's next start keeps them
-# (Proxmox writes nothing when the type is already set). Started by geforce-sriov-retype.path. It changes nothing on a
-# GPU without VF params, while a VM holds the VF, while Proxmox has reserved it, while an activation runs or while
-# nvidia-vgpu-mgr is stopped. A run that finds nothing to do prints nothing.
+# After Proxmox or libvirt stops a VM on a GPU whose VF-BAR1 ReBAR is enabled or whose frame-rate cap is off, it sets
+# the VF's vGPU type again and reapplies override_bar1_size=1 and/or frame_rate_limiter=0, so the VM's next start keeps
+# them. Started by geforce-sriov-retype.path. It changes nothing on a GPU without VF params, while a VM holds the VF,
+# while Proxmox has reserved it, while an activation runs or while nvidia-vgpu-mgr is stopped. A run that finds nothing
+# to do prints nothing.
 [Unit]
-Description=geforce-sriov: restore vGPU type, VF-BAR1, and frame-rate cap on stopped Proxmox VFs
+Description=geforce-sriov: restore vGPU type, VF-BAR1, and frame-rate cap on stopped Proxmox/libvirt VFs
 ConditionPathExists=/etc/geforce-sriov/config
 ConditionKernelCommandLine=!geforce_sriov.skip
 # Every VM start and stop changes several files, so a start-rate limit would fail this unit and, through it, the path unit.

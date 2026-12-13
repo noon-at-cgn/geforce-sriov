@@ -66,7 +66,7 @@ func TestScanLibvirtVFTypes_AndRetypeFallbackAndBootAutoTyping(t *testing.T) {
 	vf0, _ := devices.ParseBDF("0000:04:00.2")
 	vf1, _ := devices.ParseBDF("0000:04:00.3")
 
-	rh := newCapkeeperTestHost("0000:04:00.0", []string{vf0.String(), vf1.String()}, 0)
+	rh := newCapkeeperTestHost(t, "0000:04:00.0", []string{vf0.String(), vf1.String()}, 0)
 
 	// Domain 1 pins vf0=1519 and vf1=1521.
 	rh.AddFile("/etc/libvirt/qemu/win11.xml", `<domain type='kvm'><name>win11</name><metadata>`+

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/noon-at-cgn/geforce-sriov/internal/activate"
 	"github.com/noon-at-cgn/geforce-sriov/internal/booter"
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
@@ -77,7 +78,7 @@ func addFakeVF(h *sys.FakeHost, pf string, idx int, vf string, drv, powerCtrl, r
 func newHealthyTwoGPUHost() *sys.FakeHost {
 	h := sys.NewFakeHost()
 	h.Kernel = "7.0.14-16-pve"
-	h.HostName = "lab-node01.internal"
+	h.HostName = "test-node01.internal"
 	h.AddFile("/etc/os-release", "PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n")
 	h.AddFile("/proc/driver/nvidia/params", "EnableGpuFirmware: 0\n")
 	h.AddFile("/sys/module/nvidia/version", "620.70.04\n")
@@ -423,7 +424,7 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		}
 	})
 
-	t.Run("not-managed-hwschmode2-and-missing-bypass", func(t *testing.T) {
+	t.Run("not-managed-hwschmode2-and-missing-hws-flag", func(t *testing.T) {
 		h := newHealthyTwoGPUHost()
 		h.LookPaths["qm"] = "/usr/sbin/qm"
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
@@ -624,6 +625,50 @@ func TestCheckReadyDriftUX6UX18AndDaemonReady(t *testing.T) {
 		}
 	})
 
+	t.Run("crc64-ko-xz-flagged-and-crc32-ok", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		_ = h.Remove("/lib/modules/7.0.14-16-pve/updates/dkms/nvidia.ko")
+		xzPath := "/lib/modules/7.0.14-16-pve/updates/dkms/nvidia.ko.xz"
+
+		// 1. CRC64 .ko.xz with matching BuildRecord SHA must FAIL check (not OK).
+		crc64Bytes := append([]byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x04}, []byte("crc64-ko-xz")...)
+		h.AddFileBytes(xzPath, crc64Bytes, 0o644)
+		rec := config.BuildRecord{
+			Kernel:        "7.0.14-16-pve",
+			DriverVersion: "620.70.04",
+			ModuleSHA256:  shaHex(string(crc64Bytes)),
+		}
+		h.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(rec), 0o644)
+		h.AddFileBytes(config.DriverBuildPathForKernel("7.0.14-16-pve"), config.FormatBuildRecord(rec), 0o644)
+
+		var out, errBuf bytes.Buffer
+		rc := RunCheckArgs(context.Background(), h, nil, &out, &errBuf)
+		if rc != ExitFail {
+			t.Fatalf("expected NOT READY (1) for CRC64 .ko.xz, got %d:\n%s", rc, out.String())
+		}
+		for _, want := range []string{"[FAIL] driver-module:", "CRC64", "CRC32", "sudo geforce-sriov rebuild"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("check output missing %q for CRC64 .ko.xz:\n%s", want, out.String())
+			}
+		}
+
+		// 2. Replacing with CRC32 .ko.xz and updated BuildRecord SHA passes check cleanly.
+		crc32Bytes := append([]byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x01}, []byte("crc32-ko-xz")...)
+		h.AddFileBytes(xzPath, crc32Bytes, 0o644)
+		rec.ModuleSHA256 = shaHex(string(crc32Bytes))
+		h.AddFileBytes(config.DriverBuildPath, config.FormatBuildRecord(rec), 0o644)
+		h.AddFileBytes(config.DriverBuildPathForKernel("7.0.14-16-pve"), config.FormatBuildRecord(rec), 0o644)
+
+		out.Reset()
+		rc = RunCheckArgs(context.Background(), h, nil, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("expected READY (0) for CRC32 .ko.xz, got %d:\n%s", rc, out.String())
+		}
+		if !strings.Contains(out.String(), "[OK  ] driver-module:") {
+			t.Errorf("expected [OK  ] driver-module for CRC32 .ko.xz:\n%s", out.String())
+		}
+	})
+
 	t.Run("UX18-invalid-type-hint", func(t *testing.T) {
 		h := newHealthyTwoGPUHost()
 		h.AddFile(config.DefaultConfigPath, "bdfs=0000:03:00.0\nvfs=2\ntype.0000:03:00.0=999\n")
@@ -652,6 +697,64 @@ func TestCheckReadyDriftUX6UX18AndDaemonReady(t *testing.T) {
 		}
 	})
 
+	t.Run("daemon-ready-warns-on-partial-fallback-vfs", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		// Configure 8 VFs on 0000:03:00.0 while 4 VFs are present (graceful legacy-4-VF fallback)
+		// and keep 0000:04:00.0 at full configured count (2/2).
+		h.AddFile(config.DefaultConfigPath, "bdfs=0000:03:00.0,0000:04:00.0\nvfs.0000:03:00.0=8\nvfs.0000:04:00.0=2\n")
+		for idx, vf := range []string{"0000:03:00.6", "0000:03:00.7"} {
+			h.AddSymlink(fmt.Sprintf("/sys/bus/pci/devices/0000:03:00.0/virtfn%d", idx+2), "../"+vf)
+			h.AddFile("/sys/bus/pci/devices/"+vf+"/vendor", "0x10de\n")
+			h.AddSymlink("/sys/bus/pci/devices/"+vf+"/driver", "../../../bus/pci/drivers/nvidia")
+			h.AddFile("/sys/bus/pci/devices/"+vf+"/power/control", "on\n")
+			h.AddFile("/sys/bus/pci/devices/"+vf+"/power/runtime_status", "active\n")
+			h.AddFile("/sys/bus/pci/devices/"+vf+"/nvidia/current_vgpu_type", "943\n")
+		}
+		h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_numvfs", "4\n")
+
+		var out, errBuf bytes.Buffer
+		if rc := RunCheckArgs(context.Background(), h, []string{"--daemon-ready"}, &out, &errBuf); rc != ExitOK {
+			t.Fatalf("--daemon-ready must return ExitOK (0) with WARN on 4 of 8 fallback VFs, got %d:\n%s", rc, out.String())
+		}
+		if !strings.Contains(out.String(), "[WARN] 0000:03:00.0: 4 of 8 configured VFs present") {
+			t.Fatalf("expected WARN line for partial VFs in --daemon-ready:\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "[FAIL] 0000:03:00.0:") {
+			t.Fatalf("--daemon-ready must not emit FAIL for partial fallback VFs:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "READY (daemon-ready)") {
+			t.Fatalf("expected READY (daemon-ready) summary:\n%s", out.String())
+		}
+
+		// Normal `check` (without --daemon-ready) must still report FAIL for degraded VF count.
+		out.Reset()
+		if rc := RunCheckArgs(context.Background(), h, nil, &out, &errBuf); rc != ExitFail {
+			t.Fatalf("normal check must still fail on 4 of 8 VFs, got %d:\n%s", rc, out.String())
+		}
+		if !strings.Contains(out.String(), "[FAIL] 0000:03:00.0: 4 of 8 configured VFs present") {
+			t.Fatalf("expected FAIL line for partial VFs in normal check:\n%s", out.String())
+		}
+	})
+
+	t.Run("daemon-ready-fails-on-zero-vfs", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.AddFile(config.DefaultConfigPath, "bdfs=0000:03:00.0,0000:04:00.0\nvfs.0000:03:00.0=8\nvfs.0000:04:00.0=2\n")
+		_ = h.Remove("/sys/bus/pci/devices/0000:03:00.0/virtfn0")
+		_ = h.Remove("/sys/bus/pci/devices/0000:03:00.0/virtfn1")
+		h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_numvfs", "0\n")
+
+		var out, errBuf bytes.Buffer
+		if rc := RunCheckArgs(context.Background(), h, []string{"--daemon-ready"}, &out, &errBuf); rc != ExitFail {
+			t.Fatalf("--daemon-ready must fail when 0 of 8 VFs are present, got %d:\n%s", rc, out.String())
+		}
+		if !strings.Contains(out.String(), "[FAIL] 0000:03:00.0: 0 of 8 configured VFs present") {
+			t.Fatalf("expected FAIL line for 0 of 8 VFs:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "NOT READY") {
+			t.Fatalf("expected NOT READY summary:\n%s", out.String())
+		}
+	})
+
 	t.Run("missing-config-exit-3", func(t *testing.T) {
 		h := sys.NewFakeHost()
 		var out, errBuf bytes.Buffer
@@ -664,26 +767,26 @@ func TestCheckReadyDriftUX6UX18AndDaemonReady(t *testing.T) {
 
 func TestReportSanitizeAndOutFile(t *testing.T) {
 	raw := strings.Join([]string{
-		"Host: pve-secret-node (10.0.0.50) ipv6 fe80::1a2b:3c4d and 2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+		"Host: host-sample-01 (198.51.100.50) ipv6 fe80::1a2b:3c4d and 2001:0db8:85a3:0000:0000:8a2e:0370:7334",
 		"NIC aa:bb:cc:dd:ee:ff uuid 12345678-1234-5678-9abc-def012345678",
-		"User path /home/alice/downloads and nathan-secret",
+		"User path /home/example/downloads and sample-user",
 		"PCI GPU 0000:03:00.0 and VF 0000:04:00.2 ready",
 		"License Status : Licensed (Expiry: 2027-01-01)",
 		"sample-license server token line",
 		"KEEP THIS NORMAL LINE",
 	}, "\n")
 
-	clean := Sanitize(raw, "pve-secret-node", "nathan-secret")
+	clean := Sanitize(raw, "host-sample-01", "sample-user")
 
 	for _, forbidden := range []string{
-		"10.0.0.50",
+		"198.51.100.50",
 		"fe80::1a2b:3c4d",
 		"2001:0db8:85a3:0000:0000:8a2e:0370:7334",
 		"aa:bb:cc:dd:ee:ff",
 		"12345678-1234-5678-9abc-def012345678",
-		"pve-secret-node",
-		"nathan-secret",
-		"/home/alice",
+		"host-sample-01",
+		"sample-user",
+		"/home/example",
 		"License",
 		"Licensed",
 		"sample-license",
@@ -709,15 +812,15 @@ func TestReportSanitizeAndOutFile(t *testing.T) {
 
 	// End-to-end RunReport with --out FILE.
 	h := newHealthyTwoGPUHost()
-	h.Env["SUDO_USER"] = "bobsmith"
+	h.Env["SUDO_USER"] = "exampleuser"
 	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 		switch name {
 		case "lspci":
 			return sys.ExecResult{Stdout: "0000:03:00.0 VGA compatible controller [0300]: NVIDIA [10de:2684]\n"}, nil
 		case "nvidia-smi":
-			return sys.ExecResult{Stdout: "vGPU ID : 1\n    VM Name : secret-win11\n    VM UUID : 11111111-2222-3333-4444-555555555555\n    License Status : Licensed\n    vGPU Name : RTX6000Ada-12Q\n"}, nil
+			return sys.ExecResult{Stdout: "vGPU ID : 1\n    VM Name : guest-win11\n    VM UUID : 11111111-2222-3333-4444-555555555555\n    License Status : Licensed\n    vGPU Name : RTX6000Ada-12Q\n"}, nil
 		case "dmesg":
-			return sys.ExecResult{Stdout: "[1.0] geforce_sriov: loaded on 10.0.0.50\n[2.0] unrelated noise\n"}, nil
+			return sys.ExecResult{Stdout: "[1.0] geforce_sriov: loaded on 198.51.100.50\n[2.0] unrelated noise\n"}, nil
 		default:
 			return sys.ExecResult{ExitCode: 1}, nil
 		}
@@ -733,7 +836,7 @@ func TestReportSanitizeAndOutFile(t *testing.T) {
 		t.Fatalf("report file not written: %v", err)
 	}
 	body := string(written)
-	for _, leaked := range []string{"secret-win11", "11111111-2222-3333-4444-555555555555", "Licensed", "10.0.0.50", "lab-node01", "bobsmith"} {
+	for _, leaked := range []string{"guest-win11", "11111111-2222-3333-4444-555555555555", "Licensed", "198.51.100.50", "test-node01", "exampleuser"} {
 		if strings.Contains(body, leaked) {
 			t.Errorf("report leaked %q:\n%s", leaked, body)
 		}
@@ -891,39 +994,42 @@ func TestIsVGPUDaemonHealthy_OneshotNvidiaVgpud(t *testing.T) {
 
 	t.Run("oneshot_succeeded_since_boot", func(t *testing.T) {
 		h := sys.NewFakeHost()
+		h.Dirs["/run/systemd/system"] = 0o755
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 			if name == "systemctl" && len(args) > 0 && args[0] == "show" {
 				return sys.ExecResult{Stdout: "Type=oneshot\nResult=success\nExecMainStartTimestampMonotonic=3776430507\nExecMainStatus=0\nActiveState=inactive\nSubState=dead\n"}, nil
 			}
 			return sys.ExecResult{ExitCode: 3}, nil
 		}
-		if !isVGPUDaemonHealthy(ctx, h, "nvidia-vgpud.service") {
+		if vgpudActive, _ := activate.CheckVGPUDaemons(ctx, h); !vgpudActive {
 			t.Fatalf("expected completed oneshot nvidia-vgpud.service to be healthy")
 		}
 	})
 
 	t.Run("oneshot_never_ran_since_boot", func(t *testing.T) {
 		h := sys.NewFakeHost()
+		h.Dirs["/run/systemd/system"] = 0o755
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 			if name == "systemctl" && len(args) > 0 && args[0] == "show" {
 				return sys.ExecResult{Stdout: "Type=oneshot\nResult=success\nExecMainStartTimestampMonotonic=0\nExecMainStatus=0\nActiveState=inactive\nSubState=dead\n"}, nil
 			}
 			return sys.ExecResult{ExitCode: 3}, nil
 		}
-		if isVGPUDaemonHealthy(ctx, h, "nvidia-vgpud.service") {
+		if vgpudActive, _ := activate.CheckVGPUDaemons(ctx, h); vgpudActive {
 			t.Fatalf("expected never-run oneshot nvidia-vgpud.service to be unhealthy")
 		}
 	})
 
 	t.Run("oneshot_failed", func(t *testing.T) {
 		h := sys.NewFakeHost()
+		h.Dirs["/run/systemd/system"] = 0o755
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 			if name == "systemctl" && len(args) > 0 && args[0] == "show" {
 				return sys.ExecResult{Stdout: "Type=oneshot\nResult=exit-code\nExecMainStartTimestampMonotonic=12345\nExecMainStatus=1\nActiveState=failed\nSubState=failed\n"}, nil
 			}
 			return sys.ExecResult{ExitCode: 3}, nil
 		}
-		if isVGPUDaemonHealthy(ctx, h, "nvidia-vgpud.service") {
+		if vgpudActive, _ := activate.CheckVGPUDaemons(ctx, h); vgpudActive {
 			t.Fatalf("expected failed oneshot nvidia-vgpud.service to be unhealthy")
 		}
 	})
@@ -1351,8 +1457,8 @@ func TestUninstall_RecordedProxmoxISOAndRecordCleanup(t *testing.T) {
 		if !pathExists(h, pveISOPath) {
 			t.Fatalf("uninstall deleted %s even though VM 210 still references it", pveISOPath)
 		}
-		if pathExists(h, vm.GuestToolsRecordFile) {
-			t.Fatalf("uninstall left transient %s behind", vm.GuestToolsRecordFile)
+		if !pathExists(h, vm.GuestToolsRecordFile) {
+			t.Fatalf("uninstall prematurely removed %s while referenced ISO %s was kept", vm.GuestToolsRecordFile, pveISOPath)
 		}
 		if !strings.Contains(errBuf.String(), pveISOPath) || !strings.Contains(errBuf.String(), "210") {
 			t.Fatalf("expected warning naming %s and VM 210, got stderr=%q", pveISOPath, errBuf.String())
@@ -1541,7 +1647,7 @@ func TestUninstallCLIAliasSymlinks(t *testing.T) {
 
 func TestStatusV060HeaderBuildRecordAndVerboseGPUDetails(t *testing.T) {
 	h := newHealthyTwoGPUHost()
-	// Populate v0.6.0 config with MIG on + per-card VF BAR1 + P2P on + LiveMig + DC unlocks.
+	// Populate v0.6.0 config with MIG on + per-card VF BAR1 + P2P on + LiveMig + DC features.
 	h.AddFile(config.DefaultConfigPath, ""+
 		"bdfs=0000:03:00.0,0000:04:00.0\n"+
 		"vfs=2\n"+
@@ -1621,7 +1727,7 @@ func TestStatusV060HeaderBuildRecordAndVerboseGPUDetails(t *testing.T) {
 		"ARI: enabled (8-bit)",
 		"VF ReBAR: 4g",
 		"VF ReBAR: auto",
-		"Tensor-FP32: active (2x FP32-acc unlocked)",
+		"Tensor-FP32: active (2x FP32-acc enabled)",
 		"Tensor-FP32: not applicable (Blackwell)",
 		"Live Migration: Supported (config: on)",
 		"Mixed-size (-ghm): Enabled",
@@ -1968,8 +2074,8 @@ func TestStatusPolish_HeaderSplitPCIHelperBadgesPFBAR1VerboseOptsAndHints(t *tes
 
 	t.Run("not-ready-next-cmd-no-sudo-and-check-fix-hints", func(t *testing.T) {
 		h := newHealthyTwoGPUHost()
-		// Make one VF fail quick check (driver=vfio-pci) so status prints Next: geforce-sriov check.
-		h.AddSymlink("/sys/bus/pci/devices/0000:03:00.4/driver", "/sys/bus/pci/drivers/vfio-pci")
+		// Make one VF fail quick check (unbound driver) so status prints Next: geforce-sriov check.
+		_ = h.Remove("/sys/bus/pci/devices/0000:03:00.4/driver")
 		var out, errBuf bytes.Buffer
 		rc := RunStatus(ctx, h, StatusOptions{}, &out, &errBuf)
 		if rc != ExitOK {
@@ -2155,7 +2261,7 @@ func TestStatusTensorFP32RuntimeStates(t *testing.T) {
 		text := out.String()
 		for _, want := range []string{
 			"Tensor-FP32=active",
-			"Tensor-FP32: active (2x FP32-acc unlocked)",
+			"Tensor-FP32: active (2x FP32-acc enabled)",
 			"Tensor-FP32: not applicable (Blackwell)",
 		} {
 			if !strings.Contains(text, want) {
@@ -2506,7 +2612,7 @@ func TestUninstallRefreshesInitramfs(t *testing.T) {
 			t.Fatalf("uninstall rc=%d stderr=%s", rc, errBuf.String())
 		}
 		if !strings.Contains(strings.Join(calls, "\n"), "dracut --regenerate-all --force") {
-			t.Fatalf("expected dracut --regenerate-all --force; calls:\n%s", strings.Join(calls, "\n"))
+			t.Fatalf("expected BLS-safe dracut --regenerate-all --force; calls:\n%s", strings.Join(calls, "\n"))
 		}
 	})
 
@@ -2717,8 +2823,8 @@ func TestUninstall_RemovesLegacyKernelInstallHookAndRestoresGzipInVideoDir(t *te
 	h.AddFile(driver.LegacyKernelInstallHook, "#!/bin/sh\n")
 
 	// Stock backup and installed .ko.gz module under kernel/drivers/video.
-	const stockPayload = "STOCK-FEDORA-NVIDIA-KO-BYTES"
-	h.AddFile(driver.StockBackupPath(h, h.Kernel, "620.70.04"), stockPayload)
+	const stockBytes = "STOCK-FEDORA-NVIDIA-KO-BYTES"
+	h.AddFile(driver.StockBackupPath(h, h.Kernel, "620.70.04"), stockBytes)
 	h.AddSymlink(driver.LegacyStockBackupPath(h, h.Kernel), "620.70.04/nvidia.ko")
 	installedPath := "/lib/modules/" + h.Kernel + "/kernel/drivers/video/nvidia.ko.gz"
 	h.AddFile(installedPath, "PATCHED-GZIP-PLACEHOLDER")
@@ -2747,7 +2853,313 @@ func TestUninstall_RemovesLegacyKernelInstallHookAndRestoresGzipInVideoDir(t *te
 	}
 	defer gr.Close()
 	gotRaw, err := io.ReadAll(gr)
-	if err != nil || string(gotRaw) != stockPayload {
-		t.Fatalf("restored gzip payload = %q (err=%v), want %q", string(gotRaw), err, stockPayload)
+	if err != nil || string(gotRaw) != stockBytes {
+		t.Fatalf("restored gzip bytes = %q (err=%v), want %q", string(gotRaw), err, stockBytes)
+	}
+}
+
+func TestStatusOneGPUP2PInactiveAndR580BlackwellWindowsVMNoFalseWarnings(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("1-gpu-verbose-reports-p2p-inactive", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.AddFile(config.DefaultConfigPath, "bdfs=0000:03:00.0\nvfs=2\np2p=on\ntype.0000:03:00.0=943\n")
+		var out, errBuf bytes.Buffer
+		rc := RunStatus(ctx, h, StatusOptions{Verbose: true}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("status --verbose rc=%d err=%s", rc, errBuf.String())
+		}
+		txt := out.String()
+		if !strings.Contains(txt, "P2P: inactive (1 GPU selected; requires 2+ GPUs)\n") {
+			t.Fatalf("expected 1-GPU verbose status to report P2P inactive:\n%s", txt)
+		}
+		if strings.Contains(txt, "P2P: mode=on") {
+			t.Fatalf("1-GPU verbose status must not emit misleading 'P2P: mode=on':\n%s", txt)
+		}
+
+		// With a stale libcuda backup on a 1-GPU host, still surface the backup cleanly.
+		h.AddFile(config.LibCUDAP2PBackupPath, "target=/usr/lib/x86_64-linux-gnu/libcuda.so.620.73.04\n")
+		out.Reset()
+		errBuf.Reset()
+		rc = RunStatus(ctx, h, StatusOptions{Verbose: true}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("status --verbose (stale backup) rc=%d err=%s", rc, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "P2P: inactive (1 GPU selected; requires 2+ GPUs), host libcuda=patched (backup saved)\n") {
+			t.Fatalf("expected 1-GPU stale libcuda backup note:\n%s", out.String())
+		}
+	})
+
+	t.Run("r580-blackwell-windows-vm-no-false-hags-warnings", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.AddFile("/sys/module/nvidia/version", "580.159.01\n")
+		_ = h.Remove("/sys/module/nvidia/parameters/gs_gb20x_gfxp_wfi")
+		h.LookPaths["qm"] = "/usr/sbin/qm"
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			if name == "qm" && len(args) >= 3 && args[0] == "guest" && args[1] == "exec" {
+				return sys.ExecResult{
+					ExitCode: 0,
+					Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=0\nRmDisableVgpuHwsBypass=absent\nRmDisableVgpuHwsBypassManaged=0\nBlackwell=1\nBlackwellMig=0\nAdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4Q\n"}`,
+				}, nil
+			}
+			return sys.ExecResult{ExitCode: 1}, nil
+		}
+
+		var out, errBuf bytes.Buffer
+		rc := RunStatusArgs(ctx, h, "0.6.4", []string{"--windows-vm", "210"}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("R580 status --windows-vm rc=%d err=%s", rc, errBuf.String())
+		}
+		txt := out.String()
+		if !strings.Contains(txt, "Windows guest HAGS (VM 210):") {
+			t.Fatalf("expected Windows guest HAGS section:\n%s", txt)
+		}
+		for _, forbid := range []string{
+			"gs_gb20x_gfxp_wfi",
+			"CUDA error 999 risk",
+			"Warning: Windows VM 210",
+		} {
+			if strings.Contains(txt, forbid) {
+				t.Fatalf("R580 host must not emit R620 Blackwell HAGS warning %q:\n%s", forbid, txt)
+			}
+		}
+	})
+
+	t.Run("r620-blackwell-windows-vm-still-warns-without-guard-or-hws-flag", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.AddFile("/sys/module/nvidia/version", "620.70.04\n")
+		_ = h.Remove("/sys/module/nvidia/parameters/gs_gb20x_gfxp_wfi")
+		h.LookPaths["qm"] = "/usr/sbin/qm"
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			if name == "qm" && len(args) >= 3 && args[0] == "guest" && args[1] == "exec" {
+				return sys.ExecResult{
+					ExitCode: 0,
+					Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=0\nRmDisableVgpuHwsBypass=absent\nRmDisableVgpuHwsBypassManaged=0\nBlackwell=1\nBlackwellMig=0\nAdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4Q\n"}`,
+				}, nil
+			}
+			return sys.ExecResult{ExitCode: 1}, nil
+		}
+
+		var out, errBuf bytes.Buffer
+		rc := RunStatusArgs(ctx, h, "0.6.4", []string{"--windows-vm", "210"}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("R620 status --windows-vm rc=%d err=%s", rc, errBuf.String())
+		}
+		txt := out.String()
+		for _, want := range []string{
+			"without host gs_gb20x_gfxp_wfi=1 active",
+			"RmDisableVgpuHwsBypass=1 (CUDA error 999 risk)",
+		} {
+			if !strings.Contains(txt, want) {
+				t.Fatalf("R620 host must still enforce warning %q:\n%s", want, txt)
+			}
+		}
+	})
+}
+
+func TestStatusVerbose_AdaARIActiveMaxVFsAndVFCount(t *testing.T) {
+	h := newHealthyTwoGPUHost()
+	// Configure Ada (0000:03:00.0) with ARI enabled (8-bit), 8 active VFs, and vfcount_bdfs (no legacy bdfs=).
+	h.AddFile(config.DefaultConfigPath, ""+
+		"bdfs=0000:03:00.0,0000:04:00.0\n"+
+		"vfs.0000:03:00.0=8\n"+
+		"vfs.0000:04:00.0=4\n"+
+		"type.0000:03:00.0=943\n"+
+		"type.0000:04:00.0=1521\n")
+	h.AddFile("/sys/bus/pci/devices/0000:03:00.0/ari_enabled", "1\n")
+	h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_totalvfs", "8\n")
+	h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_numvfs", "8\n")
+	h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_offset", "4\n")
+	h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_stride", "1\n")
+	h.AddFile("/sys/bus/pci/devices/0000:04:00.0/ari_enabled", "1\n")
+	h.AddFile("/sys/module/geforce_sriov/refcnt", "0\n")
+	h.AddFile("/sys/module/geforce_sriov/parameters/hw_totalvfs", "0000:03:00.0=1,0000:04:00.0=1\n")
+	h.AddFile("/sys/module/geforce_sriov/parameters/vfcount_bdfs", "0000:03:00.0,0000:04:00.0\n")
+
+	var out, errBuf bytes.Buffer
+	rc := RunStatusArgs(context.Background(), h, "0.6.4", []string{"--verbose"}, &out, &errBuf)
+	if rc != ExitOK {
+		t.Fatalf("status --verbose rc=%d stderr=%s", rc, errBuf.String())
+	}
+	vtext := out.String()
+	// Slice out Ada 0000:03:00.0 GPU details block specifically so assertions target Ada directly.
+	adaIdx := strings.Index(vtext, "  0000:03:00.0 (")
+	bwIdx := strings.Index(vtext, "  0000:04:00.0 (")
+	if adaIdx < 0 || bwIdx <= adaIdx {
+		t.Fatalf("expected both Ada and Blackwell GPU detail blocks:\n%s", vtext)
+	}
+	adaBlock := vtext[adaIdx:bwIdx]
+	for _, want := range []string{
+		"VFs: 8 active / 8 configured (max 32)",
+		"sriov_totalvfs: 8 (hw_totalvfs: 1)",
+		"ARI: enabled (8-bit)",
+		"vfcount:    active - raises TotalVFs to 8",
+	} {
+		if !strings.Contains(adaBlock, want) {
+			t.Errorf("Ada ARI status --verbose missing %q:\n%s", want, adaBlock)
+		}
+	}
+	for _, forbidden := range []string{
+		"(max 4)",
+		"raises TotalVFs to 4",
+	} {
+		if strings.Contains(adaBlock, forbidden) {
+			t.Errorf("Ada ARI status --verbose must not contradict itself with %q:\n%s", forbidden, adaBlock)
+		}
+	}
+}
+
+func TestReadHostGB20xGFXPWFIState_RealGFXPAndForcedWFI(t *testing.T) {
+	cases := []struct {
+		val         string
+		wantActive  bool
+		wantExplOff bool
+	}{
+		{"1\n", true, false},     // default: Real-GFXP PE_FIRO tail-slicing + automatic WFI fallback
+		{"2\n", true, false},     // A/B mode: forced WFI fallback
+		{"0\n", false, true},     // explicitly disabled
+		{"N\n", false, true},     // boolean false spelling
+		{"false\n", false, true}, // boolean false spelling
+	}
+	for _, tc := range cases {
+		h := sys.NewFakeHost()
+		h.AddFile("/sys/module/nvidia/parameters/gs_gb20x_gfxp_wfi", tc.val)
+		active, explOff := readHostGB20xGFXPWFIState(h)
+		if active != tc.wantActive || explOff != tc.wantExplOff {
+			t.Errorf("gs_gb20x_gfxp_wfi=%q -> (active=%v, explOff=%v), want (%v, %v)",
+				strings.TrimSpace(tc.val), active, explOff, tc.wantActive, tc.wantExplOff)
+		}
+	}
+	hMissing := sys.NewFakeHost()
+	if active, explOff := readHostGB20xGFXPWFIState(hMissing); active || explOff {
+		t.Errorf("missing gs_gb20x_gfxp_wfi -> (active=%v, explOff=%v), want (false, false)", active, explOff)
+	}
+}
+
+func TestAuditFix2_CheckHostDisplayGPU_SeverityAndMessage(t *testing.T) {
+	h := sys.NewFakeHost()
+	bootBDF, _ := devices.ParsePF("0000:03:00.0")
+	dispBDF, _ := devices.ParsePF("0000:04:00.0")
+
+	// 03:00.0 is BootVGA, 04:00.0 is non-BootVGA explicitly selected via host_display_gpu.
+	for _, spec := range []struct {
+		bdf  string
+		dev  string
+		boot string
+		vf   string
+	}{
+		{"0000:03:00.0", "0x2783", "1", "0000:03:00.4"},
+		{"0000:04:00.0", "0x2d04", "0", "0000:04:00.2"},
+	} {
+		h.AddFile("/sys/bus/pci/devices/"+spec.bdf+"/vendor", "0x10de\n")
+		h.AddFile("/sys/bus/pci/devices/"+spec.bdf+"/device", spec.dev+"\n")
+		h.AddFile("/sys/bus/pci/devices/"+spec.bdf+"/boot_vga", spec.boot+"\n")
+		h.AddFile("/sys/bus/pci/devices/"+spec.bdf+"/sriov_numvfs", "1\n")
+		h.AddSymlink("/sys/bus/pci/devices/"+spec.bdf+"/driver", "/sys/bus/pci/drivers/nvidia")
+		h.AddSymlink("/sys/bus/pci/devices/"+spec.bdf+"/virtfn0", "../"+spec.vf)
+		h.AddFile("/sys/bus/pci/devices/"+spec.vf+"/vendor", "0x10de\n")
+	}
+
+	// Case 1: host_display_gpu=04:00.0 (non-BootVGA), host_cuda=off, 04:00.0 has equal-share -> FAIL "host display GPU".
+	h.AddFile(config.DefaultConfigPath,
+		"bdfs=0000:03:00.0,0000:04:00.0\n"+
+			"vfs=1\n"+
+			"host_display=desktop\n"+
+			"host_display_gpu=0000:04:00.0\n"+
+			"host_cuda=off\n"+
+			"scheduler.0000:04:00.0=equal-share\n")
+	res1 := EvaluateCheck(context.Background(), h, CheckOptions{})
+	sawDispFail := false
+	for _, it := range res1.Items {
+		if it.Subject == dispBDF.String() {
+			if !it.OK && !it.Warn && strings.Contains(it.Detail, "host display GPU has configured equal-share") {
+				sawDispFail = true
+			}
+			if strings.Contains(it.Detail, "host CUDA GPU") {
+				t.Fatalf("non-BootVGA host_display_gpu with host_cuda=off must NOT emit 'host CUDA GPU' warning: %+v", it)
+			}
+		}
+	}
+	if !sawDispFail {
+		t.Fatalf("expected FAIL for equal-share on non-BootVGA host_display_gpu %s; items=%+v", dispBDF, res1.Items)
+	}
+
+	// Case 2: BootVGA 03:00.0 excluded by host_display_gpu=04:00.0, host_cuda=on, 03:00.0 has equal-share -> WARN "host CUDA GPU" (not FAIL).
+	h.AddFile(config.DefaultConfigPath,
+		"bdfs=0000:03:00.0,0000:04:00.0\n"+
+			"vfs=1\n"+
+			"host_display=desktop\n"+
+			"host_display_gpu=0000:04:00.0\n"+
+			"host_cuda=on\n"+
+			"scheduler.0000:03:00.0=equal-share\n")
+	res2 := EvaluateCheck(context.Background(), h, CheckOptions{})
+	sawCUDAWarn := false
+	for _, it := range res2.Items {
+		if it.Subject == bootBDF.String() && strings.Contains(it.Detail, "equal-share") {
+			if !it.Warn {
+				t.Fatalf("BootVGA excluded by host_display_gpu must NOT emit display FAIL: %+v", it)
+			}
+			if strings.Contains(it.Detail, "host CUDA GPU has configured equal-share") {
+				sawCUDAWarn = true
+			}
+		}
+	}
+	if !sawCUDAWarn {
+		t.Fatalf("expected WARN for host CUDA on BootVGA excluded by host_display_gpu; items=%+v", res2.Items)
+	}
+}
+
+func TestAuditFix2_UninstallRemovesSELinuxFcontextAndLinkManifest(t *testing.T) {
+	h := sys.NewFakeHost()
+	h.AddFile("/sys/fs/selinux/enforce", "1\n")
+	h.LookPaths["semanage"] = "/usr/sbin/semanage"
+	h.AddFile(vm.LibvirtHookDropIn, "#!/bin/sh\n# "+vm.LibvirtHookMarker+"\n")
+	h.AddFile(vm.DefaultGuestISOPath, "iso-bytes")
+
+	var deletedPatterns []string
+	h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+		if name == "semanage" && len(args) == 3 && args[0] == "fcontext" && args[1] == "-d" {
+			deletedPatterns = append(deletedPatterns, args[2])
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		return sys.ExecResult{ExitCode: 0}, nil
+	}
+
+	var out, errOut bytes.Buffer
+	removeManagedLibvirtHooks(context.Background(), h, false, &out, &errOut)
+	removeGuestToolsISOAndRecord(context.Background(), h, nil, false, &out, &errOut)
+
+	wantHook := `/etc/libvirt/hooks/qemu\.d/geforce-sriov`
+	wantISO := `/var/lib/geforce-sriov/guest-tools\.iso`
+	gotHook, gotISO := false, false
+	for _, p := range deletedPatterns {
+		if p == wantHook {
+			gotHook = true
+		}
+		if p == wantISO {
+			gotISO = true
+		}
+	}
+	if !gotHook || !gotISO {
+		t.Fatalf("expected semanage fcontext -d for %q and %q, got %v", wantHook, wantISO, deletedPatterns)
+	}
+
+	// Verify removeManifestOwnedFiles handles "link:<target>" entries cleanly.
+	h.AddSymlink("/usr/lib/x86_64-linux-gnu/libmatch.so.1", "libmatch.so.580.159.01")
+	h.AddSymlink("/usr/lib/x86_64-linux-gnu/libchanged.so.1", "libother.so.999")
+	m := config.Manifest{
+		Entries: []config.ManifestEntry{
+			{Path: "/usr/lib/x86_64-linux-gnu/libmatch.so.1", SHA256: "link:libmatch.so.580.159.01"},
+			{Path: "/usr/lib/x86_64-linux-gnu/libchanged.so.1", SHA256: "link:libchanged.so.580.159.01"},
+		},
+	}
+	h.AddFileBytes(config.InstalledFilesPath, config.FormatManifest(m), 0o644)
+	out.Reset()
+	removeManifestOwnedFiles(h, false, &out, &errOut)
+	if _, err := h.Lstat("/usr/lib/x86_64-linux-gnu/libmatch.so.1"); err == nil {
+		t.Fatalf("expected matching link: manifest entry removed")
+	}
+	if _, err := h.Lstat("/usr/lib/x86_64-linux-gnu/libchanged.so.1"); err != nil {
+		t.Fatalf("expected modified link: manifest entry kept, got err=%v", err)
 	}
 }

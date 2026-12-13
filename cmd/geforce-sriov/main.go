@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -20,6 +21,7 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/setup"
 	"github.com/noon-at-cgn/geforce-sriov/internal/status"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
+	"github.com/noon-at-cgn/geforce-sriov/internal/unraid"
 	"github.com/noon-at-cgn/geforce-sriov/internal/vm"
 )
 
@@ -138,6 +140,9 @@ func run(ctx context.Context, h sys.Host, patcher driver.Patcher, args []string,
 		cfg, _ := loadConfigOptional(h, "")
 		return vm.RunCommandWithStdin(ctx, h, cfg, rest, stdin, stdout, stderr)
 
+	case "unraid":
+		return unraid.RunCommand(ctx, h, patcher, rest, stdout, stderr)
+
 	case "patch":
 		return elfpatch.RunCLI(rest, stdout, stderr)
 
@@ -184,6 +189,7 @@ Commands:
   activate    Prepare PCI SR-IOV, load driver, enable VFs, and configure types
   rebuild     Rebuild patched NVIDIA kernel modules for one or all kernels
   vm          Manage vGPU VM attachments, types, and guest-tools ISOs
+  unraid      Manage Unraid flash persistence, headerless builds, and boot hooks
   report      Generate a sanitized diagnostic report for bug reports
   devices     List installed NVIDIA GPUs (--supported for full 217-GPU catalog)
   uninstall   Restore stock driver/plugin and remove geforce-sriov cleanly
@@ -290,7 +296,7 @@ modprobe/systemd/DKMS/hook files, and restore host CUDA/desktop libraries.
 
 Options:
   --unload                 Unload geforce_sriov helpers when zero VFs exist before removing files
-  --stop-display-manager   Stop display-manager.service before unloading (requires --unload)
+  --stop-display-manager   Legacy no-op with --unload (display-manager.service stays running; reboot to unload nvidia)
   --dry-run                Show what would be removed without changing the host
 `)
 	case "devices":
@@ -304,6 +310,8 @@ Options:
 `)
 	case "vm":
 		fmt.Fprintln(stdout, "Run 'geforce-sriov vm --help' for VM subcommands.")
+	case "unraid":
+		unraid.PrintHelp(stdout)
 	case "patch":
 		return elfpatch.RunCLI([]string{"--help"}, stdout, stderr)
 	case "version":
@@ -344,6 +352,10 @@ func runActivate(ctx context.Context, h sys.Host, patcher driver.Patcher, args [
 		fmt.Fprintln(stderr, "geforce-sriov activate: --before-daemons and --after-daemons are mutually exclusive")
 		return status.ExitUsage
 	}
+	if beforeDaemons && stopDM {
+		fmt.Fprintln(stderr, "geforce-sriov activate: --stop-display-manager cannot be combined with --before-daemons (display manager would not be restarted until --after-daemons)")
+		return status.ExitUsage
+	}
 	if !dryRun && h.Geteuid() != 0 {
 		fmt.Fprintln(stderr, "geforce-sriov activate: root privileges required (run with sudo)")
 		return status.ExitRefused
@@ -374,7 +386,7 @@ func runActivate(ctx context.Context, h sys.Host, patcher driver.Patcher, args [
 			return generateTypeTableCallback(cctx, h, cfg)
 		},
 	}
-	if stage == activate.StageBeforeDaemons && !dryRun && !hasCmdlineSkip(h) && patcher != nil {
+	if (stage == activate.StageBeforeDaemons || stage == activate.StageFull) && !dryRun && !hasCmdlineSkip(h) && !sys.IsUnraid(h) && patcher != nil {
 		opts.BeforeLoadDriver = func(bctx context.Context) {
 			_, _ = bootHealIfNeeded(bctx, h, cfg, patcher, stdout, stderr)
 		}
@@ -412,17 +424,21 @@ func runLivepatch(ctx context.Context, h sys.Host, patcher driver.Patcher, args 
 		return status.ExitRefused
 	}
 
-	// Self-healing host update guard: right BEFORE `modprobe nvidia` on --load-driver.
-	if loadDriver && !dryRun && !hasCmdlineSkip(h) {
-		_, _ = bootHealIfNeeded(ctx, h, cfg, patcher, stdout, stderr)
-	}
-
-	err = activate.RunLivepatch(ctx, h, cfg, activate.Options{
+	// Self-healing host update guard: right BEFORE loading modules on --load-driver,
+	// executed inside activate.RunLivepatch under a single continuous sys.RunLock.
+	opts := activate.Options{
 		DryRun:     dryRun,
 		LoadDriver: loadDriver,
 		Out:        stdout,
 		ErrOut:     stderr,
-	})
+	}
+	if loadDriver && !dryRun && !hasCmdlineSkip(h) && patcher != nil {
+		opts.BeforeLoadDriver = func(bctx context.Context) {
+			_, _ = bootHealIfNeeded(bctx, h, cfg, patcher, stdout, stderr)
+		}
+	}
+
+	err = activate.RunLivepatch(ctx, h, cfg, opts)
 	if err != nil {
 		return reportActivateErr(err, stderr)
 	}
@@ -430,27 +446,55 @@ func runLivepatch(ctx context.Context, h sys.Host, patcher driver.Patcher, args 
 }
 
 func runRetype(ctx context.Context, h sys.Host, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("retype", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cfgPath string
+	fs.StringVar(&cfgPath, "config", "", "override config path")
+	if err := fs.Parse(reorderRetypeArgs(args)); err != nil {
+		return status.ExitUsage
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintln(stderr, "Usage: sudo geforce-sriov retype [--config PATH] [VF_ADDR]")
+		return status.ExitUsage
+	}
 	if h.Geteuid() != 0 {
 		fmt.Fprintln(stderr, "geforce-sriov retype: root privileges required (run with sudo)")
 		return status.ExitRefused
 	}
-	if len(args) > 1 {
-		fmt.Fprintln(stderr, "Usage: sudo geforce-sriov retype [VF_ADDR]")
-		return status.ExitUsage
-	}
-	cfg, err := loadConfigRequired(h, "")
+	cfg, err := loadConfigRequired(h, cfgPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "geforce-sriov retype: %v\n", err)
 		return status.ExitRefused
 	}
 	vfFilter := ""
-	if len(args) == 1 {
-		vfFilter = args[0]
+	if fs.NArg() == 1 {
+		vfFilter = fs.Arg(0)
 	}
 	if err := activate.RunRetype(ctx, h, cfg, vfFilter, stdout); err != nil {
 		return reportActivateErr(err, stderr)
 	}
 	return status.ExitOK
+}
+
+func reorderRetypeArgs(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			if (a == "--config" || a == "-config") && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func runRebuild(ctx context.Context, h sys.Host, patcher driver.Patcher, args []string, stdout, stderr io.Writer) int {
@@ -498,14 +542,19 @@ func runRebuild(ctx context.Context, h sys.Host, patcher driver.Patcher, args []
 		defer release()
 	}
 
-	cfg, _ := loadConfigOptional(h, cfgPath)
+	cfg, err := loadConfigStrictOrDefault(h, cfgPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "geforce-sriov rebuild: %v\n", err)
+		return status.ExitRefused
+	}
 	rec, _ := readBuildRecord(h, config.DriverBuildPath)
-	cards := toDriverCards(h, activate.ScanNVIDIAGPUs(h))
+	cards := toDriverCardsCtx(ctx, h, activate.ScanNVIDIAGPUs(h))
 
 	if all {
 		return runRebuildAll(ctx, h, patcher, cfg, rec, cards, force, dryRun, stdout, stderr)
 	}
 
+	runningKernel, _ := h.KernelRelease()
 	res, err := driver.Prepare(ctx, h, driver.PrepareOptions{
 		Config:            cfg,
 		Cards:             cards,
@@ -519,6 +568,7 @@ func runRebuild(ctx context.Context, h sys.Host, patcher driver.Patcher, args []
 		Force:             force,
 		Rebuild:           true,
 		DryRun:            dryRun,
+		SkipActiveVFCheck: kernel != "" && kernel != runningKernel,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "geforce-sriov rebuild: %v\n", err)
@@ -530,6 +580,13 @@ func runRebuild(ctx context.Context, h sys.Host, patcher driver.Patcher, args []
 	if dryRun {
 		fmt.Fprintf(stdout, "[dry-run] would rebuild NVIDIA %s for kernel %s\n", res.DriverVersion, res.Kernel)
 		return status.ExitOK
+	}
+	needPLM := hostNeedsPLMHelper(h, cfg, cards)
+	if err := driver.RebuildHelperModulesForKernel(h, res.Kernel, needPLM, func(format string, args ...any) {
+		fmt.Fprintf(stdout, format+"\n", args...)
+	}); err != nil {
+		fmt.Fprintf(stderr, "geforce-sriov rebuild: %v\n", err)
+		return status.ExitFail
 	}
 	fmt.Fprintf(stdout, "Rebuilt NVIDIA %s for kernel %s (%s).\n", res.DriverVersion, res.Kernel, res.InstalledPath)
 	return status.ExitOK
@@ -566,6 +623,7 @@ func runRebuildAll(
 	}
 
 	runningKernel, _ := h.KernelRelease()
+	needPLM := hostNeedsPLMHelper(h, cfg, cards)
 	built, skipped, failed := 0, 0, 0
 
 	for _, k := range withHeaders {
@@ -592,13 +650,28 @@ func runRebuildAll(
 		for _, w := range res.Warnings {
 			fmt.Fprintf(stderr, "geforce-sriov rebuild (%s): warning: %s\n", k.Release, w)
 		}
+		helpersMissing := missingStagedHelperModules(h, k.Release, needPLM)
+		rebuiltHelpers := false
+		if !dryRun && (!res.AlreadyPrepared || force || helpersMissing) {
+			if err := driver.RebuildHelperModulesForKernel(h, k.Release, needPLM, func(format string, args ...any) {
+				fmt.Fprintf(stdout, "         %s: "+format+"\n", append([]any{k.Release}, args...)...)
+			}); err != nil {
+				failed++
+				fmt.Fprintf(stderr, "[fail]   %s: %v\n", k.Release, err)
+				continue
+			}
+			rebuiltHelpers = helpersMissing
+		}
 		switch {
-		case res.AlreadyPrepared:
+		case res.AlreadyPrepared && !rebuiltHelpers && !(dryRun && helpersMissing):
 			skipped++
 			fmt.Fprintf(stdout, "[ok]     %s (NVIDIA %s already up to date)\n", k.Release, res.DriverVersion)
 		case dryRun:
 			built++
 			fmt.Fprintf(stdout, "[dry-run] %s (would rebuild NVIDIA %s)\n", k.Release, res.DriverVersion)
+		case res.AlreadyPrepared && rebuiltHelpers:
+			built++
+			fmt.Fprintf(stdout, "[rebuilt] %s (helper modules rebuilt; NVIDIA %s up to date)\n", k.Release, res.DriverVersion)
 		default:
 			built++
 			fmt.Fprintf(stdout, "[rebuilt] %s (NVIDIA %s -> %s)\n", k.Release, res.DriverVersion, res.InstalledPath)
@@ -731,6 +804,29 @@ func printSupportedDevices(stdout io.Writer) int {
 
 // --- Helpers ---
 
+// loadConfigStrictOrDefault fails closed when --config was explicitly passed
+// and cannot be read/parsed, or when the default config exists on disk but fails
+// to parse. Only falls back to config.Default() when no config file exists at
+// the default path.
+func loadConfigStrictOrDefault(h sys.Host, override string) (config.Config, error) {
+	if override != "" {
+		return loadConfigRequired(h, override)
+	}
+	p := configPath(h, "")
+	data, err := h.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return config.Default(), nil
+		}
+		return config.Default(), fmt.Errorf("cannot read %s: %w", p, err)
+	}
+	res, err := config.Parse(data)
+	if err != nil {
+		return config.Default(), fmt.Errorf("%s: %w", p, err)
+	}
+	return res.Config, nil
+}
+
 func loadConfigOptional(h sys.Host, override string) (config.Config, bool) {
 	p := configPath(h, override)
 	data, err := h.ReadFile(p)
@@ -778,16 +874,7 @@ func configPath(h sys.Host, override string) string {
 
 func generateTypeTableCallback(ctx context.Context, h sys.Host, cfg config.Config) error {
 	actCards := activate.ScanNVIDIAGPUs(h)
-	drvCards := toDriverCards(h, actCards)
-
-	if res, err := h.Run(ctx, "nvidia-smi", "--query-gpu=pci.bus_id,memory.total", "--format=csv,noheader,nounits"); err == nil && res.ExitCode == 0 {
-		memByBDF := driver.ParseNvidiaSMIMemory(res.Stdout)
-		for i := range drvCards {
-			if mib, ok := memByBDF[drvCards[i].BDF]; ok {
-				drvCards[i].FBTotalMiB = mib
-			}
-		}
-	}
+	drvCards := toDriverCardsCtx(ctx, h, actCards)
 
 	driverVer := ""
 	if v, err := sys.ReadTrimmed(h, h.SysfsPath("module", "nvidia", "version")); err == nil && v != "" {
@@ -797,7 +884,18 @@ func generateTypeTableCallback(ctx context.Context, h sys.Host, cfg config.Confi
 	}
 
 	_, err := driver.GenerateTypeTable(ctx, h, cfg, drvCards, driverVer)
-	return err
+	if err != nil {
+		return err
+	}
+	// Keep modprobe static-BAR1 reservations consistent after discovering live VRAM
+	// on first boot (no-op if geforce-sriov-registry.conf already matches).
+	if cfg.P2PEnabled() && len(cfg.BDFs) >= 2 {
+		regPath := h.RootPath(strings.TrimPrefix(driver.ModprobeRegistryPath, "/"))
+		if _, statErr := h.Stat(regPath); statErr == nil {
+			_, _ = driver.SyncModprobe(h, cfg, drvCards...)
+		}
+	}
+	return nil
 }
 
 func hasCmdlineSkip(h sys.Host) bool {

@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: IRQ-safe locking for dev->event_lock in nvidia-drm-modeset.c.
+#
+# drm_handle_vblank() acquires dev->event_lock with spin_lock_irqsave() from
+# interrupt context when nvidia_drm.vblank=1. Acquiring dev->event_lock with
+# plain spin_lock() in __nv_drm_handle_flip_event() and nv_drm_atomic_commit()
+# can self-deadlock on the same CPU when a VBlank interrupt fires. Convert both
+# pairs to spin_lock_irqsave() / spin_unlock_irqrestore().
+--- a/nvidia-drm/nvidia-drm-modeset.c
++++ b/nvidia-drm/nvidia-drm-modeset.c
+@@ -555,13 +555,14 @@
+     struct drm_device *dev = nv_crtc->base.dev;
+     struct nv_drm_device *nv_dev = to_nv_device(dev);
+     struct nv_drm_flip *nv_flip;
++    unsigned long flags;
+ 
+     /*
+      * Acquire event_lock before nv_flip object dequeue, otherwise immediate
+      * flip event delivery from nv_drm_atomic_commit() races ahead and
+      * messes up with event delivery order.
+      */
+-    spin_lock(&dev->event_lock);
++    spin_lock_irqsave(&dev->event_lock, flags);
+     nv_flip = nv_drm_crtc_dequeue_flip(nv_crtc);
+     if (likely(nv_flip != NULL)) {
+         struct nv_drm_flip *nv_deferred_flip, *nv_next_deferred_flip;
+@@ -587,7 +588,7 @@
+             nv_drm_free(nv_deferred_flip);
+         }
+     }
+-    spin_unlock(&dev->event_lock);
++    spin_unlock_irqrestore(&dev->event_lock, flags);
+ 
+     wake_up_all(&nv_dev->flip_event_wq);
+ 
+@@ -760,4 +761,5 @@
+              * current flip.
+              */
+             if (nv_new_crtc_state->nv_flip->event != NULL) {
+-                spin_lock(&dev->event_lock);
++                unsigned long flags;
++                spin_lock_irqsave(&dev->event_lock, flags);
+@@ -765,5 +767,5 @@
+                                            nv_new_crtc_state->nv_flip->event);
+-                spin_unlock(&dev->event_lock);
++                spin_unlock_irqrestore(&dev->event_lock, flags);
+             }
+ 
+             nv_drm_free(nv_new_crtc_state->nv_flip);

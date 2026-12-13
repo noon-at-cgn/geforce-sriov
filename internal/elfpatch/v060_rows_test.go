@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -247,7 +248,7 @@ func addSyntheticV060Rows(b *relBuilder, major int, includeD2b bool) {
 	d3Off := b.addText(d3)
 	b.addFunc("_nv_gpu_brand_caps", d3Off, len(d3))
 
-	// D4: OBJGR workstation MAXCLIPS=8 + bypass GeForce cap mask (both R580 and R620+)
+	// D4: OBJGR workstation MAXCLIPS=8 + skip GeForce cap mask (both R580 and R620+)
 	b.padText(16)
 	maxClipsOff := uint32(0x1604)
 	grFlagOff := uint32(0x158b)
@@ -938,6 +939,9 @@ func buildFullSyntheticV060Opts(major int, includeD2b bool) []byte {
 	addSyntheticV060Rows(b, major, includeD2b)
 	if major >= 620 {
 		addSyntheticP2P(b)
+		addSyntheticConsumerPF(b, layoutR62070, false)
+	} else {
+		addSyntheticConsumerPF(b, layoutR580, true)
 	}
 	return b.build()
 }
@@ -1424,8 +1428,9 @@ func TestSkipBinarySchedulerOmitsSchedulerAndChangesHash(t *testing.T) {
 }
 
 func TestV060RealBinaries12CorpusOfflineProof(t *testing.T) {
-	if os.Getenv("GEFORCE_SRIOV_REAL_BIN_TEST") != "1" {
-		t.Skip("set GEFORCE_SRIOV_REAL_BIN_TEST=1 to run 12-binary corpus proof against local stock NVIDIA objects")
+	corpusDir := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_TEST_CORPUS_DIR"))
+	if corpusDir == "" {
+		t.Skip("set GEFORCE_SRIOV_TEST_CORPUS_DIR to run 12-binary corpus proof against local stock NVIDIA objects")
 	}
 
 	type corpusEntry struct {
@@ -1436,18 +1441,18 @@ func TestV060RealBinaries12CorpusOfflineProof(t *testing.T) {
 		sha256  string
 	}
 	corpus := []corpusEntry{
-		{"580.65.05", 580, false, "/home/nathan/scratch-620pat/x580.65.05/kernel/nvidia/nv-kernel.o_binary", "19780e1db838b4731cde8deaaaf38dc611d9a02199acd182f504cc64610cc0fe"},
-		{"580.82.02", 580, false, "/home/nathan/scratch-620pat/x580.82.02/kernel/nvidia/nv-kernel.o_binary", "c49d3a3a3d3a11d337a0940d1f6b65a9f995e32cf050588aa78173228062feaf"},
-		{"580.105.06", 580, false, "/home/nathan/scratch-620pat/x580.105.06/kernel/nvidia/nv-kernel.o_binary", "719f9f1af4456d4b4d7a24d1d6af920c8333a5c22b9cdef60bd5a9b8dccc1889"},
-		{"580.126.08", 580, false, "/home/nathan/scratch-620pat/x580.126.08/kernel/nvidia/nv-kernel.o_binary", "a74be3ca8f251cb1b209297bdcac3fcb9ec6522b604b2923683f3d99976fb898"},
-		{"580.159.01", 580, false, "/ssd/coverage/trees/NVIDIA-Linux-x86_64-580.159.01-vgpu-kvm/kernel/nvidia/nv-kernel.o_binary", "4e3abe645b6873ed478adea6a06c6955352ff06186849edeea536c9630596449"},
-		{"580.159.03", 580, false, "/ssd/coverage/trees/NVIDIA-Linux-x86_64-580.159.03-grid/kernel/nvidia/nv-kernel.o_binary", "5222cab5724ee4c1eaf3595f8cda6156af7f48fcc7c9bde0f5e0de047869fbcd"},
-		{"580.178.04", 580, true, "/home/nathan/vgpu-targets/nv-kernel.o_binary.580.178.04", "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"},
-		{"580.178.05", 580, true, "/home/nathan/scratch-620pat/x580.178.05/kernel/nvidia/nv-kernel.o_binary", "586900dbeddae9a5063e52dd7c9a6f0ef6afb3760e93806d64824f50b1a0fd88"},
-		{"580.196.09", 580, true, "/home/nathan/scratch-620pat/x580.196.09/kernel/nvidia/nv-kernel.o_binary", "33daa92badb21badf97a2377cea509be1fcbf2184fdc9eced65ab384473fbf81"},
-		{"620.70.04", 620, true, "/ssd/620/host620/kernel/nvidia/nv-kernel.o_binary", "39aa9c0bebc328fe15390b993d632b217c11130eff987fece755796a3792da1b"},
-		{"620.70.06", 620, true, "/ssd/coverage/trees/NVIDIA-Linux-x86_64-620.70.06-grid/kernel/nvidia/nv-kernel.o_binary", "e70a8b30dde8f47a274883efd6a9f28f8cb5e12711b38a047daccc40c8863157"},
-		{"620.73.04", 620, true, "/ssd/coverage/trees/NVIDIA-Linux-x86_64-620.73.04-grid/kernel/nvidia/nv-kernel.o_binary", "3b16c18819b76a1e0a3bf9ee70b3f5d40e0a65f399ae623f236aa2757ce347b5"},
+		{"580.65.05", 580, false, filepath.Join(corpusDir, "x580.65.05", "kernel", "nvidia", "nv-kernel.o_binary"), "19780e1db838b4731cde8deaaaf38dc611d9a02199acd182f504cc64610cc0fe"},
+		{"580.82.02", 580, false, filepath.Join(corpusDir, "x580.82.02", "kernel", "nvidia", "nv-kernel.o_binary"), "c49d3a3a3d3a11d337a0940d1f6b65a9f995e32cf050588aa78173228062feaf"},
+		{"580.105.06", 580, false, filepath.Join(corpusDir, "x580.105.06", "kernel", "nvidia", "nv-kernel.o_binary"), "719f9f1af4456d4b4d7a24d1d6af920c8333a5c22b9cdef60bd5a9b8dccc1889"},
+		{"580.126.08", 580, false, filepath.Join(corpusDir, "x580.126.08", "kernel", "nvidia", "nv-kernel.o_binary"), "a74be3ca8f251cb1b209297bdcac3fcb9ec6522b604b2923683f3d99976fb898"},
+		{"580.159.01", 580, false, filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-580.159.01-vgpu-kvm", "kernel", "nvidia", "nv-kernel.o_binary"), "4e3abe645b6873ed478adea6a06c6955352ff06186849edeea536c9630596449"},
+		{"580.159.03", 580, false, filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-580.159.03-grid", "kernel", "nvidia", "nv-kernel.o_binary"), "5222cab5724ee4c1eaf3595f8cda6156af7f48fcc7c9bde0f5e0de047869fbcd"},
+		{"580.178.04", 580, true, filepath.Join(corpusDir, "nv-kernel.o_binary.580.178.04"), "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"},
+		{"580.178.05", 580, true, filepath.Join(corpusDir, "x580.178.05", "kernel", "nvidia", "nv-kernel.o_binary"), "586900dbeddae9a5063e52dd7c9a6f0ef6afb3760e93806d64824f50b1a0fd88"},
+		{"580.196.09", 580, true, filepath.Join(corpusDir, "x580.196.09", "kernel", "nvidia", "nv-kernel.o_binary"), "33daa92badb21badf97a2377cea509be1fcbf2184fdc9eced65ab384473fbf81"},
+		{"620.70.04", 620, true, filepath.Join(corpusDir, "x620", "kernel", "nvidia", "nv-kernel.o_binary"), "39aa9c0bebc328fe15390b993d632b217c11130eff987fece755796a3792da1b"},
+		{"620.70.06", 620, true, filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-620.70.06-grid", "kernel", "nvidia", "nv-kernel.o_binary"), "e70a8b30dde8f47a274883efd6a9f28f8cb5e12711b38a047daccc40c8863157"},
+		{"620.73.04", 620, true, filepath.Join(corpusDir, "trees", "NVIDIA-Linux-x86_64-620.73.04-grid", "kernel", "nvidia", "nv-kernel.o_binary"), "3b16c18819b76a1e0a3bf9ee70b3f5d40e0a65f399ae623f236aa2757ce347b5"},
 	}
 
 	shaHex := func(b []byte) string {
@@ -1619,7 +1624,7 @@ func TestV060RealBinaries12CorpusOfflineProof(t *testing.T) {
 				if m8bSite.TextOffset != 0x6a17f7 || hex.EncodeToString(m8bSite.NewBytes) != wantM8b || m8bSite.RelaOffset == 0 {
 					t.Fatalf("620.70.04 M8b mismatch: text=0x%x rela=0x%x new=%x want=%s", m8bSite.TextOffset, m8bSite.RelaOffset, m8bSite.NewBytes, wantM8b)
 				}
-				const wantM9Tail = "b81f000000ebb8488b7518488bb660010000488b86f0000000488b88e0010000e3b38b511c488bb6e8000000488bb630230000488d4d20e88302000085c07595488b45204889034805600100006a085980b83801000000750a480590010000e2efeb044889430831c0e951ffffff90"
+				const wantM9Tail = "b81f000000ebb8488b7518488bb660010000488b86f0000000488b88e0010000e3b38b511c488bbee8000000488bb730230000488d4d20e88302000085c07595488b45204889034805600100006a085980b83801000000750a480590010000e2efeb044889430831c0e951ffffff90"
 				if m9Site == nil || m9Site.TextOffset != 0x68d341 || hex.EncodeToString(m9Site.NewBytes) != wantM9Tail || len(m9Site.RelaOffsets) != 4 || len(m9Site.extraSites) != 3 {
 					t.Fatalf("620.70.04 M9 tail mismatch: site=%+v", m9Site)
 				}
@@ -1695,8 +1700,66 @@ func TestV060RealBinaries12CorpusOfflineProof(t *testing.T) {
 					t.Fatalf("580.159.01 D6 mismatch: site=%+v err=%v", d6Site, err)
 				}
 			}
-			t.Logf("PASS %s: %d disjoint sites (MIG=%dB, 0 reloc/byte overlaps) | D2b=%s | D4=fn=%s text=0x%x file=0x%x %x->%x + nocaps4=fn=%s text=0x%x file=0x%x %x->%x | M5v2=%s | M6=%s | %s",
-				c.version, len(res.Sites), migBytes, d2bMsg, d4Site.Function, d4Site.TextOffset, d4Site.FileOffset, d4Site.OldBytes, d4Site.NewBytes, d4Site.extraSites[0].Function, d4Site.extraSites[0].TextOffset, d4Site.extraSites[0].FileOffset, d4Site.extraSites[0].OldBytes, d4Site.extraSites[0].NewBytes, m5v2Msg, m6Msg, m789Msg)
+
+			// 6. Consumer-PF Pack (CF-01..CF-10, CF-29): verify 1/1 unique, CompareText clean,
+			//    0 remaining active reloc overlaps, idempotent re-inspect, and BOTH orderings
+			//    of CF-01 (swrl-overrun-guard) + CF-03 (swrl-pf-maxcount).
+			cpfRows := DeduplicateRows(rows, ConsumerPFBaselineRows(), ConsumerPFDisplayRows())
+			cpfRes, err := PatchObjectRows(raw, plan, cpfRows)
+			if err != nil {
+				t.Fatalf("%s PatchObjectRows(full + consumer-pf): %v", c.version, err)
+			}
+			if err := CompareText(raw, cpfRes.Data, cpfRes.Sites); err != nil {
+				t.Fatalf("%s CompareText(full + consumer-pf): %v", c.version, err)
+			}
+			cpfPatchedObj, err := openTextObj(cpfRes.Data, true)
+			if err != nil {
+				t.Fatalf("%s openTextObj(consumer-pf patched): %v", c.version, err)
+			}
+			for _, s := range cpfRes.Sites {
+				if !s.hasRelas() {
+					continue
+				}
+				if err := checkNoRelocOverlap(cpfPatchedObj, s.TextOffset, s.Width, s.Name); err != nil {
+					t.Fatalf("%s consumer-pf patched reloc overlap for %s: %v", c.version, s.Name, err)
+				}
+			}
+			for _, r := range DeduplicateRows(ConsumerPFBaselineRows(), ConsumerPFDisplayRows()) {
+				if r == "p2p-vgx-bar1" && c.major < 620 && hasR580StaticBar1WithoutVGX(obj) {
+					continue
+				}
+				s0, err := locateObjectRow(obj, r)
+				if err != nil || s0.Patched {
+					t.Fatalf("%s stock locate(%s): site=%+v err=%v", c.version, r, s0, err)
+				}
+				s1, err := locateObjectRow(cpfPatchedObj, r)
+				if err != nil || !s1.Patched {
+					t.Fatalf("%s patched locate(%s): site=%+v err=%v", c.version, r, s1, err)
+				}
+			}
+			// Verify BOTH sequential orderings of CF-01 <-> CF-03.
+			for _, pair := range [][2]string{
+				{"swrl-overrun-guard", "swrl-pf-maxcount"},
+				{"swrl-pf-maxcount", "swrl-overrun-guard"},
+			} {
+				step1, err := PatchObjectRows(raw, plan, []string{pair[0]})
+				if err != nil {
+					t.Fatalf("%s ordering %v step1: %v", c.version, pair, err)
+				}
+				step2, err := PatchObjectRows(step1.Data, plan, []string{pair[1]})
+				if err != nil {
+					t.Fatalf("%s ordering %v step2: %v", c.version, pair, err)
+				}
+				for _, r := range pair {
+					sp, err := InspectRow(step2.Data, r)
+					if err != nil || !sp.Patched {
+						t.Fatalf("%s ordering %v re-inspect %s: site=%+v err=%v", c.version, pair, r, sp, err)
+					}
+				}
+			}
+
+			t.Logf("PASS %s: %d disjoint sites (+consumer-pf=%d sites, MIG=%dB, 0 reloc/byte overlaps) | D2b=%s | D4=fn=%s text=0x%x file=0x%x %x->%x + nocaps4=fn=%s text=0x%x file=0x%x %x->%x | M5v2=%s | M6=%s | %s",
+				c.version, len(res.Sites), len(cpfRes.Sites), migBytes, d2bMsg, d4Site.Function, d4Site.TextOffset, d4Site.FileOffset, d4Site.OldBytes, d4Site.NewBytes, d4Site.extraSites[0].Function, d4Site.extraSites[0].TextOffset, d4Site.extraSites[0].FileOffset, d4Site.extraSites[0].OldBytes, d4Site.extraSites[0].NewBytes, m5v2Msg, m6Msg, m789Msg)
 		})
 	}
 }

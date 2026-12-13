@@ -5,11 +5,13 @@ KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 
 # Detect kernel toolchain from .config, auto.conf, or autoconf.h.
-# Clang + LLD uses LLVM=1; Clang with GNU ld uses CC=clang only.
+# Clang + LLD uses LLVM=1 CC=clang LD=ld.lld (plus OBJDUMP=llvm-objdump when
+# available); Clang with GNU ld uses CC=clang only.
 KCFG := $(firstword $(wildcard $(KDIR)/.config $(KDIR)/include/config/auto.conf $(KDIR)/include/generated/autoconf.h))
 IS_CLANG := $(if $(KCFG),$(shell grep -Eq '^(CONFIG_CC_IS_CLANG=y|#define[[:space:]]+CONFIG_CC_IS_CLANG[[:space:]]+1)$$' "$(KCFG)" 2>/dev/null && echo y))
 IS_LLD := $(if $(KCFG),$(shell grep -Eq '^(CONFIG_LD_IS_LLD=y|#define[[:space:]]+CONFIG_LD_IS_LLD[[:space:]]+1)$$' "$(KCFG)" 2>/dev/null && echo y))
-LLVM_ARG := $(if $(IS_CLANG),$(if $(IS_LLD),LLVM=1,CC=clang))
+HAS_LLVM_OBJDUMP := $(if $(IS_LLD),$(shell command -v llvm-objdump >/dev/null 2>&1 && echo y))
+LLVM_ARG := $(if $(IS_CLANG),$(if $(IS_LLD),LLVM=1 CC=clang LD=ld.lld$(if $(HAS_LLVM_OBJDUMP), OBJDUMP=llvm-objdump),CC=clang))
 
 .PHONY: all modules clean
 all: modules

@@ -135,7 +135,7 @@ func upsertHostModuleRecord(recs []HostModuleRecord, rec HostModuleRecord) []Hos
 // in host-modules-manifest. Pre-existing/stock modules that were already on
 // disk before geforce-sriov ever tracked them are NEVER recorded, so they are
 // never deleted on option transitions or uninstall.
-func recordInstalledHostModule(h sys.Host, kernel, mod, installedFullPath string, payload []byte, preExisting bool) error {
+func recordInstalledHostModule(h sys.Host, kernel, mod, installedFullPath string, raw []byte, preExisting bool) error {
 	if !isHostOnlyModule(mod) || kernel == "" || installedFullPath == "" {
 		return nil
 	}
@@ -147,7 +147,7 @@ func recordInstalledHostModule(h sys.Host, kernel, mod, installedFullPath string
 	recs = upsertHostModuleRecord(recs, HostModuleRecord{
 		Kernel: kernel,
 		Module: mod,
-		SHA256: sha256Hex(payload),
+		SHA256: sha256Hex(raw),
 		Path:   logicalHostPath(h, installedFullPath),
 	})
 	return saveHostModulesManifest(h, recs)
@@ -170,6 +170,12 @@ func PruneHostModules(ctx context.Context, h sys.Host, targetKernel string, cfg 
 
 	for _, r := range recs {
 		if r.Kernel != targetKernel || !isHostOnlyModule(r.Module) || wantHostOnlyModule(r.Module, cfg) {
+			remaining = append(remaining, r)
+			continue
+		}
+		// Keep prebuilt nvidia-uvm.ko on headerless Unraid hosts so enabling
+		// host_cuda later works without requiring kernel headers or a Docker rebuild.
+		if r.Module == "nvidia-uvm" && (sys.IsUnraid(h) || strings.HasSuffix(targetKernel, "-Unraid")) {
 			remaining = append(remaining, r)
 			continue
 		}

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -157,8 +158,9 @@ func TestGrCapsOriginMaskedR620AndRefusals(t *testing.T) {
 }
 
 func TestGrCapsRealBinariesOfflineProof(t *testing.T) {
-	if os.Getenv("GEFORCE_SRIOV_REAL_BIN_TEST") != "1" {
-		t.Skip("set GEFORCE_SRIOV_REAL_BIN_TEST=1 to run real R580+R620 libnvidia-vgpu.so offline proof")
+	corpusDir := strings.TrimSpace(os.Getenv("GEFORCE_SRIOV_TEST_CORPUS_DIR"))
+	if corpusDir == "" {
+		t.Skip("set GEFORCE_SRIOV_TEST_CORPUS_DIR to run real R580+R620 libnvidia-vgpu.so offline proof")
 	}
 
 	type pluginEntry struct {
@@ -173,33 +175,33 @@ func TestGrCapsRealBinariesOfflineProof(t *testing.T) {
 	corpus := []pluginEntry{
 		{
 			version:     "580.65.05",
-			path:        "/home/nathan/scratch-620pat/x580.65.05/libnvidia-vgpu.so.580.65.05",
+			path:        filepath.Join(corpusDir, "x580.65.05", "libnvidia-vgpu.so.580.65.05"),
 			stockSHA256: "6d417c3913f3376c52ba169bbb8b4ea77e17169f854b4f5259dd259a1885efbd",
 			wantWidth:   7,
 		},
 		{
 			version:     "580.82.02",
-			path:        "/home/nathan/scratch-620pat/x580.82.02/libnvidia-vgpu.so.580.82.02",
+			path:        filepath.Join(corpusDir, "x580.82.02", "libnvidia-vgpu.so.580.82.02"),
 			stockSHA256: "396f63cf9ab3e8886fb6025229d0cff55432963ba79f7a39d1dc06ce69cd7983",
 			wantWidth:   7,
 		},
 		{
 			version:     "580.105.06",
-			path:        "/home/nathan/scratch-620pat/x580.105.06/libnvidia-vgpu.so.580.105.06",
+			path:        filepath.Join(corpusDir, "x580.105.06", "libnvidia-vgpu.so.580.105.06"),
 			stockSHA256: "6d8af79bf6314ac265fe45463e2b57c08aeca6b4aafcf79b430ec571f01c7755",
 			wantWidth:   5,
 			wantSiteOff: 0xa1374,
 		},
 		{
 			version:     "580.126.08",
-			path:        "/home/nathan/scratch-620pat/x580.126.08/libnvidia-vgpu.so.580.126.08",
+			path:        filepath.Join(corpusDir, "x580.126.08", "libnvidia-vgpu.so.580.126.08"),
 			stockSHA256: "0f0d4d4a88069c7ada68863bb1d7cb3969a8c9dd64e3d1e571e0497453fcc389",
 			wantWidth:   5,
 			wantSiteOff: 0xa1354,
 		},
 		{
 			version:      "580.159.01",
-			path:         "/home/nathan/scratch-620pat/x580.159.01/libnvidia-vgpu.so.580.159.01",
+			path:         filepath.Join(corpusDir, "x580.159.01", "libnvidia-vgpu.so.580.159.01"),
 			stockSHA256:  "7e52b76dc7ca8490e7ffbc1fd724f5db07f3791a3a2ec07f2d595bf05abdcaa7",
 			wantWidth:    5,
 			wantSiteOff:  0xa1624,
@@ -207,21 +209,21 @@ func TestGrCapsRealBinariesOfflineProof(t *testing.T) {
 		},
 		{
 			version:     "580.178.05",
-			path:        "/home/nathan/scratch-620pat/x580.178.05/libnvidia-vgpu.so.580.178.05",
+			path:        filepath.Join(corpusDir, "x580.178.05", "libnvidia-vgpu.so.580.178.05"),
 			stockSHA256: "1487ef814644e60b4d4e83246eb6663ad962607eeff8cdbc0483666b4f4fc810",
 			wantWidth:   5,
 			wantSiteOff: 0xa1624,
 		},
 		{
 			version:     "580.196.09",
-			path:        "/home/nathan/scratch-620pat/x580.196.09/libnvidia-vgpu.so.580.196.09",
+			path:        filepath.Join(corpusDir, "x580.196.09", "libnvidia-vgpu.so.580.196.09"),
 			stockSHA256: "a01289abfe448e590b5029a0a0d76ca5deb850ea1413a61faa774f855ac4a73d",
 			wantWidth:   5,
 			wantSiteOff: 0xa2534,
 		},
 		{
 			version:      "620.70.04",
-			path:         "/home/nathan/scratch-620pat/x620/libnvidia-vgpu.so.620.70.04",
+			path:         filepath.Join(corpusDir, "x620", "libnvidia-vgpu.so.620.70.04"),
 			stockSHA256:  "5736ecd4303c63810fd0ebb562a7600d94d2c64a4e851fcf5ad947db58f45e2d",
 			wantWidth:    5,
 			wantSiteOff:  0xa8d44,

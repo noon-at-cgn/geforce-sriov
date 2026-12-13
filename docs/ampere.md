@@ -14,17 +14,17 @@ Details, vGPU profiles, and screenshots for NVIDIA Ampere GPUs (GeForce RTX 30 s
 | Item | Value |
 |---|---|
 | **Presented as** | RTX A6000 (`10de:2230`) |
-| **PCI ID range** | `10de:2200` to `10de:25ff` ([Supported cards](devices.md)) |
+| **PCI ID range** | `10de:2200..22ff`, `10de:2400..25ff` (excludes Hopper `2300..23ff`; [Supported cards](devices.md)) |
 | **VFs per card** | Up to 16 native VFs with ARI active (up to 32 with `geforce_sriov.ko`), bounded by VRAM and BAR space. Falls back to 1 to 4 VFs in legacy non-ARI mode (`--ari off` or without booter firmware) |
-| **PCI capabilities** | SR-IOV (`0xBCC`), ARI (`0xC14`), and VF BAR1 sizing are unlocked via local booter firmware in `/lib/firmware/geforce-sriov/booter/` (default `--ari on`). MSI-X (`0xC8`, hide bit `0x41C` bit 29) is relinked before rescan. Ampere hosts requesting 16 or fewer VFs with ARI active need no `geforce_sriov.ko` helper module |
+| **PCI capabilities** | SR-IOV (`0xBCC`), ARI (`0xC14`), and VF BAR1 sizing are enabled via local booter firmware in `/lib/firmware/geforce-sriov/booter/` (default `--ari on`). MSI-X (`0xC8`, hide bit `0x41C` bit 29) is relinked before rescan. Ampere hosts requesting 16 or fewer VFs with ARI active need no `geforce_sriov.ko` helper module |
 | **VF Resizable BAR** | `64 MiB` to `32 GiB` per VF (`--vf-bar1 auto` default) |
-| **Tensor FP32 unlock** | Default ON (`--tensor-fp32 on`, `tensor_fp32=on`): pre-driver 2x FP32-accumulate Tensor Core rate via `0x0082381c`/`0x00823820`, surviving PF FLR across host and all vGPU VMs with zero RM edits |
+| **Tensor FP32 rate** | Default ON (`--tensor-fp32 on`, `tensor_fp32=on`): pre-driver 2x FP32-accumulate Tensor Core rate via `0x0082381c`/`0x00823820`, surviving PF FLR across host and all vGPU VMs with zero RM edits |
 | **Host driver** | Any R580 (`580.x`) or R620 (`620.x`) proprietary vGPU host driver in CPU-RM mode (`NVreg_EnableGpuFirmware=0`) |
-| **Guest setting** | Ampere-only guests skip unnecessary offload overrides and binary patches (guest tools keep proprietary DKMS, `pahole.sh`, and Windows hygiene) |
+| **Guest setting** | Ampere-only guests skip unnecessary offload overrides and binary patches (Linux guest tools still write `options nvidia-drm modeset=1` and keep proprietary DKMS and `pahole.sh` fixes; Windows keeps Fast Startup and update-block hygiene) |
 
 ```mermaid
 flowchart LR
-    C["Ampere GPU"] -->|"ARI booter unlock<br/>(or legacy PCI helper)"| SR["Standard SR-IOV + ARI + MSI-X"]
+    C["Ampere GPU"] -->|"ARI booter init<br/>(or legacy PCI helper)"| SR["Standard SR-IOV + ARI + MSI-X"]
     SR -->|"libgeforce_sriov.so"| ID["RTX A6000 (10de:2230)"]
     ID --> VF["Up to 16 native VFs<br/>(32 with helper; 4 legacy)"] --> VM["Linux / Windows VMs"]
 ```
@@ -49,9 +49,9 @@ Set a custom profile with `sudo geforce-sriov setup --type <BDF>=<ID>` (or `--vf
 
 ## Host and guest notes
 
-- **ARI >4 VFs without a helper module:** With `--ari on` (default), `/lib/firmware/geforce-sriov/booter/` is populated when official MIT/GPL `open-gpu-kernel-modules` source is provided via `--nvkms-source` or staged locally, verified against pinned SHA-256 digests, and never bundled in the repository. Once unlocked, Ampere exposes 16 native VFs in standard PCI config space and needs no `geforce_sriov.ko` helper module when requesting 16 or fewer VFs (up to 32 VFs with `geforce_sriov.ko`). If booter firmware is absent or `--ari off` is set, Ampere falls back cleanly to legacy 4-VF mode.
+- **ARI >4 VFs without a helper module:** With `--ari on` (default), `/lib/firmware/geforce-sriov/booter/` is populated from `--booter-source`, `--nvkms-source`, a local copy in `/var/lib/geforce-sriov/inputs/`, or the pinned `610.43.03` MIT/GPL `open-gpu-kernel-modules` source downloaded over HTTPS when `--download on` is active, verified against pinned SHA-256 digests, and never bundled in the repository. Once initialized, Ampere exposes 16 native VFs in standard PCI config space and needs no `geforce_sriov.ko` helper module when requesting 16 or fewer VFs (up to 32 VFs with `geforce_sriov.ko`). If booter firmware is absent or `--ari off` is set, Ampere falls back cleanly to legacy 4-VF mode.
 - **VF Resizable BAR, two-tier PF BAR1 resize, and live migration:** VF ReBAR (`--vf-bar1 auto`, up to 32 GiB per VF) and live migration (`--live-migration on`, native VAB pre-copy) both default on. For host PF BAR1, `activate` runs a runtime-derived two-tier resize before `nvidia.ko` binds: a strict no-op when PF BAR1 already covers live VRAM, Tier 1 native `resource1_resize` for ReBAR-capable cards left at 256 MiB, and Tier 2 `S1`-`S6`-gated `0x610` override for early 256 MiB vBIOS or VRAM-modded Ampere cards (such as 20 GB RTX 3080) after verifying multi-hop 64-bit prefetchable bridge-window headroom.
-- **2x FP32-accumulate Tensor Core unlock:** Enabled by default (`--tensor-fp32 on`, `tensor_fp32=on`). When the 4-slot booter PLM unlock opens `0x00823804`, `activate` writes SM Speed-Select registers `0x0082381c` and `0x00823820` before `nvidia.ko` loads; the setting survives PF FLR and applies to both the host and all vGPU VMs with zero RM edits. Opt out with `--tensor-fp32 off`.
+- **Full-rate 2x FP32-accumulate Tensor Cores:** Enabled by default (`--tensor-fp32 on`, `tensor_fp32=on`). When the 4-slot booter PLM permission update opens `0x00823804`, `activate` writes SM Speed-Select registers `0x0082381c` and `0x00823820` before `nvidia.ko` loads; the setting survives PF FLR and applies to both the host and all vGPU VMs with zero RM edits. Opt out with `--tensor-fp32 off`.
 - **Compute partitioning (no MIG):** Ampere is a single-GR architecture and does not use `--mig`. Use CUDA MPS or CUDA Green Contexts for bare-metal compute partitioning.
 - **Mixed hosts:** Ampere shares one patched `nvidia.ko` with Ada and Blackwell cards. Use per-GPU flags (`--type <BDF>=<ID>`, `--vfs <BDF>=N`) when mixing generations.
 - **Host display:** Turning `--host-display=console` or `desktop` on adds the `display-idx39` host patch automatically across all boot GPU generations. Cold power cycle after toggling console output.

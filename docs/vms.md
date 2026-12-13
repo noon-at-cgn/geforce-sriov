@@ -39,7 +39,7 @@ flowchart LR
 
 - `vm attach`: `--vf ADDR`, `--gpu ADDR`, `--type ID`, `--localtime` (Windows clock on Proxmox VE or libvirt), `--iso PATH`, `--no-guest-tools`, `--print`.
 - `vm detach`: `--vf ADDR`, `--all`, `--gpu ADDR`, `--eject-iso`.
-- `vm iso`: `--eject`, `--update`, `--iso PATH`, `--storage NAME`, `--build`, `--linux-driver FILE`, `--windows-driver FILE`, `--print`.
+- `vm iso`: `--eject`, `--iso PATH`, `--storage NAME`, `--build`, `--linux-driver FILE`, `--windows-driver FILE`, `--print`.
 
 ## Proxmox VE, libvirt, and QEMU
 
@@ -57,11 +57,11 @@ hostpci0: 0000:01:00.4,mdev=nvidia-1521,pcie=1
 - **Never** add a Proxmox `hostpci` VF without `mdev=`. Doing so binds the VF to `vfio-pci` and can require a cold power cycle to recover.
 - **Windows clock:** Keep Proxmox's default localtime setting for Windows VMs and match the guest time zone to the host's to avoid NVIDIA clock-windback license errors.
 - **Proxmox's built-in `pve-nvidia-sriov@` unit:** Leave it disabled so `geforce-sriov` controls VF creation order (`status` warns if it is enabled).
-- **Persisting `vgpu_params` on Proxmox VE:** Proxmox clears a VF's vGPU type when a VM stops. On GPUs with configured `vgpu_params` (`frame_rate_cap.<BDF>=off` or `vf_bar1` override), `geforce-sriov-retype.path` watches `/run/qemu-server` and restores the VF type along with `frame_rate_limiter=0` and `override_bar1_size=1` after VM shutdown so the next start inherits them.
+- **Persisting `vgpu_params` on Proxmox VE:** Proxmox clears a VF's vGPU type when a VM stops. Per-PF `vgpu_params` (`override_bar1_size=1`, `frame_rate_limiter=0`, `linux_interrupt_optimization=1`, and `enable_p2p_on_fractional_profile=1` when multi-GPU P2P is active on non-MIG profiles) are applied automatically at VF creation by `nvidia-vgpu-vfio.ko` through its `default_vgpu_params` module parameter (written to `/etc/modprobe.d/geforce-sriov-nvidia.conf` and synced live by `activate` to `/sys/module/nvidia_vgpu_vfio/parameters/default_vgpu_params`), so default `type=auto` hosts do not need `geforce-sriov-retype.path`. Note that NVIDIA's frame-rate limiter (`frame_rate_limiter`) caps all Direct3D, Vulkan, OpenGL, and desktop compositor rendering (60 FPS on Q/A profiles, 45 FPS on B profiles); `geforce-sriov 0.6.4+` defaults `frame_rate_cap=off` (`frame_rate_limiter=0`) under `best-effort` (pass `--fps-cap default` to restore the stock cap). When explicit VF types (`type=<id>` or `vf_types.<BDF>=...`) are configured, `setup` also installs `geforce-sriov-retype.path` to watch `/run/qemu-server` and restore explicit sysfs VF types (and `vgpu_params` on stock unpatched `nvidia-vgpu-vfio.ko`) after VM shutdown.
 
 ### libvirt
 
-`vm attach` writes the VF's `current_vgpu_type` in sysfs, records the VF-to-type mapping in domain `<metadata>` (`<geforce-sriov:vgpu>`), adds an unmanaged PCI hostdev via `virsh define`, and automatically attaches the guest-tools ISO on a Q35 SATA CD-ROM device (with `0644` permissions and SELinux `virt_content_t` context when SELinux is active):
+`vm attach` writes the VF's `current_vgpu_type` in sysfs, records the VF-to-type mapping in domain `<metadata>` (`<geforce-sriov:vgpu>`), adds an unmanaged PCI hostdev via `virsh attach-device --config` (using `virsh define` only when converting an existing `managed='yes'` hostdev or updating `--localtime`), and automatically attaches the guest-tools ISO on a Q35 SATA CD-ROM device (with `0644` permissions and SELinux `virt_content_t` context when SELinux is active):
 
 ```xml
 <hostdev mode='subsystem' type='pci' managed='no'>
@@ -71,16 +71,17 @@ hostpci0: 0000:01:00.4,mdev=nvidia-1521,pcie=1
 
 - Always use `managed='no'` (`managed='yes'` detaches the VF from `nvidia` and breaks vGPU).
 - For Windows guests, keep `<clock offset='localtime'/>` (or pass `--localtime` to `vm attach`).
-- **Persisted types and managed QEMU hook:** `setup` installs a managed libvirt QEMU `prepare` hook (`/etc/libvirt/hooks/qemu` or `/etc/libvirt/hooks/qemu.d/geforce-sriov`) that runs `geforce-sriov vm prepare-libvirt <DOMAIN>` before QEMU starts so persisted `<geforce-sriov:vgpu>` types and `vgpu_params` are applied cleanly on every start. Existing custom user hooks are never overwritten; `setup` prints the one-line call to add manually.
-- **Boot and shutdown persistence:** At host boot, `geforce-sriov-activate` restores sysfs types from domain `<geforce-sriov:vgpu>` metadata, and `geforce-sriov-retype.path` watches `/run/libvirt/qemu` (alongside `/run/qemu-server`) to restore `vgpu_params` after VM shutdown.
-- **ISO and validation parity:** `vm detach --eject-iso` removes the guest-tools media alongside `<geforce-sriov:vgpu>` entries, `vm iso --update` replaces media on an existing CD-ROM device in place, and `vm check` recognizes `<os firmware='efi'>`, `<hostdev type='mdev'>`, and `<sysinfo type='fwcfg'>` while warning on QXL video, missing Hyper-V enlightenments, or unbound VFs.
+- **Persisted types and managed QEMU hook:** `setup` installs a managed libvirt QEMU `prepare` hook (`/etc/libvirt/hooks/qemu` or `/etc/libvirt/hooks/qemu.d/geforce-sriov`) that runs `geforce-sriov vm prepare-libvirt <DOMAIN>` before QEMU starts so persisted `<geforce-sriov:vgpu>` types and `vgpu_params` are applied cleanly on every start. When SELinux is active, `setup` registers persistent `semanage fcontext` rules (`bin_t` for the hook and `virt_content_t` for `guest-tools.iso`) and runs `restorecon -F` (falling back to `chcon` when `semanage` is absent) so confined `virtqemud_t` executes the hook cleanly under SELinux Enforcing across policy updates. Existing custom user hooks are never overwritten; `setup` prints the one-line call to add manually.
+- **Boot and shutdown persistence:** At host boot, `geforce-sriov-activate` restores sysfs types from domain `<geforce-sriov:vgpu>` metadata and syncs `default_vgpu_params` on `nvidia_vgpu_vfio` so configured `vgpu_params` are applied automatically at every VF creation. When explicit VF types (`type=<id>` or `vf_types.<BDF>=...`) are configured, `setup` also installs `geforce-sriov-retype.path` to watch `/run/libvirt/qemu` (alongside `/run/qemu-server`) and restore explicit sysfs VF types after VM shutdown.
+- **ISO and validation parity:** `vm detach --eject-iso` removes the guest-tools media alongside `<geforce-sriov:vgpu>` entries, re-running `vm iso <VM>` replaces media on an existing CD-ROM device in place, and `vm check` recognizes `<os firmware='efi'>`, `<hostdev type='mdev'>`, and `<sysinfo type='fwcfg'>` while warning on QXL video, missing Hyper-V enlightenments, or unbound VFs.
+- **Unraid OS:** Unraid manages VMs with libvirt and stores guest ISOs in `MEDIADIR` from `/boot/config/domain.cfg` (default `/mnt/user/isos`). See [Unraid OS](unraid.md#attach-unraid-vms) for emhttp hook setup and flash persistence.
 
 ### Plain QEMU
 
 Run `geforce-sriov vm attach --print` to get the exact sysfs command and QEMU arguments:
 
 1. Write the vGPU type ID to `/sys/bus/pci/devices/<VF>/nvidia/current_vgpu_type` before launching QEMU.
-2. Place each VF behind its own `pcie-root-port` on `pcie.0` (the printed snippet assigns deterministic `addr=0x10.0xN` slots so multiple VFs never collide with VGA or each other).
+2. Place each VF behind its own `pcie-root-port` on `pcie.0` (the printed snippet assigns deterministic `slot=0x10`, `slot=0x11`, ... hotplug slots so multiple VFs never collide with VGA or each other).
 3. Use `-rtc base=localtime` for Windows guests.
 
 ## Multi-vGPU and choosing types
@@ -98,7 +99,7 @@ Zero-patch VF Resizable BAR (`--vf-bar1 auto`, enabled by default) expands each 
 
 - **Blackwell:** `64 MiB` to `16 GiB` per VF via standard PCIe extended capability `0x0024`.
 - **Ada and Ampere:** `64 MiB` to `32 GiB` per VF via BAR0 VF BAR1 sizing (with ARI enabled).
-- **Persistence:** `activate` writes `override_bar1_size=1` to each VF's `nvidia/vgpu_params` sysfs file, and `geforce-sriov-retype.path` re-applies it across Proxmox VE and libvirt VM stop/start cycles.
+- **Persistence:** `nvidia-vgpu-vfio.ko` applies `override_bar1_size=1` automatically at VF creation through its `default_vgpu_params` module parameter (written to `/etc/modprobe.d/geforce-sriov-nvidia.conf` and synced live by `activate` to `/sys/module/nvidia_vgpu_vfio/parameters/default_vgpu_params`), so VF BAR1 overrides persist across Proxmox VE and libvirt VM stop/start cycles without needing `geforce-sriov-retype.path` on default `type=auto` hosts. When explicit VF types (`type=<id>` or `vf_types.<BDF>=...`) are configured, `geforce-sriov-retype.path` also restores explicit sysfs VF types after VM shutdown.
 
 ```sh
 # Override VF BAR1 size globally or for one GPU (power-of-two 64m..32g)
@@ -141,9 +142,9 @@ What `install.sh` handles:
 
 - **Driver install:** Installs missing prerequisites (`gcc`, `make`, kernel headers, `dkms`, `python3`, 32-bit `glibc`) via `apt`/`dnf`/`zypper`/`pacman`, stops any running display manager, and runs NVIDIA's `.run` installer with `--kernel-module-type=proprietary --dkms`. (NVIDIA's open guest kernel module fails on CPU-RM hosts with `RmInitAdapter failed! (0x22:0x65:776)`.)
 - **Generation-aware scoping:** Detects attached NVIDIA PCI devices automatically:
-  - **Ampere-only guests:** Skips unnecessary offload modprobe overrides and binary patches while keeping proprietary DKMS and `pahole.sh` fixes.
-  - **Ada-only guests:** Writes `RMSetVgpuGspPluginOffloadMode=0` and omits the Blackwell-only `Rm4598628` dword.
-  - **Blackwell, mixed-generation, or pre-attach template VMs** (or when `--force-patch` is passed): Writes `/etc/modprobe.d/nvidia-vgpu-guest.conf` with both `RMSetVgpuGspPluginOffloadMode=0` and `Rm4598628=0xbf5ae9c6`, then rebuilds the initramfs.
+  - **Ampere-only guests:** Skips unnecessary offload modprobe overrides and binary patches while writing `options nvidia-drm modeset=1` to `/etc/modprobe.d/nvidia-vgpu-guest.conf` (for DRM KMS / Wayland) and keeping proprietary DKMS and `pahole.sh` fixes.
+  - **Ada-only guests:** Writes `RMSetVgpuGspPluginOffloadMode=0` alongside `options nvidia-drm modeset=1` and omits the Blackwell-only `Rm4598628` dword.
+  - **Blackwell, mixed-generation, or pre-attach template VMs** (or when `--force-patch` is passed): Writes `/etc/modprobe.d/nvidia-vgpu-guest.conf` with `RMSetVgpuGspPluginOffloadMode=0`, `Rm4598628=0xbf5ae9c6`, and `options nvidia-drm modeset=1`, then rebuilds the initramfs.
 - **User-space patches:** On Ada, Blackwell, mixed, or `--force-patch` guests, patches `nvidia-gridd`, `libcuda.so.*`, `libnvidia-opencl.so.*`, and `nvidia_drv.so` (64-bit and 32-bit if present), saving originals under `/var/lib/geforce-sriov/driver-file/`.
 - **`pahole.sh` BTF fix:** Sets the execute bit on `/usr/src/nvidia-<ver>/pahole.sh` so DKMS succeeds on guest kernels 6.12+ (Debian 13 / backports).
 
@@ -153,7 +154,7 @@ What `install.sh` handles:
 - **Guest kernel limit:** NVIDIA guest drivers `580.159.03` and `620.73.04` build up to Linux 7.0 (7.1 removed `linux/of_gpio.h`). Use an LTS kernel on rolling distros if on 7.1+.
 - **X11 vs Wayland:**
   - **R620 (`620.x`) Linux vGPU guests:** GPU-accelerated Wayland compositors (DRM/GBM with atomic modesetting and explicit sync) work out of the box because `nvidia-drm` enables `modeset=1` by default and exposes `/dev/dri/card0` virtual display outputs. Requirements: a standard Linux kernel built with `CONFIG_DRM` enabled (minimal cloud kernels such as Debian `linux-image-cloud-amd64` omit `CONFIG_DRM` and must be replaced with a standard kernel such as `linux-image-amd64`), `vga: none` on the VM so the vGPU display is primary, and a `>= 2 GiB` vGPU profile.
-  - **R580 (`580.x`) Linux vGPU guests:** R580 vGPU guest drivers do not expose a DRM scanout device, so Wayland clients fall back to software rendering; X11 is required for GPU acceleration on `580.x` guests.
+  - **R580 (`580.x`) Linux vGPU guests:** `install.sh` enables `options nvidia-drm modeset=1` for DRM KMS on all generations, while stock R580 vGPU guest drivers still provide the best desktop acceleration under X11 (upgrade to R620 `620.x` for full out-of-the-box hardware Wayland DRM/GBM scanout).
 - **32-bit CUDA/OpenCL on Blackwell:** NVIDIA's 32-bit CUDA/OpenCL libraries report no GPU on Blackwell guests; use 64-bit apps there.
 - **Uninstall:** `sudo sh /mnt/linux/uninstall.sh` (add `--yes --keep-driver` to undo patches while keeping NVIDIA's driver).
 
@@ -167,7 +168,7 @@ What `install.cmd` handles:
 - **Generation-aware scoping:** On **Ampere-only guests**, skips unnecessary offload registry overrides and binary patches while keeping Fast Startup and Windows Update driver-block hygiene (pass `/forcepatch` when building a pre-attach template image).
 - **Registry settings:** On Ada, Blackwell, mixed, or `/forcepatch` guests, sets `RMSetVgpuGspPluginOffloadMode=0` under `HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm` and every known NVIDIA display class key, then restarts the adapter (`Rm4598628` is Linux-only).
 - **User-space patches:** Patches `nvxdapix.dll` on R580 Ada/Blackwell drivers. On R620 (62x.xx) drivers and Ampere-only guests, zero file edits are needed.
-- **Blackwell 21.x HAGS:** Enables hardware-accelerated GPU scheduling (`HwSchMode=2`) alongside `RmDisableVgpuHwsBypass=1` across all R620 Blackwell Windows guests (both standard time-sliced and MIG-backed profiles), enabling DLSS Frame Generation when paired with host `gs_gb20x_gfxp_wfi=1` (see below).
+- **Blackwell 21.x HAGS:** Enables hardware-accelerated GPU scheduling (`HwSchMode=2`) on R620 Blackwell Windows 11 24H2+ guests (both standard time-sliced and MIG-backed profiles), enabling DLSS Frame Generation and Multi Frame Generation when paired with host real-GFXP `PE_FIRO` tail-slicing (`nvidia.gs_gb20x_gfxp_wfi=1`) and the host R620+ VF BAR0 HWS compatibility responder in `nvidia-vgpu-vfio.ko` (see below).
 - **Fast Startup:** Offers `powercfg /h off` when Fast Startup and hibernation are both enabled (Fast Startup causes BSODs with vGPU on Proxmox VE).
 - **Windows Update driver block:** Sets Windows Group Policy `DenyDeviceIDs` for the vGPU hardware IDs only so Windows Update does not replace your vGPU driver. Pass `/allowdriverupdates` to skip or remove it.
 
@@ -183,32 +184,34 @@ What `install.cmd` handles:
 
 ## Hardware-accelerated GPU scheduling
 
-On a **Blackwell vGPU running NVIDIA vGPU 21.x (Windows driver 62x.xx)**, `geforce-sriov 0.6.1+` applies a host-side open-C guard (`nvidia.gs_gb20x_gfxp_wfi=1` in `nvidia.ko`) that prevents `GB20x` `PE_FIRO` preemption faults across both standard time-sliced and MIG-backed profiles without modifying guest binaries or adding preemption registry keys. For all Blackwell 21.x Windows guests (standard and MIG), `install.cmd` sets:
+On a **Blackwell vGPU running NVIDIA vGPU 21.x (Windows driver 62x.xx)**, `geforce-sriov 0.6.4+` applies a host-side open-C fix (`nvidia.gs_gb20x_gfxp_wfi=1` by default in `nvidia.ko`) that provides real hardware pixel-level `GFXP` preemption on `GB202..GB207` via `PE_FIRO` tail-slicing across both standard time-sliced and MIG-backed profiles without modifying guest binaries or adding preemption registry keys. This prevents both null `PE_FIRO` `Xid 31` faults and `WFI`-mode `Xid 109` (`CTX SWITCH TIMEOUT`) timeouts on heavy UE5/DX12 workloads (falling back to `WFI` automatically only if a VM started unpadded; `gs_gb20x_gfxp_wfi=2` forces legacy `WFI` mode for A/B testing). For all Blackwell 21.x Windows guests (standard and MIG), `install.cmd` sets:
 
 | Registry value | Key | Data |
 |---|---|---|
 | `HwSchMode` | `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` | `2` (enabled, supports DLSS Frame Generation / Multi Frame Generation) |
 | `RmDisableVgpuHwsBypass` | `HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters` | `1` |
 
-- `RmDisableVgpuHwsBypass=1` routes compute scheduling through NVIDIA's host CPU vGPU plugin so CUDA and 3D work together reliably.
+- **Windows 11 24H2+ requirement for Blackwell HAGS and DLSS 4 Frame Generation:** NVIDIA's signed Windows guest kernel driver (`nvlddmkm.sys` `621.40`+) gates vGPU HAGS and DLSS Frame Generation strictly on Blackwell architecture (`GB20x`) and Windows 11 24H2 or newer (OS build `26100`+). Windows 10, Windows 11 23H2 and earlier builds, and Ada (`AD10x`) or Ampere (`GA10x`) Windows vGPU guests do not expose HAGS in the guest driver.
+- **Zero-regkey host VF BAR0 HWS compatibility responder (R620+ CPU-RM):** On R620+ CPU-RM hosts, `nvidia-vgpu-vfio.ko` includes a host-side VF BAR0 HWS compatibility responder (`vf_hws_bar0_compat=1`, default) that completes the guest VF BAR0 HWS doorbell handshake (`0x2110`/`0x2114`/`0x2200=4`) directly so stock unmodified Windows 11 24H2+ `621.x` Blackwell guests run HAGS, CUDA, and DLSS 4 Frame Generation cleanly without requiring `RmDisableVgpuHwsBypass=1` or other guest registry overrides (`install.cmd` still writes both values as reversible compatibility defaults).
 - `install.cmd` backs up prior values to `%ProgramData%\geforce-sriov\hags.xml`, writes both DWORDs, and reads them back. **Restart Windows** for both values to take effect.
-- Upgrading a standard or MIG Blackwell guest from `0.6.0` (`HwSchMode=1`) to `0.6.1` (`HwSchMode=2`) updates `HwSchMode` cleanly while preserving the original pre-install backup for uninstall.
+- Upgrading a standard or MIG Blackwell guest from `0.6.0` (`HwSchMode=1`) to `0.6.1+` (`HwSchMode=2`) updates `HwSchMode` cleanly while preserving the original pre-install backup for uninstall.
 - `HwSchMode` is guest-wide (applies to every display adapter in the VM). Ada, Ampere, and 19.x guests are not modified.
 - **Check from host (Proxmox VE or libvirt):** if the VM runs the QEMU guest agent, run:
   ```sh
   sudo geforce-sriov status --windows-vm <ID|NAME>
   sudo geforce-sriov report --windows-vm <ID|NAME>
   ```
-  `status --windows-vm` works on both Proxmox VE (via `qm guest exec`) and libvirt (via `virsh qemu-agent-command`). It accepts `HwSchMode=2` across both standard and MIG Blackwell guests when host `gs_gb20x_gfxp_wfi=1` is active (as well as `HwSchMode=1`), and warns if `RmDisableVgpuHwsBypass=1` is missing or if `HwSchMode=2` is used without the host guard active.
+  `status --windows-vm` works on both Proxmox VE (via `qm guest exec`) and libvirt (via `virsh qemu-agent-command`). It accepts `HwSchMode=2` across both standard and MIG Blackwell guests when host `gs_gb20x_gfxp_wfi` (`1` or `2`) is active (as well as `HwSchMode=1`), and warns if `RmDisableVgpuHwsBypass=1` is missing or if `HwSchMode=2` is used without the host preemption fix active.
 - **Revert:** run `uninstall.cmd /keepdriver` and accept the scheduling restore step (values you manually changed later are left untouched).
 
 ## Guest tools ISO
 
-The combined guest-tools ISO (label `GSRIOV_TOOLS`) is built on your host during `setup` by packing the MIT-licensed guest tools with the Linux and Windows guest drivers from your NVIDIA vGPU `.zip` (stored with SHA-256 checksums in `nvidia/MANIFEST`). The release tarball also ships a tools-only `geforce-sriov-guest-tools-0.6.0.iso` without NVIDIA drivers.
+The combined guest-tools ISO (label `GSRIOV_TOOLS`) is built on your host during `setup` by packing the MIT-licensed guest tools with the Linux and Windows guest drivers from your NVIDIA vGPU `.zip` (stored with SHA-256 checksums in `nvidia/MANIFEST`). The release tarball also ships a tools-only `geforce-sriov-guest-tools-<version>.iso` without NVIDIA drivers.
 
 | Host type | Combined ISO storage location |
 |---|---|
 | Proxmox VE | Configured ISO storage (`guest_tools_storage`, default `local` -> `/var/lib/vz/template/iso/geforce-sriov-guest-tools.iso`, recorded in `/var/lib/geforce-sriov/guest-tools.rec`) |
+| Unraid OS | `MEDIADIR` from `/boot/config/domain.cfg` (default `/mnt/user/isos/geforce-sriov-guest-tools.iso`) |
 | libvirt / QEMU | `/var/lib/geforce-sriov/guest-tools.iso` |
 
 - Guest tools run once and install **no** background service, timer, or scheduled task in the VM.

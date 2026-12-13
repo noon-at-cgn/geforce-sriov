@@ -11,7 +11,7 @@ import (
 )
 
 // TensorFP32StatePath is the runtime state file recording per-GPU Ampere/Ada
-// 2x FP32-accumulate Tensor Core unlock outcomes for `geforce-sriov status`.
+// 2x FP32-accumulate Tensor Core rate outcomes for `geforce-sriov status`.
 //
 // Format: one line per Ampere/Ada PF, sorted by PCI address:
 //

@@ -1,6 +1,7 @@
 package activate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -87,8 +88,9 @@ func ListVFs(host sys.Host, pf devices.BDF) []devices.BDF {
 }
 
 // IsVFActiveInVM enforces Hard Safety Refusal #3: detects whether vf is currently bound to
-// vfio-pci or held by a live QEMU process (matching full BDF, short BDF, or any child mdev
-// UUID in /proc/*/cmdline). Never reset or retype an active VF!
+// vfio-pci, held by a running hypervisor process (QEMU, KVM, cloud-hypervisor, crosvm,
+// bhyve, firecracker) matching full BDF, short BDF, or any child mdev UUID in /proc/*/cmdline,
+// or opened via /dev/vfio/<iommu_group> in /proc/*/fd. Never reset or retype an active VF!
 func IsVFActiveInVM(host sys.Host, vf devices.BDF) (bool, string) {
 	vfStr := vf.String()
 	vfShort := fmt.Sprintf("%02x:%02x.%x", vf.Bus, vf.Slot, vf.Func)
@@ -98,32 +100,99 @@ func IsVFActiveInVM(host sys.Host, vf devices.BDF) (bool, string) {
 	}
 
 	childMdevs := listVFChildMdevUUIDs(host, devDir)
+	vfioGroupPaths := collectVFIOGroupDevicePaths(host, devDir, vfStr, childMdevs)
 
-	// Check live QEMU command lines under /proc/<pid>/cmdline.
+	// Check live hypervisor command lines and /proc/<pid>/fd VFIO group holders.
 	if procs, err := host.ReadDir(host.ProcPath()); err == nil {
 		for _, de := range procs {
 			if _, err := strconv.Atoi(de.Name()); err != nil {
 				continue
 			}
 			raw, err := host.ReadFile(host.ProcPath(de.Name(), "cmdline"))
-			if err != nil || len(raw) == 0 {
-				continue
+			if err == nil && len(raw) > 0 && isHypervisorCmdline(raw) {
+				cmd := strings.ReplaceAll(string(raw), "\x00", " ")
+				if cmdlineMatchesBDF(cmd, vfStr, vfShort, vf.Domain) {
+					return true, fmt.Sprintf("VF %s is held by running hypervisor process pid %s", vfStr, de.Name())
+				}
+				for _, uuid := range childMdevs {
+					if strings.Contains(cmd, uuid) {
+						return true, fmt.Sprintf("VF %s (mdev %s) is held by running hypervisor process pid %s", vfStr, uuid, de.Name())
+					}
+				}
 			}
-			cmd := strings.ReplaceAll(string(raw), "\x00", " ")
-			if !strings.Contains(cmd, "qemu") {
-				continue
-			}
-			if cmdlineMatchesBDF(cmd, vfStr, vfShort, vf.Domain) {
-				return true, fmt.Sprintf("VF %s is held by running QEMU process pid %s", vfStr, de.Name())
-			}
-			for _, uuid := range childMdevs {
-				if strings.Contains(cmd, uuid) {
-					return true, fmt.Sprintf("VF %s (mdev %s) is held by running QEMU process pid %s", vfStr, uuid, de.Name())
+			if len(vfioGroupPaths) > 0 {
+				if grpPath := processHoldsVFIOGroup(host, de.Name(), vfioGroupPaths); grpPath != "" {
+					return true, fmt.Sprintf("VF %s is held via %s by process pid %s", vfStr, grpPath, de.Name())
 				}
 			}
 		}
 	}
 	return false, ""
+}
+
+func isHypervisorCmdline(raw []byte) bool {
+	parts := bytes.Split(raw, []byte{0})
+	if len(parts) == 0 {
+		return false
+	}
+	argv0 := strings.ToLower(filepath.Base(string(parts[0])))
+	for _, tok := range []string{"qemu", "kvm", "cloud-hypervisor", "crosvm", "bhyve", "firecracker", "lkvm"} {
+		if argv0 == tok || strings.HasPrefix(argv0, tok+"-") || strings.Contains(argv0, tok) {
+			return true
+		}
+	}
+	// Fallback: also match "qemu" anywhere in cmdline (e.g. wrapper scripts invoking qemu-system-*).
+	return bytes.Contains(bytes.ToLower(raw), []byte("qemu"))
+}
+
+func collectVFIOGroupDevicePaths(host sys.Host, devDir, vfStr string, childMdevs []string) map[string]bool {
+	out := make(map[string]bool)
+	// Child mdevs always have their own dedicated IOMMU group.
+	for _, uuid := range childMdevs {
+		mdevGroupLink := host.SysfsPath("bus", "mdev", "devices", uuid, "iommu_group")
+		if target, err := host.Readlink(mdevGroupLink); err == nil && target != "" {
+			if grp := filepath.Base(target); grp != "" && grp != "." && grp != "/" {
+				out["/dev/vfio/"+grp] = true
+			}
+		}
+		// Fallback under <devDir>/<uuid>/iommu_group.
+		if target, err := host.Readlink(filepath.Join(devDir, uuid, "iommu_group")); err == nil && target != "" {
+			if grp := filepath.Base(target); grp != "" && grp != "." && grp != "/" {
+				out["/dev/vfio/"+grp] = true
+			}
+		}
+	}
+	// Include the VF's own IOMMU group only when it is dedicated to this VF
+	// (no other device in /sys/kernel/iommu_groups/<grp>/devices) so shared
+	// non-ACS groups never trigger false positives.
+	if target, err := host.Readlink(filepath.Join(devDir, "iommu_group")); err == nil && target != "" {
+		grp := filepath.Base(target)
+		if grp != "" && grp != "." && grp != "/" {
+			devs, derr := host.ReadDir(host.SysfsPath("kernel", "iommu_groups", grp, "devices"))
+			if derr != nil || (len(devs) == 1 && devs[0].Name() == vfStr) {
+				out["/dev/vfio/"+grp] = true
+			}
+		}
+	}
+	return out
+}
+
+func processHoldsVFIOGroup(host sys.Host, pidStr string, groupPaths map[string]bool) string {
+	fdDir := host.ProcPath(pidStr, "fd")
+	entries, err := host.ReadDir(fdDir)
+	if err != nil {
+		return ""
+	}
+	for _, fe := range entries {
+		target, err := host.Readlink(filepath.Join(fdDir, fe.Name()))
+		if err != nil {
+			continue
+		}
+		if groupPaths[target] {
+			return target
+		}
+	}
+	return ""
 }
 
 // cmdlineMatchesBDF reports whether cmd contains fullBDF (e.g. "0000:2b:00.2") or,
@@ -389,7 +458,7 @@ func enableCardVFsNative(ctx context.Context, host sys.Host, card *CardInfo, wan
 	// 3. If PF is bound to nvidia: pause nvidia-xid-logd if active, acquire unbindLock, unbind PF.
 	stoppedXidLogd := false
 	restartXidLogd := func() {
-		if stoppedXidLogd {
+		if stoppedXidLogd && sys.HasSystemd(host) {
 			stoppedXidLogd = false
 			_, _ = host.Run(ctx, "systemctl", "start", "nvidia-xid-logd.service")
 		}
@@ -397,13 +466,16 @@ func enableCardVFsNative(ctx context.Context, host sys.Host, card *CardInfo, wan
 	defer restartXidLogd()
 
 	if readDriverName(host, pfDir) == "nvidia" {
-		if active, err := host.IsUnitActive(ctx, "nvidia-xid-logd.service"); err == nil && active {
-			if res, err := host.Run(ctx, "systemctl", "stop", "nvidia-xid-logd.service"); err == nil && res.ExitCode == 0 {
-				stoppedXidLogd = true
+		if sys.HasSystemd(host) {
+			if active, err := host.IsUnitActive(ctx, "nvidia-xid-logd.service"); err == nil && active {
+				if res, err := host.Run(ctx, "systemctl", "stop", "nvidia-xid-logd.service"); err == nil && res.ExitCode == 0 {
+					stoppedXidLogd = true
+				}
 			}
 		}
 
 		unbindLockPath := host.ProcPath("driver", "nvidia", "gpus", pfStr, "unbindLock")
+		unbindLocked := false
 		if _, err := host.Stat(unbindLockPath); err == nil {
 			deadline := host.Now().Add(opts.EnableRetryWait)
 			locked := false
@@ -426,12 +498,18 @@ func enableCardVFsNative(ctx context.Context, host sys.Host, card *CardInfo, wan
 				host.Sleep(opts.PollInterval)
 			}
 			if !locked {
+				restartXidLogd()
 				return exitErr(ExitFail, "%s: failed to acquire nvidia unbindLock (%s readback=%q, err=%v)",
 					card.BDF, unbindLockPath, lastVal, lastErr)
 			}
+			unbindLocked = true
 		}
 
 		if err := host.WriteFile(filepath.Join(nvidiaDrvDir, "unbind"), []byte(pfStr), 0o644); err != nil {
+			if unbindLocked {
+				_ = host.WriteFile(unbindLockPath, []byte("0"), 0o644)
+			}
+			restartXidLogd()
 			return exitErr(ExitFail, "%s: failed to unbind PF from nvidia: %v", card.BDF, err)
 		}
 	}
@@ -517,12 +595,16 @@ func enableCardVFsNative(ctx context.Context, host sys.Host, card *CardInfo, wan
 	// 7. Bind ONLY virtfn* VFs to nvidia; never touch .1 HDMI audio or any sibling function.
 	for _, vf := range ListVFs(host, card.BDF) {
 		if err := ensureDeviceBoundToNvidia(host, vf); err != nil {
+			// Best-effort re-bind PF to nvidia so a single VF bind failure never strands the PF driverless.
+			_ = bindPCIDeviceToDriver(host, card.BDF, "nvidia")
+			restartXidLogd()
 			return exitErr(ExitFail, "%s: bind VF %s to nvidia failed: %v", card.BDF, vf, err)
 		}
 	}
 
 	// 8. Bind PF back to nvidia.
 	if err := bindPCIDeviceToDriver(host, card.BDF, "nvidia"); err != nil {
+		restartXidLogd()
 		return exitErr(ExitFail, "%s: failed to bind PF back to nvidia: %v", card.BDF, err)
 	}
 
@@ -636,13 +718,48 @@ func configureCardsVFs(ctx context.Context, host sys.Host, cfg config.Config, ca
 			continue
 		}
 
-		cardParams := vfParamsForCard(cfg, c.BDF)
+		pfMIG := cfg.MultiGPUP2PEnabled() && driver.IsPFMIGEnabled(ctx, host, c.BDF)
+		cardParams := cfg.VFParamsForCardWithMIG(c.BDF, pfMIG)
 
 		// Check active-VM protection before touching any VF (Hard Safety Refusal #3).
+		// Only refuse if an active VF's live type or live vgpu_params actually diverges
+		// from the desired configuration; idempotent activate runs and multi-GPU runs
+		// where a VM is already running on an already-configured VF skip the active VF
+		// cleanly instead of aborting.
 		for idx, vf := range vfs {
 			if active, reason := IsVFActiveInVM(host, vf); active {
 				wantType := expectedVFType(cfg, c.BDF, idx)
-				if wantType != 0 || cfg.FRLFor(c.BDF) == config.FRLOff || cfg.VFBAR1Enabled(c.BDF) {
+				curType := readVFCurrentType(host, vf)
+				needsTypeChange := wantType != 0 && curType != wantType
+				needsParamsChange := false
+
+				wantFRL := cfg.FRLFor(c.BDF)
+				wantBAR1 := cfg.VFBAR1Enabled(c.BDF)
+				paramsPath := host.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params")
+				curParams, perr := sys.ReadTrimmed(host, paramsPath)
+				if perr != nil {
+					// Fail closed if live vgpu_params cannot be read while FRL=off
+					// or VF BAR1 override is configured; otherwise warn and skip.
+					if wantFRL == config.FRLOff || wantBAR1 {
+						needsParamsChange = true
+					} else {
+						opts.warnf("%s: cannot read live vgpu_params on active VM VF (%v); skipping active VF", vf, perr)
+					}
+				} else {
+					if wantFRL == config.FRLOff && !vfParamsContains(curParams, "frame_rate_limiter", "0") {
+						needsParamsChange = true
+					}
+					if wantFRL == config.FRLDefault && vfParamsContains(curParams, "frame_rate_limiter", "0") {
+						needsParamsChange = true
+					}
+					if wantBAR1 && !vfParamsContains(curParams, "override_bar1_size", "1") {
+						needsParamsChange = true
+					}
+					if !wantBAR1 && vfParamsContains(curParams, "override_bar1_size", "1") {
+						needsParamsChange = true
+					}
+				}
+				if needsTypeChange || needsParamsChange {
 					return exitErr(ExitRefused, "%s: refusing to modify VF while active: %s", vf, reason)
 				}
 				opts.logf("%s: skipping active VM VF (%s)", vf, reason)
@@ -657,11 +774,10 @@ func configureCardsVFs(ctx context.Context, host sys.Host, cfg config.Config, ca
 			}
 		}
 
-		// Live scheduler update via nvidia-smi when card has no typed VFs.
-		applyLiveScheduler(ctx, host, cfg, c.BDF, vfs, opts)
-
-		// Gap #3 safe -shm 0 / -shm 1 state machine.
-		if err := reconcileHeterogeneousMode(ctx, host, c.BDF, vfs, wantMixed, opts); err != nil {
+		// Coordinate live scheduler policy updates with the Gap #3 safe -shm 0 / -shm 1
+		// state machine so transitions between fixed-share and mixed-size apply the
+		// target scheduler while all idle VFs are zeroed (before -shm 1, or after -shm 0).
+		if err := reconcileHeterogeneousMode(ctx, host, cfg, c.BDF, vfs, wantMixed, opts); err != nil {
 			return err
 		}
 
@@ -683,14 +799,17 @@ func configureCardsVFs(ctx context.Context, host sys.Host, cfg config.Config, ca
 				}
 				if wantType == 0 {
 					// Even if type is unset (e.g. Proxmox sets at VM start), apply vgpu_params if already typed.
-					if len(cardParams) > 0 && readVFCurrentType(host, vf) > 0 {
-						if err := writeVFParams(host, vf, cardParams, opts); err != nil {
-							return err
+					if curType := readVFCurrentType(host, vf); curType > 0 {
+						vfParams := cfg.VFParamsForCardWithMIG(c.BDF, pfMIG || driver.IsVFTypeMIG(host, c.BDF, vf, curType))
+						if len(vfParams) > 0 {
+							if err := writeVFParams(host, vf, vfParams, opts); err != nil {
+								return err
+							}
 						}
 					}
 					continue
 				}
-				if err := assignVFType(host, cfg, c.BDF, vf, wantType, opts); err != nil {
+				if err := assignVFTypeWithMIG(host, cfg, c.BDF, vf, wantType, pfMIG, opts); err != nil {
 					return err
 				}
 			}
@@ -770,13 +889,19 @@ func waitVFTypeReady(host sys.Host, vf devices.BDF, opts Options) error {
 }
 
 func assignVFType(host sys.Host, cfg config.Config, pf, vf devices.BDF, wantType int, opts Options) error {
+	pfMIG := cfg.MultiGPUP2PEnabled() && driver.IsPFMIGEnabled(context.Background(), host, pf)
+	return assignVFTypeWithMIG(host, cfg, pf, vf, wantType, pfMIG, opts)
+}
+
+func assignVFTypeWithMIG(host sys.Host, cfg config.Config, pf, vf devices.BDF, wantType int, pfMIG bool, opts Options) error {
 	if active, reason := IsVFActiveInVM(host, vf); active {
 		return exitErr(ExitRefused, "%s: refusing to change vGPU type while active: %s", vf, reason)
 	}
-	params := vfParamsForCard(cfg, pf)
+	isMIG := pfMIG || driver.IsVFTypeMIG(host, pf, vf, wantType)
+	params := cfg.VFParamsForCardWithMIG(pf, isMIG)
 	if opts.DryRun {
-		if payload := formatVFParams(params); payload != "" {
-			opts.logf("[dry-run] %s: would set current_vgpu_type=%d (vgpu_params=%s)", vf, wantType, payload)
+		if paramsText := formatVFParams(params); paramsText != "" {
+			opts.logf("[dry-run] %s: would set current_vgpu_type=%d (vgpu_params=%s)", vf, wantType, paramsText)
 		} else {
 			opts.logf("[dry-run] %s: would set current_vgpu_type=%d", vf, wantType)
 		}
@@ -819,6 +944,18 @@ func formatVFParams(params []VFParam) string {
 	return config.FormatVFParams(params)
 }
 
+// vfParamsContains reports whether a comma-separated nvidia/vgpu_params string
+// contains the exact key=value entry.
+func vfParamsContains(paramsText, key, val string) bool {
+	for _, part := range strings.Split(paramsText, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok && strings.TrimSpace(k) == key && strings.TrimSpace(v) == val {
+			return true
+		}
+	}
+	return false
+}
+
 // syncDefaultVGPUParams updates nvidia_vgpu_vfio's live default_vgpu_params
 // sysfs parameter when present so config changes take effect immediately
 // without unloading modules or rebooting. Silently skips if the parameter
@@ -828,7 +965,20 @@ func syncDefaultVGPUParams(host sys.Host, cfg config.Config, opts Options) {
 	if _, err := host.Stat(paramPath); err != nil {
 		return
 	}
-	want := cfg.FormatDefaultVGPUParams()
+	want := cfg.FormatDefaultVGPUParamsWithMIG(func(pf devices.BDF) bool {
+		if !cfg.MultiGPUP2PEnabled() {
+			return false
+		}
+		if t := cfg.TypeFor(pf); t > 0 && driver.IsVFTypeMIG(host, pf, devices.BDF{}, t) {
+			return true
+		}
+		for _, t := range cfg.VFTypesFor(pf) {
+			if t > 0 && driver.IsVFTypeMIG(host, pf, devices.BDF{}, t) {
+				return true
+			}
+		}
+		return driver.IsPFMIGEnabled(context.Background(), host, pf)
+	})
 	if opts.DryRun {
 		opts.logf("[dry-run] would write %q > %s", want, paramPath)
 		return
@@ -852,8 +1002,8 @@ func syncDefaultVGPUParams(host sys.Host, cfg config.Config, opts Options) {
 // nvidia-vgpu-vfio.c truncates the last byte via snprintf(config_params, count, "%s", buf),
 // so every write must end with '\n'. Empty params performs no sysfs write.
 func writeVFParams(host sys.Host, vf devices.BDF, params []VFParam, opts Options) error {
-	payload := formatVFParams(params)
-	if payload == "" {
+	paramsText := formatVFParams(params)
+	if paramsText == "" {
 		return nil
 	}
 	if active, reason := IsVFActiveInVM(host, vf); active {
@@ -861,21 +1011,21 @@ func writeVFParams(host sys.Host, vf devices.BDF, params []VFParam, opts Options
 	}
 	paramsPath := host.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params")
 	if opts.DryRun {
-		opts.logf("[dry-run] %s: would write %s > nvidia/vgpu_params", vf, payload)
+		opts.logf("[dry-run] %s: would write %s > nvidia/vgpu_params", vf, paramsText)
 		return nil
 	}
-	if cur, err := sys.ReadTrimmed(host, paramsPath); err == nil && cur == payload {
+	if cur, err := sys.ReadTrimmed(host, paramsPath); err == nil && cur == paramsText {
 		return nil
 	}
-	if err := host.WriteFile(paramsPath, []byte(payload+"\n"), 0o644); err != nil {
-		opts.warnf("%s: writing %s to nvidia/vgpu_params failed: %v", vf, payload, err)
+	if err := host.WriteFile(paramsPath, []byte(paramsText+"\n"), 0o644); err != nil {
+		opts.warnf("%s: writing %s to nvidia/vgpu_params failed: %v", vf, paramsText, err)
 		return nil
 	}
-	if got, err := sys.ReadTrimmed(host, paramsPath); err != nil || got != payload {
-		opts.warnf("%s: nvidia/vgpu_params reads %q after writing %s", vf, got, payload)
+	if got, err := sys.ReadTrimmed(host, paramsPath); err != nil || got != paramsText {
+		opts.warnf("%s: nvidia/vgpu_params reads %q after writing %s", vf, got, paramsText)
 		return nil
 	}
-	opts.logf("%s: set %s", vf, payload)
+	opts.logf("%s: set %s", vf, paramsText)
 	return nil
 }
 
@@ -1036,11 +1186,16 @@ func zeroVFType(host sys.Host, vf devices.BDF, opts Options) error {
 	return nil
 }
 
-// reconcileHeterogeneousMode implements the Gap #3 safe -shm 0 / -shm 1 state machine:
-// queries live -ghm, refuses transitions if any VF is active in a VM, zeroes all idle
-// typed VFs before switching so RM numCreatedVgpu == 0, invokes -shm, and verifies -ghm readback.
-func reconcileHeterogeneousMode(ctx context.Context, host sys.Host, pf devices.BDF, vfs []devices.BDF, wantMixed bool, opts Options) error {
+// reconcileHeterogeneousMode implements the Gap #3 safe -shm 0 / -shm 1 state machine
+// coordinated with live scheduler switching: queries live -ghm, refuses transitions if
+// any VF is active in a VM, zeroes all idle typed VFs before switching so RM
+// numCreatedVgpu == 0, applies the target live scheduler BEFORE -shm 1 (when entering
+// mixed-size mode so Fixed Share is cleared first) or AFTER -shm 0 (when leaving
+// mixed-size mode so Fixed Share / Equal Share can take effect while VFs are zeroed),
+// and verifies -ghm readback.
+func reconcileHeterogeneousMode(ctx context.Context, host sys.Host, cfg config.Config, pf devices.BDF, vfs []devices.BDF, wantMixed bool, opts Options) error {
 	if opts.DryRun {
+		applyLiveScheduler(ctx, host, cfg, pf, vfs, opts)
 		if wantMixed {
 			opts.logf("[dry-run] %s: would ensure heterogeneous mode enabled via nvidia-smi vgpu -i %s -shm 1", pf, pf)
 		}
@@ -1054,6 +1209,7 @@ func reconcileHeterogeneousMode(ctx context.Context, host sys.Host, pf devices.B
 
 	needTransition := (wantMixed && cur != hetEnabled) || (!wantMixed && cur == hetEnabled)
 	if !needTransition {
+		applyLiveScheduler(ctx, host, cfg, pf, vfs, opts)
 		return nil
 	}
 
@@ -1071,12 +1227,21 @@ func reconcileHeterogeneousMode(ctx context.Context, host sys.Host, pf devices.B
 		}
 	}
 
+	// Step 2b (entering mixed-size): switch out of Fixed Share while all VFs are zeroed
+	// and BEFORE -shm 1 so RM accepts heterogeneous mode.
+	if wantMixed {
+		applyLiveScheduler(ctx, host, cfg, pf, vfs, opts)
+	}
+
 	// Step 3: Run nvidia-smi vgpu -i <bdf> -shm <0|1>.
 	skippedNotSupported, err := applyMixedSizeMode(ctx, host, pf, wantMixed, opts)
 	if err != nil {
 		return err
 	}
 	if skippedNotSupported {
+		if !wantMixed {
+			applyLiveScheduler(ctx, host, cfg, pf, vfs, opts)
+		}
 		return nil
 	}
 
@@ -1087,6 +1252,13 @@ func reconcileHeterogeneousMode(ctx context.Context, host sys.Host, pf devices.B
 	}
 	if !wantMixed && after == hetEnabled {
 		return exitErr(ExitFail, "%s: heterogeneous mode remained Enabled after -shm 0", pf)
+	}
+
+	// Step 5 (leaving mixed-size): apply target live scheduler AFTER -shm 0 succeeds
+	// (while all VFs are still zeroed) so Fixed Share / Equal Share applies live before
+	// uniform VF types are assigned.
+	if !wantMixed {
+		applyLiveScheduler(ctx, host, cfg, pf, vfs, opts)
 	}
 	return nil
 }
@@ -1145,15 +1317,26 @@ func assignMixedSizeVFs(ctx context.Context, host sys.Host, cfg config.Config, c
 		return nil
 	}
 
-	// If any idle VF already holds a type/placement that conflicts with the solved plan,
-	// clear all idle typed VFs first so descending-order placement starts cleanly.
+	// If any typed VF holds a type or placement that conflicts with the solved plan,
+	// refuse if an active VF itself conflicts; otherwise clear conflicting idle VFs
+	// (or all idle VFs when no active VF exists) so descending-order placement starts cleanly.
 	if !opts.DryRun && mixedPlanNeedsReset(host, vfs, vfTypes, fit) {
-		for _, vf := range vfs {
+		anyActive := false
+		for idx, vf := range vfs {
 			if active, reason := IsVFActiveInVM(host, vf); active {
-				return exitErr(ExitRefused, "%s: refusing to reset VF for mixed-size layout while active: %s", vf, reason)
+				anyActive = true
+				if vfConflictsWithMixedPlan(host, vf, idx, vfTypes, fit) {
+					return exitErr(ExitRefused, "%s: refusing to reset VF for mixed-size layout while active: %s", vf, reason)
+				}
 			}
 		}
-		for _, vf := range vfs {
+		for idx, vf := range vfs {
+			if active, _ := IsVFActiveInVM(host, vf); active {
+				continue
+			}
+			if anyActive && !vfConflictsWithMixedPlan(host, vf, idx, vfTypes, fit) {
+				continue
+			}
 			if err := zeroVFType(host, vf, opts); err != nil {
 				return err
 			}
@@ -1192,30 +1375,28 @@ func assignMixedSizeVFs(ctx context.Context, host sys.Host, cfg config.Config, c
 	return nil
 }
 
+func vfConflictsWithMixedPlan(host sys.Host, vf devices.BDF, idx int, vfTypes []int, fit *driver.MixedFitResult) bool {
+	curType := readVFCurrentType(host, vf)
+	if curType == 0 {
+		return false
+	}
+	if idx >= len(vfTypes) || curType != vfTypes[idx] {
+		return true
+	}
+	pidPath := host.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "placement_id")
+	if curPID, err := sys.ReadTrimmed(host, pidPath); err == nil && curPID != "" && curPID != fit.PlacementIDStrings[idx] {
+		return true
+	}
+	return false
+}
+
 func mixedPlanNeedsReset(host sys.Host, vfs []devices.BDF, vfTypes []int, fit *driver.MixedFitResult) bool {
-	anyTyped := false
-	mismatch := false
 	for idx, vf := range vfs {
-		curType := readVFCurrentType(host, vf)
-		if curType != 0 {
-			anyTyped = true
-		}
-		if idx >= len(vfTypes) {
-			if curType != 0 {
-				mismatch = true
-			}
-			continue
-		}
-		if curType != vfTypes[idx] {
-			mismatch = true
-			continue
-		}
-		pidPath := host.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "placement_id")
-		if curPID, err := sys.ReadTrimmed(host, pidPath); err == nil && curPID != "" && curPID != fit.PlacementIDStrings[idx] {
-			mismatch = true
+		if vfConflictsWithMixedPlan(host, vf, idx, vfTypes, fit) {
+			return true
 		}
 	}
-	return anyTyped && mismatch
+	return false
 }
 
 func solveMixedPlacementForCard(ctx context.Context, host sys.Host, c CardInfo, numVFs int, vfTypes []int, dryRun bool) (*driver.MixedFitResult, error) {
@@ -1318,6 +1499,9 @@ func writeVFPlacementID(host sys.Host, vf devices.BDF, pidStr string, opts Optio
 }
 
 func syncKeeperWatch(ctx context.Context, host sys.Host, cfg config.Config, opts Options) {
+	if !sys.HasSystemd(host) {
+		return
+	}
 	unitFile := rootRel(host, "/etc/systemd/system/"+retypePath)
 	if _, err := host.Stat(unitFile); err != nil {
 		return

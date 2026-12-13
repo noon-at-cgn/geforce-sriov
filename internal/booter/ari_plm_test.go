@@ -82,7 +82,7 @@ func TestTensorFP32AndPRIFaultHelpers(t *testing.T) {
 		{0x00000000, false},
 		{0x194000a1, false},
 		{0xffffffcf, false},
-		{0xffffffff, false}, // valid unlocked PLM, NOT a PRI fault
+		{0xffffffff, false}, // valid open PLM, NOT a PRI fault
 	}
 	for _, tc := range priCases {
 		if got := IsPRIFault(tc.val); got != tc.want {

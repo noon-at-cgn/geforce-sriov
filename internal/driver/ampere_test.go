@@ -143,3 +143,80 @@ func TestAmperePatchPlanAndTypeTableScaling(t *testing.T) {
 		}
 	}
 }
+
+// AMP-P2-1 regression: only official native standard-chain SR-IOV Pro Ampere
+// PCI IDs ({0x2230, 0x2231, 0x2233, 0x2235, 0x2236, 0x2238, 0x25b6}) are
+// classified as native Pro TU102 offline; hidden-cap *GL workstation SKUs
+// (RTX A4500 0x2232, RTX A4000H 0x24b1, RTX A1000 0x25b0, RTX A400 0x25b2,
+// 0x223f) must NOT be misclassified as native standard-chain SR-IOV.
+func TestAmpereNativeProAllowlistVsHiddenGL(t *testing.T) {
+	pf, _ := devices.ParsePF("0000:01:00.0")
+	nativeIDs := []uint16{0x2230, 0x2231, 0x2233, 0x2235, 0x2236, 0x2238, 0x25b6}
+	for _, id := range nativeIDs {
+		card := CardInfo{BDF: pf, Device: devices.Entry(id)}
+		if !isNativeProTU102Card(card) {
+			t.Errorf("native Pro Ampere 0x%04x (%s) should be isNativeProTU102Card=true", id, card.Device.Name)
+		}
+		cfg := config.Default()
+		cfg.BDFs = []devices.BDF{pf}
+		cfg.ARI = false
+		plan := BuildPatchPlan(620, []CardInfo{card}, cfg)
+		if plan.NeedVFCount {
+			t.Errorf("native Pro Ampere 0x%04x (ARI=off) should omit legacy NeedVFCount, got %+v", id, plan)
+		}
+	}
+
+	hiddenGLIDs := []uint16{0x2232, 0x223f, 0x24b1, 0x25b0, 0x25b2}
+	for _, id := range hiddenGLIDs {
+		card := CardInfo{BDF: pf, Device: devices.Entry(id)}
+		if isNativeProTU102Card(card) {
+			t.Errorf("hidden-cap *GL Ampere 0x%04x (%s, die=%s) must NOT be isNativeProTU102Card=true offline",
+				id, card.Device.Name, card.Device.Die)
+		}
+		cfg := config.Default()
+		cfg.BDFs = []devices.BDF{pf}
+		cfg.ARI = false
+		plan := BuildPatchPlan(620, []CardInfo{card}, cfg)
+		if !plan.NeedVFCount {
+			t.Errorf("hidden-cap *GL Ampere 0x%04x (ARI=off) must keep NeedVFCount=true, got %+v", id, plan)
+		}
+	}
+}
+
+// AMP-P2-2 regression: DefaultTypeFor must NOT clamp >4 VF requests to
+// Generation.VFCeiling() (4) so ARI/native 8..32 VF Ampere and Ada configs
+// select the correctly sized Q-series profile.
+func TestDefaultTypeFor_HighVFsNotClampedToFour(t *testing.T) {
+	pf, _ := devices.ParsePF("0000:01:00.0")
+	ampere48 := CardInfo{BDF: pf, Device: devices.Entry(0x2230), FBTotalMiB: 49152}
+	ampereOpts := []VGPUOption{
+		{ID: 524, Name: "NVIDIA RTXA6000-1Q", ProfileSizeMiB: 1024, Instances: 32, IsQType: true},
+		{ID: 525, Name: "NVIDIA RTXA6000-2Q", ProfileSizeMiB: 2048, Instances: 24, IsQType: true},
+		{ID: 526, Name: "NVIDIA RTXA6000-3Q", ProfileSizeMiB: 3072, Instances: 16, IsQType: true},
+		{ID: 527, Name: "NVIDIA RTXA6000-4Q", ProfileSizeMiB: 4096, Instances: 12, IsQType: true},
+		{ID: 528, Name: "NVIDIA RTXA6000-6Q", ProfileSizeMiB: 6144, Instances: 8, IsQType: true},
+		{ID: 530, Name: "NVIDIA RTXA6000-12Q", ProfileSizeMiB: 12288, Instances: 4, IsQType: true},
+	}
+	if got := DefaultTypeFor(ampere48, 8, ampereOpts); got != 528 {
+		t.Fatalf("Ampere 48G DefaultTypeFor(8 VFs) = %d, want 528 (6Q, not 4-VF-clamped 12Q)", got)
+	}
+	if got := DefaultTypeFor(ampere48, 16, ampereOpts); got != 526 {
+		t.Fatalf("Ampere 48G DefaultTypeFor(16 VFs) = %d, want 526 (3Q)", got)
+	}
+	if got := DefaultTypeFor(ampere48, 24, ampereOpts); got != 525 {
+		t.Fatalf("Ampere 48G DefaultTypeFor(24 VFs) = %d, want 525 (2Q)", got)
+	}
+
+	ada16 := CardInfo{BDF: pf, Device: devices.Entry(0x2704), FBTotalMiB: 16384}
+	adaOpts := []VGPUOption{
+		{ID: 943, Name: "NVIDIA RTX6000Ada-1Q", ProfileSizeMiB: 1024, Instances: 16, IsQType: true},
+		{ID: 944, Name: "NVIDIA RTX6000Ada-2Q", ProfileSizeMiB: 2048, Instances: 8, IsQType: true},
+		{ID: 945, Name: "NVIDIA RTX6000Ada-4Q", ProfileSizeMiB: 4096, Instances: 4, IsQType: true},
+	}
+	if got := DefaultTypeFor(ada16, 8, adaOpts); got != 944 {
+		t.Fatalf("Ada 16G DefaultTypeFor(8 VFs) = %d, want 944 (2Q, not 4-VF-clamped 4Q)", got)
+	}
+	if got := DefaultTypeFor(ada16, 16, adaOpts); got != 943 {
+		t.Fatalf("Ada 16G DefaultTypeFor(16 VFs) = %d, want 943 (1Q)", got)
+	}
+}

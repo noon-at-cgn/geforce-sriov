@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m := geforce_sriov_plm.o
 geforce_sriov_plm-y := main.o sha256.o gfw_eval.o prep.o layout.o \
-	vbios.o recipes.o payload.o firmware.o falcon.o unlock.o
+	vbios.o recipes.o dmem_frame.o firmware.o falcon.o plm_tx.o

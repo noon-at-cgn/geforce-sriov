@@ -40,17 +40,19 @@ var ErrUnsupportedOp = errors.New("operation requires a VM manager; use --print 
 
 // Attachment describes one PCI passthrough / vGPU VF attachment on a VM.
 type Attachment struct {
-	Slot          string      // e.g. "hostpci0" on Proxmox or alias/index on libvirt
-	VF            devices.BDF // canonical lowercase VF address (zero if unresolved mapping)
-	MdevType      int         // Proxmox mdev=nvidia-<N> or libvirt mdev type ID (0 if plain passthrough)
-	PCIe          bool        // pcie=1 on Proxmox
-	Managed       *bool       // nil on Proxmox; non-nil on libvirt PCI hostdev (true = managed='yes', invalid for NVIDIA vGPU VFs)
-	ViaMdev       bool        // libvirt <hostdev type='mdev'>
-	MdevUUID      string      // libvirt mdev UUID when ViaMdev is true
-	PersistedType int         // persisted vGPU type from <geforce-sriov:vgpu> on libvirt or mdev=nvidia-T on Proxmox
-	ViaMapping    bool        // Proxmox PCI resource mapping
-	MappingName   string      // Proxmox mapping name when ViaMapping is true
-	ViaArgs       bool        // Proxmox args: -device vfio-pci
+	Slot          string        // e.g. "hostpci0" on Proxmox or alias/index on libvirt
+	VF            devices.BDF   // canonical lowercase VF address (zero if unresolved mapping)
+	MdevType      int           // Proxmox mdev=nvidia-<N> or libvirt mdev type ID (0 if plain passthrough)
+	PCIe          bool          // pcie=1 on Proxmox
+	Managed       *bool         // nil on Proxmox; non-nil on libvirt PCI hostdev (true = managed='yes', invalid for NVIDIA vGPU VFs)
+	ViaMdev       bool          // libvirt <hostdev type='mdev'>
+	MdevUUID      string        // libvirt mdev UUID when ViaMdev is true
+	PersistedType int           // persisted vGPU type from <geforce-sriov:vgpu> on libvirt or mdev=nvidia-T on Proxmox
+	ViaMapping    bool          // Proxmox PCI resource mapping
+	MappingName   string        // Proxmox mapping name when ViaMapping is true
+	MappingBDFs   []devices.BDF // candidate BDFs from /etc/pve/mapping/pci.cfg when ViaMapping is true
+	ViaArgs       bool          // Proxmox args: -device vfio-pci
+	RawValue      string        // raw Proxmox hostpciN value (preserved on in-place updates)
 }
 
 // IsManaged reports whether a libvirt PCI hostdev explicitly has managed='yes'.
@@ -74,6 +76,7 @@ type VMInfo struct {
 	Name          string
 	Hypervisor    HypervisorKind
 	Running       bool
+	State         string // optional exact hypervisor state (e.g. "paused", "pmsuspended", "in shutdown")
 	Machine       string // e.g. "q35", "pc-q35-9.0", "i440fx"
 	BIOS          string // e.g. "ovmf", "seabios", loader path
 	OSType        string // e.g. "win11", "l26"
@@ -81,6 +84,7 @@ type VMInfo struct {
 	Localtime     *bool // nil = unset, true = localtime enabled, false = UTC
 	IsTemplate    bool
 	HasPending    bool
+	Lock          string // Proxmox lock: value (e.g. "backup", "migrate", "suspended")
 	HostPCIs      []Attachment
 	ISOAttached   bool
 	ISOSlot       string
@@ -92,6 +96,21 @@ type VMInfo struct {
 	HasHyperV     bool   // true if Hyper-V enlightenments are configured
 	KVMHidden     bool   // true if KVM hidden state is configured (<kvm><hidden state='on'/> or cpu hidden=1)
 	HasQGA        bool   // true if QEMU Guest Agent channel/option is configured
+}
+
+// EffectiveLocaltime reports whether localtime is enabled for this VM,
+// accounting for Proxmox VE's default behavior (PVE::QemuServer enables
+// -rtc base=localtime automatically for Windows ostypes when localtime is
+// omitted; only explicit localtime: 0 disables it). On libvirt/QEMU, an
+// omitted clock setting defaults to UTC.
+func (v *VMInfo) EffectiveLocaltime() bool {
+	if v == nil {
+		return false
+	}
+	if v.Localtime != nil {
+		return *v.Localtime
+	}
+	return v.Hypervisor == HypervisorProxmox && v.IsWindows
 }
 
 // VMDetail holds full inspected configuration for a single VM.
@@ -129,10 +148,12 @@ type AttachResult struct {
 
 // DetachOpts configures a VF detachment request.
 type DetachOpts struct {
-	VF       *devices.BDF
-	All      bool
-	OwnedVFs map[devices.BDF]bool
-	EjectISO bool
+	VF                *devices.BDF
+	All               bool
+	OwnedVFs          map[devices.BDF]bool
+	FilterPFs         []devices.BDF // optional PF scope when no active VFs exist in sysfs
+	ExplicitGPUFilter bool          // true when caller explicitly scoped detach with --gpu
+	EjectISO          bool
 }
 
 // DetachResult reports the outcome of DetachVF.
@@ -394,6 +415,9 @@ func ReadPFVFs(h sys.Host, pf devices.BDF) []devices.BDF {
 
 // ReadVFDriver returns the bound kernel driver name for a PCI device, or "".
 func ReadVFDriver(h sys.Host, bdf devices.BDF) string {
+	if h == nil || bdf == (devices.BDF{}) {
+		return ""
+	}
 	target, err := h.Readlink(h.SysfsPath("bus", "pci", "devices", bdf.String(), "driver"))
 	if err != nil {
 		return ""
@@ -403,6 +427,9 @@ func ReadVFDriver(h sys.Host, bdf devices.BDF) string {
 
 // ReadVFCurrentType returns the active vGPU type ID in sysfs for vf, or 0.
 func ReadVFCurrentType(h sys.Host, vf devices.BDF) int {
+	if h == nil || vf == (devices.BDF{}) {
+		return 0
+	}
 	s, err := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "current_vgpu_type"))
 	if err != nil || s == "" {
 		return 0
@@ -422,6 +449,9 @@ func WriteVFCurrentType(h sys.Host, vf devices.BDF, typeID int) error {
 
 // ReadVFPowerControl returns the runtime PM control value ("on" / "auto") for vf.
 func ReadVFPowerControl(h sys.Host, vf devices.BDF) string {
+	if h == nil || vf == (devices.BDF{}) {
+		return ""
+	}
 	s, _ := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", vf.String(), "power", "control"))
 	return s
 }
@@ -434,18 +464,21 @@ func WriteVFPowerOn(h sys.Host, vf devices.BDF) error {
 
 // ReadVFParams returns the trimmed contents of nvidia/vgpu_params for vf, or "".
 func ReadVFParams(h sys.Host, vf devices.BDF) string {
+	if h == nil || vf == (devices.BDF{}) {
+		return ""
+	}
 	s, _ := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params"))
 	return s
 }
 
-// WriteVFParams writes payload (with mandatory trailing newline) to vf's nvidia/vgpu_params.
-func WriteVFParams(h sys.Host, vf devices.BDF, payload string) error {
-	payload = strings.TrimSpace(payload)
-	if payload == "" {
+// WriteVFParams writes paramsText (with mandatory trailing newline) to vf's nvidia/vgpu_params.
+func WriteVFParams(h sys.Host, vf devices.BDF, paramsText string) error {
+	paramsText = strings.TrimSpace(paramsText)
+	if paramsText == "" {
 		return nil
 	}
 	p := h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params")
-	return h.WriteFile(p, []byte(payload+"\n"), 0o644)
+	return h.WriteFile(p, []byte(paramsText+"\n"), 0o644)
 }
 
 // ReadDefaultVGPUParams returns the live nvidia_vgpu_vfio module default_vgpu_params
@@ -507,12 +540,29 @@ func VFNeedsOVMFMMIO64(h sys.Host, cfg config.Config, pf, vf devices.BDF) bool {
 }
 
 func vmHasMultipleVFsAfter(vm *VMInfo, vf devices.BDF) bool {
+	return vmHasMultipleVFsAfterOwned(vm, vf, nil)
+}
+
+func vmHasMultipleVFsAfterOwned(vm *VMInfo, vf devices.BDF, vfToPF map[devices.BDF]devices.BDF) bool {
 	if vm == nil {
 		return false
 	}
 	count := 0
 	hasVF := false
 	for _, a := range vm.HostPCIs {
+		isVGPU := false
+		if len(vfToPF) > 0 {
+			_, isVGPU = vfToPF[a.VF]
+		}
+		if !isVGPU {
+			isVGPU = a.MdevType > 0 || a.PersistedType > 0 || a.ViaMdev
+		}
+		if !isVGPU && vf != (devices.BDF{}) && a.VF == vf {
+			isVGPU = true
+		}
+		if !isVGPU {
+			continue
+		}
 		count++
 		if vf != (devices.BDF{}) && a.VF == vf {
 			hasVF = true
@@ -522,6 +572,160 @@ func vmHasMultipleVFsAfter(vm *VMInfo, vf devices.BDF) bool {
 		count++
 	}
 	return count >= 2
+}
+
+// isNVIDIAPCIDevice reports whether sysfs shows bdf has NVIDIA's PCI vendor ID (0x10de).
+func isNVIDIAPCIDevice(h sys.Host, bdf devices.BDF) bool {
+	if h == nil || bdf == (devices.BDF{}) {
+		return false
+	}
+	vendor, err := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", bdf.String(), "vendor"))
+	if err != nil {
+		return false
+	}
+	v, err := strconv.ParseUint(vendor, 0, 16)
+	return err == nil && v == devices.VendorNVIDIA
+}
+
+// isNonDisplayPCIDevice reports whether sysfs shows bdf has a non-display PCI
+// class code (anything other than base class 0x03 Display/VGA/3D controller,
+// such as 0x0403 HD Audio or 0x0c03 USB).
+func isNonDisplayPCIDevice(h sys.Host, bdf devices.BDF) bool {
+	if h == nil || bdf == (devices.BDF{}) {
+		return false
+	}
+	cls, err := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", bdf.String(), "class"))
+	if err != nil {
+		return false
+	}
+	v, err := strconv.ParseUint(cls, 0, 32)
+	if err != nil {
+		return false
+	}
+	return (v >> 16) != 0x03
+}
+
+// isMaterializedNonVF reports whether bdf currently exists in sysfs without a
+// physfn symlink, proving it is a physical function rather than an SR-IOV VF.
+func isMaterializedNonVF(h sys.Host, bdf devices.BDF) bool {
+	if h == nil || bdf == (devices.BDF{}) {
+		return false
+	}
+	if _, ok := resolveVFParentPF(h, bdf); ok {
+		return false
+	}
+	_, err := h.Stat(h.SysfsPath("bus", "pci", "devices", bdf.String()))
+	return err == nil
+}
+
+// vfBelongsToPF reports whether bdf is a VF of pf (via sysfs physfn symlink or,
+// when the VF is not currently materialized in sysfs, via PCI address matching
+// that never matches materialized physical companion functions or non-display
+// PCI classes like HD Audio / USB-C).
+func vfBelongsToPF(h sys.Host, bdf, pf devices.BDF) bool {
+	if bdf == (devices.BDF{}) || pf == (devices.BDF{}) || bdf == pf {
+		return false
+	}
+	if h != nil {
+		if parent, ok := resolveVFParentPF(h, bdf); ok {
+			return parent == pf
+		}
+		if isMaterializedNonVF(h, bdf) || isNonDisplayPCIDevice(h, bdf) {
+			return false
+		}
+		if offRaw, err := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", pf.String(), "sriov_offset")); err == nil {
+			if off, err := strconv.Atoi(offRaw); err == nil && off > 0 {
+				pfRID := int(pf.Slot)*8 + int(pf.Func)
+				bdfRID := int(bdf.Slot)*8 + int(bdf.Func)
+				if bdf.Domain == pf.Domain && bdf.Bus == pf.Bus && bdfRID < pfRID+off {
+					return false
+				}
+			}
+		}
+	}
+	return bdf.Domain == pf.Domain && bdf.Bus == pf.Bus && bdf.Slot == pf.Slot && bdf.Func >= 4
+}
+
+func attachmentCandidateBDFs(a Attachment) []devices.BDF {
+	if a.VF == (devices.BDF{}) {
+		return a.MappingBDFs
+	}
+	if len(a.MappingBDFs) == 0 {
+		return []devices.BDF{a.VF}
+	}
+	out := make([]devices.BDF, 0, len(a.MappingBDFs)+1)
+	out = append(out, a.VF)
+	for _, bdf := range a.MappingBDFs {
+		if bdf != a.VF && bdf != (devices.BDF{}) {
+			out = append(out, bdf)
+		}
+	}
+	return out
+}
+
+// isLikelyVGPUAttachment identifies whether an attachment refers to a vGPU VF
+// when sysfs has 0 active VFs, so vm detach never removes unrelated passthrough
+// PCI devices (NVMe, HBA, NIC, USB, or GPU companion HD Audio / USB-C functions).
+func isLikelyVGPUAttachment(h sys.Host, a Attachment, filterPFs []devices.BDF, explicitGPUFilter bool) bool {
+	isMarkedVGPU := a.MdevType > 0 || a.PersistedType > 0 || a.ViaMdev
+	cands := attachmentCandidateBDFs(a)
+	if len(filterPFs) > 0 {
+		for _, pf := range filterPFs {
+			for _, bdf := range cands {
+				if vfBelongsToPF(h, bdf, pf) {
+					return true
+				}
+				// ARI VFs may occupy different slot numbers on the same bus as the PF.
+				if isMarkedVGPU && bdf != (devices.BDF{}) && bdf != pf &&
+					bdf.Domain == pf.Domain && bdf.Bus == pf.Bus &&
+					!isMaterializedNonVF(h, bdf) && !isNonDisplayPCIDevice(h, bdf) {
+					return true
+				}
+			}
+		}
+		if len(cands) == 0 && !explicitGPUFilter && (a.ViaMdev || (a.ViaMapping && a.MdevType > 0)) {
+			return true
+		}
+		return false
+	}
+	if isMarkedVGPU {
+		return true
+	}
+	for _, bdf := range cands {
+		if bdf != (devices.BDF{}) && h != nil {
+			if _, err := h.Lstat(h.SysfsPath("bus", "pci", "devices", bdf.String(), "physfn")); err == nil && isNVIDIAPCIDevice(h, bdf) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// attachmentIsOwnedVGPU reports whether a should be considered one of our vGPU
+// attachments for detach matching and remaining-VF accounting.
+func attachmentIsOwnedVGPU(h sys.Host, a Attachment, opts DetachOpts) bool {
+	if len(opts.OwnedVFs) > 0 {
+		cands := attachmentCandidateBDFs(a)
+		for _, bdf := range cands {
+			if opts.OwnedVFs[bdf] {
+				return true
+			}
+		}
+		if len(cands) == 0 && !opts.ExplicitGPUFilter && (a.ViaMdev || (a.ViaMapping && a.MdevType > 0)) {
+			return true
+		}
+		return false
+	}
+	return isLikelyVGPUAttachment(h, a, opts.FilterPFs, opts.ExplicitGPUFilter)
+}
+
+// attachmentMatchesDetach reports whether a should be detached under opts.
+// Never falls back to match-all when OwnedVFs is empty.
+func attachmentMatchesDetach(h sys.Host, a Attachment, opts DetachOpts) bool {
+	if opts.VF != nil {
+		return a.VF == *opts.VF
+	}
+	return attachmentIsOwnedVGPU(h, a, opts)
 }
 
 func mmio64Reason(largeBAR1, multiVF bool) string {
@@ -764,7 +968,16 @@ func ListOfferedTypes(h sys.Host, cfg config.Config, card CardVFs) []VGPUOffer {
 		}
 	}
 	wantVFs := cfg.VFsFor(card.PF)
-	if card.Device.ID != 0 {
+	if len(card.VFs) > wantVFs {
+		wantVFs = len(card.VFs)
+	}
+	ariActiveOnCard := false
+	if cfg.ARI && card.PF != (devices.BDF{}) {
+		if v, err := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", card.PF.String(), "ari_enabled")); err == nil && v == "1" {
+			ariActiveOnCard = true
+		}
+	}
+	if card.Device.ID != 0 && !ariActiveOnCard && len(card.VFs) <= card.Device.Generation.VFCeiling() {
 		if ceil := card.Device.Generation.VFCeiling(); ceil > 0 && wantVFs > ceil {
 			wantVFs = ceil
 		}
@@ -1132,8 +1345,25 @@ func CheckVFAttachPolicy(target *VMDetail, allVMs []VMInfo, card CardVFs, vf dev
 			continue
 		}
 		for _, a := range other.HostPCIs {
-			if cardVFs[a.VF] {
-				vmsUsingCard[other.ID] = true
+			for _, cand := range attachmentCandidateBDFs(a) {
+				if cardVFs[cand] {
+					vmsUsingCard[other.ID] = true
+					break
+				}
+			}
+			if a.VF == (devices.BDF{}) {
+				if other.Running && a.ViaMapping {
+					for _, cand := range a.MappingBDFs {
+						if cand == vf {
+							res.Warnings = append(res.Warnings, fmt.Sprintf(
+								"WARNING: VF %s belongs to PCI mapping '%s' currently used by running VM '%s' (live VF could not be determined from QEMU process)",
+								vf, a.MappingName, other.ID,
+							))
+							break
+						}
+					}
+				}
+				continue
 			}
 			if a.VF != vf {
 				continue

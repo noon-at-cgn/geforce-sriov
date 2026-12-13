@@ -9,7 +9,7 @@ import (
 // Constants shared with include/gs_devices.h and include/gs_majors.h
 // (verified by TestParityWithCHeader).
 const (
-	Version          = "0.6.3"
+	Version          = "0.6.4"
 	VendorNVIDIA     = 0x10de
 	DefaultVFs       = 4
 	VFsMax           = 32
@@ -41,6 +41,7 @@ const (
 	GenAmpere Generation = iota
 	GenAda
 	GenBlackwell
+	GenUnsupported
 )
 
 func (g Generation) String() string {
@@ -51,9 +52,16 @@ func (g Generation) String() string {
 		return "Ada"
 	case GenBlackwell:
 		return "Blackwell"
+	case GenUnsupported:
+		return "unsupported"
 	default:
 		return "unknown"
 	}
+}
+
+// Supported reports whether g is a supported SR-IOV GPU generation (Ampere, Ada, or Blackwell).
+func (g Generation) Supported() bool {
+	return g == GenAmpere || g == GenAda || g == GenBlackwell
 }
 
 // HiddenCaps reports whether cards of this generation hide their SR-IOV, ARI,
@@ -70,6 +78,9 @@ func (g Generation) ARIDecoding() bool {
 
 // VFCeiling returns the generation's maximum VF count per physical GPU.
 func (g Generation) VFCeiling() int {
+	if !g.Supported() {
+		return 0
+	}
 	if g.ARIDecoding() {
 		return VFsMax
 	}
@@ -111,8 +122,10 @@ type IDRange struct {
 }
 
 // IDRanges holds the D193 generation ID ranges in ascending order.
+// Hopper GH100 (0x2300..0x23ff) is explicitly excluded from Ampere.
 var IDRanges = []IDRange{
-	{First: 0x2200, Last: 0x25ff, Generation: GenAmpere},
+	{First: 0x2200, Last: 0x22ff, Generation: GenAmpere},
+	{First: 0x2400, Last: 0x25ff, Generation: GenAmpere},
 	{First: 0x2600, Last: 0x28ff, Generation: GenAda},
 	{First: 0x2b00, Last: 0x2fff, Generation: GenBlackwell},
 }
@@ -165,11 +178,11 @@ func adaLaptopEntry(id uint16, die, name string, tvfs uint16) Device {
 }
 
 func blackwellEntry(id uint16, die, name string) Device {
-	return Device{ID: id, Generation: GenBlackwell, Listed: true, Die: die, Name: name}
+	return Device{ID: id, TotalVFs: 1, Generation: GenBlackwell, Listed: true, Die: die, Name: name}
 }
 
 func blackwellLaptopEntry(id uint16, die, name string) Device {
-	return Device{ID: id, Generation: GenBlackwell, Laptop: true, Listed: true, Die: die, Name: name}
+	return Device{ID: id, TotalVFs: 1, Generation: GenBlackwell, Laptop: true, Listed: true, Die: die, Name: name}
 }
 
 // deviceTable mirrors gs_devices[] in include/gs_devices.h verbatim.
@@ -454,10 +467,31 @@ func InRange(deviceID uint16) bool {
 	return false
 }
 
+// IsSupported reports whether deviceID is listed in the catalog or falls inside
+// a supported Ampere/Ada/Blackwell generation ID range.
+func IsSupported(deviceID uint16) bool {
+	if _, ok := Lookup(deviceID); ok {
+		return true
+	}
+	return InRange(deviceID)
+}
+
 // Infer returns a D193 generation-inferred Device for an unlisted PCI device ID.
-// Never fails: IDs between ranges map to the nearest generation above, and IDs
-// above the last range map to the newest generation.
+// Pre-Ampere PCI IDs (Kepler/Maxwell/Pascal/Turing/GA100: <= 0x21ff) and Hopper
+// (GH100: 0x2300..0x23ff) return GenUnsupported instead of masquerading as
+// GenAmpere. Future or inter-generation IDs above 0x2200 map to the nearest
+// supported generation above, or the newest generation.
 func Infer(deviceID uint16) Device {
+	if deviceID <= 0x21ff || (deviceID >= 0x2300 && deviceID <= 0x23ff) {
+		return Device{
+			ID:         deviceID,
+			TotalVFs:   0,
+			Generation: GenUnsupported,
+			Listed:     false,
+			Die:        "unsupported",
+			Name:       "Unsupported NVIDIA GPU",
+		}
+	}
 	gen := IDRanges[len(IDRanges)-1].Generation
 	for _, r := range IDRanges {
 		if deviceID <= r.Last {
@@ -466,14 +500,121 @@ func Infer(deviceID uint16) Device {
 		}
 	}
 	if gen.HiddenCaps() {
-		return hiddenRow(deviceID, gen, "unlisted", "NVIDIA GPU", 0, false, false)
+		tvfs := uint16(1)
+		if gen == GenAmpere {
+			tvfs = 16
+		}
+		return hiddenRow(deviceID, gen, "unlisted", "NVIDIA GPU", tvfs, false, false)
 	}
 	return Device{
 		ID:         deviceID,
+		TotalVFs:   1,
 		Generation: gen,
 		Listed:     false,
 		Die:        "unlisted",
 		Name:       "NVIDIA GPU",
+	}
+}
+
+// CatalogVRAMMiB returns the nominal VRAM size in MiB for a known PCI device ID
+// when live VRAM queries (nvidia-smi, BAR0 MMIO, type-table, vgpud.env) are not
+// yet available. For dual-SKU PCI IDs that ship in multiple VRAM variants
+// (for example RTX 5060 Ti 0x2d04, RTX 3060 0x2504/0x2544, RTX 3080 Laptop
+// 0x249c/0x24dc), bar1Bytes disambiguates variants when Resizable BAR is active
+// and returns 0 when ambiguous (ReBAR off / unknown). Returns 0 when unknown.
+func CatalogVRAMMiB(deviceID uint16, bar1Bytes uint64) int {
+	const gib = uint64(1) << 30
+	switch deviceID {
+	// Dual-SKU 8 GiB / 16 GiB PCI IDs (unambiguous only with ReBAR active).
+	case 0x2d04, 0x249c, 0x24dc:
+		if bar1Bytes == 8*gib {
+			return 8192
+		}
+		if bar1Bytes >= 16*gib {
+			return 16384
+		}
+		return 0
+	// RTX 4060 Ti 8 GiB IDs (16 GiB uses dedicated 0x2805); only treat as 16 GiB if BAR1 >= 16 GiB.
+	case 0x2803, 0x2788:
+		if bar1Bytes >= 16*gib {
+			return 16384
+		}
+		return 8192
+	// Dual-SKU RTX 3060 8 GiB / 12 GiB PCI IDs (12 GiB with ReBAR exposes 16 GiB BAR1).
+	case 0x2504, 0x2544:
+		if bar1Bytes == 8*gib {
+			return 8192
+		}
+		if bar1Bytes >= 16*gib {
+			return 12288
+		}
+		return 0
+	// Blackwell desktop & workstation/server.
+	case 0x2bb1, 0x2bb4, 0x2bb5:
+		return 98304 // 96 GiB
+	case 0x2bb3:
+		// RTX PRO 5000 Blackwell ships in 48 GiB (64 GiB ReBAR) and 72 GiB (128 GiB ReBAR) SKUs.
+		if bar1Bytes >= 128*gib {
+			return 73728 // 72 GiB
+		}
+		return 49152 // 48 GiB
+	case 0x2b85, 0x2b87, 0x2c31:
+		return 32768 // 32 GiB
+	case 0x2b8c, 0x2c33, 0x2c34, 0x2c18, 0x2c58, 0x2c38, 0x2c77:
+		return 24576 // 24 GiB
+	case 0x2c02, 0x2c05, 0x2d30, 0x2c19, 0x2c59, 0x2c39, 0x2c79:
+		return 16384 // 16 GiB
+	case 0x2f04, 0x2f18, 0x2f58, 0x2f38:
+		return 12288 // 12 GiB
+	case 0x2d05, 0x2d83, 0x2d18, 0x2d58, 0x2d19, 0x2d59, 0x2d39, 0x2d79, 0x2d98, 0x2dd8, 0x2db8:
+		return 8192 // 8 GiB
+	case 0x2db9, 0x2df9:
+		return 6144 // 6 GiB
+	// Ada desktop, workstation/server & laptop/embedded.
+	case 0x2681, 0x26b1, 0x26b3, 0x26b5, 0x26b7, 0x26b8, 0x26b9, 0x26ba, 0x26bb, 0x26f5:
+		return 49152 // 48 GiB
+	case 0x26b2:
+		return 32768 // 32 GiB
+	case 0x2684, 0x2685, 0x27b1, 0x27b6, 0x27b7, 0x27b8:
+		return 24576 // 24 GiB
+	case 0x2785, 0x27b0, 0x27b2:
+		return 20480 // 20 GiB
+	case 0x2689, 0x2702, 0x2703, 0x2704, 0x2705, 0x2805, 0x28b0, 0x2717, 0x2757, 0x2730, 0x2770:
+		return 16384 // 16 GiB
+	case 0x2709, 0x2782, 0x2783, 0x2786, 0x27a0, 0x27e0, 0x27ba, 0x27fa, 0x27bb, 0x27fb:
+		return 12288 // 12 GiB
+	case 0x2808, 0x2882, 0x2820, 0x2860, 0x28a0, 0x28e0, 0x2838, 0x2878, 0x28b8, 0x28f8:
+		return 8192 // 8 GiB
+	case 0x28a1, 0x28e1, 0x28b9:
+		return 6144 // 6 GiB
+	case 0x2822, 0x28a3, 0x28e3, 0x28ba, 0x28bb:
+		return 4096 // 4 GiB
+	// Ampere desktop, workstation/server & laptop/embedded.
+	case 0x2230, 0x2235:
+		return 49152 // 48 GiB
+	case 0x2203, 0x2204, 0x2231, 0x2233, 0x2236, 0x2237, 0x2238:
+		return 24576 // 24 GiB
+	case 0x2205, 0x2232:
+		return 20480 // 20 GiB
+	case 0x24b0, 0x24b1, 0x25b6, 0x2420, 0x2460, 0x2438, 0x24b6, 0x24ba, 0x24fa:
+		return 16384 // 16 GiB
+	case 0x2208, 0x220a, 0x2487, 0x2501, 0x2503, 0x2509, 0x2571, 0x24b9:
+		return 12288 // 12 GiB
+	case 0x2206, 0x220d, 0x2216:
+		return 10240 // 10 GiB
+	case 0x2207, 0x2414, 0x2482, 0x2484, 0x2486, 0x2488, 0x2489, 0x248a, 0x248c, 0x248d, 0x248e,
+		0x24c7, 0x24c8, 0x24c9, 0x2507, 0x2508, 0x2582, 0x25b0,
+		0x249d, 0x24dd, 0x24a0, 0x24e0, 0x24b7, 0x25ba:
+		return 8192 // 8 GiB
+	case 0x2531, 0x2584, 0x24b8, 0x24bb, 0x2520, 0x2560, 0x2521, 0x2561, 0x25bc, 0x25ac, 0x25ec:
+		return 6144 // 6 GiB
+	case 0x2583, 0x25b2, 0x2523, 0x2563, 0x25a0, 0x25e0, 0x25a2, 0x25a5, 0x25ab, 0x25e2, 0x25e5,
+		0x25a9, 0x25ad, 0x25ed, 0x25b5, 0x25b8, 0x25b9, 0x25bb, 0x25bd, 0x25f9, 0x25fa, 0x25fb:
+		return 4096 // 4 GiB
+	case 0x25a6, 0x25a7, 0x25aa:
+		return 2048 // 2 GiB
+	default:
+		return 0
 	}
 }
 
@@ -485,9 +626,47 @@ func Entry(deviceID uint16) Device {
 	return Infer(deviceID)
 }
 
+// NativeStandardSRIOV reports whether this device exposes SR-IOV natively on
+// the standard PCIe extended capability chain without requiring the Ampere/Ada
+// hidden-capability livepatch or booter ARI arming.
+//
+// Blackwell exposes standard-chain SR-IOV natively. Among hidden-cap
+// generations, only the native Pro/datacenter Ampere PCI IDs present in stock
+// vgpuConfig.xml (0x2230, 0x2231, 0x2233, 0x2235, 0x2236, 0x2238, 0x25b6) and
+// desktop Ada SKUs with table TotalVFs > VFsCeilingHidden expose standard-chain
+// SR-IOV natively. Hidden-cap workstation Ampere *GL SKUs (such as RTX A4500
+// 0x2232, RTX A4000H 0x24b1, RTX A1000 0x25b0, RTX A400 0x25b2, and 0x223f)
+// return false so >4 VFs requires ari=on.
+func (d Device) NativeStandardSRIOV() bool {
+	if !d.Generation.Supported() {
+		return false
+	}
+	if !d.Generation.HiddenCaps() {
+		return true
+	}
+	if d.Laptop {
+		return false
+	}
+	switch d.Generation {
+	case GenAmpere:
+		switch d.ID {
+		case 0x2230, 0x2231, 0x2233, 0x2235, 0x2236, 0x2238, 0x25b6:
+			return true
+		}
+		return false
+	case GenAda:
+		return int(d.TotalVFs) > VFsCeilingHidden
+	default:
+		return false
+	}
+}
+
 // UnlistedWarning formats the standard D193 warning for an unlisted device ID.
 func UnlistedWarning(deviceID uint16) string {
 	d := Infer(deviceID)
+	if !d.Generation.Supported() {
+		return fmt.Sprintf("10de:%04x is not supported (pre-Ampere or Hopper generation; outside every known generation range)", deviceID)
+	}
 	tail := ""
 	if !InRange(deviceID) {
 		tail = " (its device ID is outside every known generation range: the nearest generation above it, or the newest)"

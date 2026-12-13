@@ -7,9 +7,13 @@
 # activation starts it.
 [Unit]
 Description=geforce-sriov: watch Proxmox and libvirt VMs to preserve VF types and parameters
+DefaultDependencies=no
 After=geforce-sriov-activate-finish.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionKernelCommandLine=!geforce_sriov.skip
 ConditionPathExists=|/usr/share/perl5/PVE/QemuServer.pm
-ConditionPathExists=|/run/libvirt/qemu
+ConditionPathExists=|/etc/libvirt
 
 [Path]
 PathChanged=/run/qemu-server

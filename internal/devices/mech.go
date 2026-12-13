@@ -72,7 +72,7 @@ type CardCaps struct {
 	ChainTotalVFs int  // sriov_totalvfs from standard PCI chain without livepatch (0 if absent)
 	LiveTotalVFs  int  // current sriov_totalvfs
 	ARICapable    bool // upstream port forwards ARI & card decodes ARI
-	ARIUnlocked   bool // Ampere/Ada hidden-cap card unlocked via 3-slot ari_plm (standard-chain SR-IOV + ARI)
+	ARIActive     bool // Ampere/Ada hidden-cap card initialized via 3-slot ari_plm (standard-chain SR-IOV + ARI)
 	SRIOVOffset   int  // First VF Offset (4 on Ada/Ampere, 2 on GB206)
 	SRIOVStride   int  // VF Stride (typically 1)
 	OccupiedFns   [4]uint64
@@ -97,11 +97,11 @@ type MechPlan struct {
 func PlanMechs(caps CardCaps, wantVFs int, force MechMask) MechPlan {
 	gen := caps.Device.Generation
 	genCeiling := gen.VFCeiling()
-	ariUnlocked := gen.HiddenCaps() && caps.ARIUnlocked && !force.Has(MechLivepatch)
+	ariActive := gen.HiddenCaps() && caps.ARIActive && !force.Has(MechLivepatch)
 
 	// 1. Livepatch (hidden capability reveal): applicable only on generations with hidden caps
-	// when ARI has not been hardware-unlocked (or when force.<addr>=livepatch explicitly requests fallback).
-	useLivepatch := gen.HiddenCaps() && !ariUnlocked && (caps.ChainTotalVFs == 0 || force.Has(MechLivepatch))
+	// when ARI has not been hardware-enabled (or when force.<addr>=livepatch explicitly requests fallback).
+	useLivepatch := gen.HiddenCaps() && !ariActive && (caps.ChainTotalVFs == 0 || force.Has(MechLivepatch))
 
 	// 2. Identity rewrite: needed when PCI device ID != generation's vGPU target, or forced.
 	target := gen.Target()
@@ -109,10 +109,15 @@ func PlanMechs(caps CardCaps, wantVFs int, force MechMask) MechPlan {
 
 	// 3. Hardware + geometry VF ceiling for this card.
 	maxVFs := genCeiling
-	if ariUnlocked {
-		maxVFs = VFsMax
+	if ariActive {
+		fns := SlotFns
+		maxVFs = VFsCeilingHidden
+		if caps.ARICapable {
+			fns = ARIFns
+			maxVFs = VFsMax
+		}
 		if caps.SRIOVOffset > 0 {
-			geomMax := MaxGeometryVFs(caps.SRIOVOffset, caps.SRIOVStride, FnMask(caps.OccupiedFns), ARIFns, maxVFs)
+			geomMax := MaxGeometryVFs(caps.SRIOVOffset, caps.SRIOVStride, FnMask(caps.OccupiedFns), fns, maxVFs)
 			if geomMax < maxVFs {
 				maxVFs = geomMax
 			}
@@ -166,10 +171,10 @@ func PlanMechs(caps CardCaps, wantVFs int, force MechMask) MechPlan {
 		livepatchVFs = clampedWant
 	} else {
 		hwTotal := caps.ChainTotalVFs
-		if hwTotal == 0 && (!gen.HiddenCaps() || ariUnlocked) {
+		if hwTotal == 0 && (!gen.HiddenCaps() || ariActive) {
 			hwTotal = caps.LiveTotalVFs
 		}
-		if hwTotal == 0 && ariUnlocked {
+		if hwTotal == 0 && (ariActive || !gen.HiddenCaps()) {
 			hwTotal = int(caps.Device.TotalVFs)
 		}
 		needsVFCount := hwTotal > 0 && hwTotal < clampedWant

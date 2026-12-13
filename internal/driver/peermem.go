@@ -15,8 +15,9 @@ import (
 // PeermemOptions configures the optional standalone open-source nvidia-peermem.ko
 // build and installation alongside D1 (DCUnlocks).
 type PeermemOptions struct {
-	DCUnlocks         bool   // only build when DC unlocks (D1) are enabled
+	DCUnlocks         bool   // only build when DC features (D1) are enabled
 	TargetKernel      string // target kernel release (e.g. "7.0.14-16-pve")
+	KDir              string // optional kernel build directory override (defaults to /lib/modules/<TargetKernel>/build)
 	DriverVersion     string // host NVIDIA driver version (e.g. "620.70.04")
 	ScratchDir        string // isolated kbuild scratch dir containing built nvidia.ko and Module.symvers
 	DestDir           string // module install dir; defaults to /lib/modules/<TargetKernel>/updates/dkms
@@ -239,7 +240,10 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 		}
 	}
 
-	kdir := h.RootPath("lib", "modules", opts.TargetKernel, "build")
+	kdir := opts.KDir
+	if kdir == "" {
+		kdir = h.RootPath("lib", "modules", opts.TargetKernel, "build")
+	}
 	headerPath, mofedSymvers := DetectPeermemRDMAHeaders(h, kdir, opts.TargetKernel)
 	if headerPath == "" {
 		return &PeermemResult{
@@ -388,7 +392,18 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 		destExt = ".ko"
 	}
 
-	payload, err := CompressModuleForExt(ctx, h, builtKO, destExt)
+	if _, err := SignKernelModuleIfMOKWithKDir(h, opts.TargetKernel, opts.KDir, builtKO); err != nil {
+		return &PeermemResult{
+			Skipped:     true,
+			SkipReason:  "build_failed",
+			SourceDir:   srcDir,
+			HeaderPath:  headerPath,
+			SymversPath: extraSymvers,
+			Message:     fmt.Sprintf("nvidia-peermem.ko build skipped (non-fatal): sign nvidia-peermem: %v", err),
+		}
+	}
+
+	compressedKO, err := CompressModuleForExt(ctx, h, builtKO, destExt)
 	if err != nil {
 		return &PeermemResult{
 			Skipped:     true,
@@ -407,7 +422,7 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 	} else if _, statErr := h.Lstat(dst); statErr == nil {
 		preExisting = true
 	}
-	if err := h.AtomicWriteFile(dst, payload, 0o644); err != nil {
+	if err := h.AtomicWriteFile(dst, compressedKO, 0o644); err != nil {
 		return &PeermemResult{
 			Skipped:     true,
 			SkipReason:  "build_failed",
@@ -417,7 +432,7 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 			Message:     fmt.Sprintf("nvidia-peermem.ko build skipped (non-fatal): install %s: %v", dst, err),
 		}
 	}
-	_ = recordInstalledHostModule(h, opts.TargetKernel, "nvidia-peermem", dst, payload, preExisting)
+	_ = recordInstalledHostModule(h, opts.TargetKernel, "nvidia-peermem", dst, compressedKO, preExisting)
 	for _, otherExt := range ModuleExtensions {
 		if otherExt == destExt {
 			continue

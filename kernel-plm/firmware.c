@@ -48,12 +48,20 @@ static int build_fw_path(char out[PLM_FW_PATH_MAX], const char *prefix, const ch
 /*
  * CONFIG_FW_CACHE attaches name records to devres even on request_firmware().
  * Scope each request so devres is empty before nvidia probes the card later.
+ * Callers must hold pci_dev_lock(pdev) and verify !pdev->driver so no bound or
+ * probing driver can race with devres_open_group()/devres_release_group().
  */
 static int request_scoped(struct device *dev, const struct firmware **fw, const char *name)
 {
 	void *group;
 	int ret;
 
+	device_lock_assert(dev);
+	if (dev->driver) {
+		dev_err(dev, "geforce_sriov_plm: refusing firmware request %s while driver %s is bound\n",
+			name, dev->driver->name);
+		return -EBUSY;
+	}
 	group = devres_open_group(dev, NULL, GFP_KERNEL);
 	if (!group) {
 		dev_err(dev, "geforce_sriov_plm: asset request failed: %s error=%d\n",

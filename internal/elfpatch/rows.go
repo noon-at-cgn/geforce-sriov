@@ -30,28 +30,28 @@ var adaRevisions = []adaRevision{
 	{"display-idx39", "nvidia host kernel object; on a vGPU host NVIDIA's driver sets one display-engine register bit that a host without vGPU clears, and with it set an Ada or Ampere card's display never starts: the call to the vGPU-host check in that routine becomes xor %eax,%eax (and its relocation R_X86_64_NONE), so the bit keeps the state of a host without vGPU; applied whenever host display is enabled"},
 	{"plugin-gr-caps", "NVIDIA vGPU plugin shared library; bit 2 of byte 1 of the GR caps table the plugin sends a VF's guest is cleared, so guest OpenGL programs no longer pause for about 300 ms at a time: one call (or store) is redirected to a 12-byte (or 19-byte) trampoline in the zero padding after the code segment, which then takes that padding in; the only plugin row"},
 	{"config-accept", "nvidia host kernel object; take the matching configuration path for the mapped device"},
-	{"p2p-kbus-mask", "nvidia host kernel object (R620+, opt-in --p2p); extend KernelBus BAR1/C2C chip mask for Ampere and Ada"},
-	{"p2p-kbus-disp", "nvidia host kernel object (R620+, opt-in --p2p); bind GH100 P2P dispatcher slots for Ampere and Ada"},
-	{"p2p-vma-mask", "nvidia host kernel object (R620+, opt-in --p2p); extend VirtMemAllocator BAR1 P2P DMA mapping mask for Ampere and Ada"},
-	{"p2p-vgx-bar1", "nvidia host kernel object (R620+, opt-in --p2p); lift hypervisorIsVgxHyper Static BAR1 refusal on vGPU host PF"},
-	{"p2p-status-clean", "nvidia host kernel object (R620+, opt-in --p2p); store BIF_P2P_NOT_OVERRIDEN sentinel and clear disable flags cleanly"},
-	{"p2p-cap-allow", "nvidia host kernel object (R620+, opt-in --p2p); bypass GeForce 0x20800ab8 refusal to return DataCenter OK tuple"},
-	{"p2p-cross-gen", "nvidia host kernel object (R620+, opt-in --p2p=cross); NOP arch and impl equality branches in areGpusP2PCompatible (IsMobile intact)"},
-	{"p2p-cpu-allow", "nvidia host kernel object (R620+, opt-in --p2p); bypass BAR1 P2P host CPU whitelist so non-SPR/Ryzen hosts upgrade to BAR1 P2P"},
-	{"p2p-hshub-ada", "nvidia host kernel object (R620+, opt-in --p2p); extend HSHUB no-op stub mask for non-NVLink Ada (0x3d root-cause fix)"},
-	{"p2p-sriov-gfid", "nvidia host kernel object (R620+, opt-in --p2p); allow PF client-level calls (NV0000/NV50_P2P/UVM) to return gfid=0 when IS_SRIOV_ENABLED=1 (VF Device GFID isolation intact)"},
+	{"p2p-kbus-mask", "nvidia host kernel object (R580+/R620+, --p2p); extend KernelBus BAR1/C2C chip mask for Ampere and Ada"},
+	{"p2p-kbus-disp", "nvidia host kernel object (R580+/R620+, --p2p); bind GH100 P2P dispatcher slots for Ampere and Ada"},
+	{"p2p-vma-mask", "nvidia host kernel object (R580+/R620+, --p2p); extend VirtMemAllocator BAR1 P2P DMA mapping mask for Ampere and Ada"},
+	{"p2p-vgx-bar1", "nvidia host kernel object (R580.82+/R620+, --p2p); lift hypervisorIsVgxHyper Static BAR1 refusal on vGPU host PF"},
+	{"p2p-status-clean", "nvidia host kernel object (R580+/R620+, --p2p); store BIF_P2P_NOT_OVERRIDEN sentinel and clear disable flags cleanly"},
+	{"p2p-cap-allow", "nvidia host kernel object (R580+/R620+, --p2p); allow P2P capability query on GeForce PCI IDs (0x20800ab8) to return DataCenter OK tuple"},
+	{"p2p-cross-gen", "nvidia host kernel object (R580+/R620+, --p2p=cross); NOP arch and impl equality branches in areGpusP2PCompatible (IsMobile intact)"},
+	{"p2p-cpu-allow", "nvidia host kernel object (R580+/R620+, --p2p); skip host CPU allowlist gate for BAR1 P2P so non-SPR/Ryzen hosts upgrade to BAR1 P2P"},
+	{"p2p-hshub-ada", "nvidia host kernel object (R580+/R620+, --p2p); extend HSHUB no-op stub mask for non-NVLink Ada (0x3d root-cause fix)"},
+	{"p2p-sriov-gfid", "nvidia host kernel object (R580+/R620+, --p2p); allow PF client-level calls (NV0000/NV50_P2P/UVM) to return gfid=0 when IS_SRIOV_ENABLED=1 (VF Device GFID isolation intact)"},
 	{"vf-count-cfg", "nvidia host kernel object; redirect kbifCacheVFInfo_TU102 from PCIe config read to busCfgCycle vtable slot so TotalVFs matches the card's native SR-IOV capability"},
 	{"vgpu-live-migration", "nvidia host kernel object; NOP the allowlist branch in vgpuMgrCheckPgpuMigrationSupport so live migration checks accept the GPU"},
 	{"dc-info-tesla", "nvidia host kernel object; return 1 for NV2080_CTRL_CMD_GPU_GET_INFO_V2 index 0x11 on bare-metal PF without altering internal OBJGPU branding"},
 	{"dc-bw-atomics", "nvidia host kernel object; return true in kbifAllowGpuReqPcieAtomics_GB202 for Blackwell PCIe requester atomics"},
 	{"dc-bw-cto", "nvidia host kernel object (R580.178.04+/R620+); NOP the gpuIsGeforceBranded early return in kbifUpdateCplToWar5656465_GB202 so Blackwell PCIe Completion Timeout widens to rangeC (260-900 ms)"},
 	{"dc-brand-quadro", "nvidia host kernel object; set bit 0 in NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS for bare-metal workstation capabilities"},
-	{"dc-gr-ws-caps", "nvidia host kernel object; take the workstation OBJGR path in grStatePreInitLocked (MAXCLIPS=8 and bypass GeForce GR cap masking) without altering internal pGpu->bIsQuadro, and clear grCaps.capsTbl[1] bit 2 in grInitCaps to prevent 311 ms OpenGL stalls"},
+	{"dc-gr-ws-caps", "nvidia host kernel object; take the workstation OBJGR path in grStatePreInitLocked (MAXCLIPS=8 and skip GeForce GR cap masking) without altering internal pGpu->bIsQuadro, and clear grCaps.capsTbl[1] bit 2 in grInitCaps to prevent 311 ms OpenGL stalls"},
 	{"dc-w2-present-pace", "nvidia host kernel object; NOP the bIsQuadro early-skip branch in the Quadro GR hardware register HAL (GPCS+0x800[21] & ap4+0x10[23]) on Ampere/Ada/Blackwell"},
 	{"dc-nvenc-unlimited", "nvidia host kernel object; return NV_TRUE in RMCTRL 0x20808165 (bNvencUnlimited) to lift the consumer concurrent NVENC session cap"},
 	{"dc-cuda-p0-clocks", "nvidia host kernel object; skip VBIOS PSTATE_FLAG_CUDA_SAFE P2 downclock clamp (CUDA_MAX 0x8f) while preserving idle P8 and thermal/power caps"},
 	{"mig-gpu-prop", "nvidia host kernel object; extend PDB_PROP_GPU_MIG_SUPPORTED chip mask to Blackwell consumer dies (GB202..GB207 only)"},
-	{"mig-validate", "nvidia host kernel object; bypass the fuse refusal branch in gpuValidateMIGSupport_GB202 to jump directly to return 1"},
+	{"mig-validate", "nvidia host kernel object; return supported from gpuValidateMIGSupport_GB202 by jumping directly to return 1"},
 	{"mig-skyline", "nvidia host kernel object; enable GraphicsManager grmgrInitSkyline HAL binding across Blackwell dies"},
 	{"mig-gb206-table", "nvidia host kernel object (R620+); route GB206/GB207 MIGManager swizzId span lookup to the GB205 1-GR leaf HAL"},
 	{"mig-ugpu-mask", "nvidia host kernel object (R620+); narrow GraphicsManager NVOC uGPU=4 chip bitmask (0xfa -> 0x02) so GB205/GB206/GB207 bind to the 2-uGPU HAL"},
@@ -62,6 +62,21 @@ var adaRevisions = []adaRevision{
 	{"mig-vf-gi-fallback", "nvidia host kernel object (R620+); reuse the dead-assert tail in kmigmgrGetInstanceRefFromDevice so stock VF guests resolve their assigned MIG GI/CI via pDevice->pKHVD->swizzId while host clients keep original 0x57 behavior"},
 	{"mig-rollback-status", "nvidia host kernel object (R620+); preserve non-zero rollback status across the shared cleanup path in migmgrSetMIGState so failed bEnable=1 returns its error (for example NV_ERR_STATE_IN_USE 0x63) instead of fake NV_OK"},
 	{"het-shortfall", "nvidia host kernel object; NOP the pmaGetLargestFree shortfall branch in kvgpumgrSetSupportedPlacementIds so exact-GiB consumer cards keep heterogeneous mixed-size support"},
+	{"swrl-overrun-guard", "nvidia host kernel object (Closed CPU-RM R580/R615/R620); lazy-initialize maxCumulativePreemptionTime (and elasticUnit on R615/R620) on Tick 1 and clamp overrun targetTimeSlice (>0) and saturating uint64 debt deduction"},
+	{"host-scrub-on-free", "nvidia host kernel object (Closed CPU-RM R580/R620); NOP the HOST_VGPU bScrubOnFreeEnabled=0 branches in memmgrScrubRegistryOverrides_{GA100,GM107} and suppress PMA_ALLOCATE_TURN_BLACKLIST_OFF in _vidmemPmaAllocate so VIDMEM_ALLOCS_ARE_CLEARED stays enabled without blocking vGPU guest FB allocations"},
+	{"swrl-pf-maxcount", "nvidia host kernel object (Closed CPU-RM R580/R615/R620); allow schedSwSetMaxCount to resize numSwrl and update timeslice/thresholds when only host PF (swrlId 0) is active"},
+	{"sriov-pf-ctx-hostdev", "nvidia host kernel object (Closed CPU-RM R580/R620); allow PF non-Device calling contexts in vgpuGetCallingContextHostVgpuDevice to return NV_OK with NULL when SR-IOV Full is enabled"},
+	{"sriov-pf-ctx-plugin", "nvidia host kernel object (Closed CPU-RM R580/R620); allow PF non-Device calling contexts in vgpuIsCallingContextPlugin to return NV_OK with NV_FALSE when SR-IOV Full is enabled"},
+	{"pf-pma-client-ptables", "nvidia host kernel object (Closed CPU-RM R580/R620); preserve bClientPageTablesPmaManaged=NV_TRUE on HOST_VGPU in memmgrInitPma"},
+	{"vgx-rc-watchdog-restore", "nvidia host kernel object (Closed CPU-RM R580/R620); NOP the unconditional RmRcWatchdog=0 write in initVGXSpecificRegistry so host PF RC watchdog recovery remains active"},
+	{"vgx-power-feature-restore", "nvidia host kernel object (Closed CPU-RM R580/R620); NOP the unconditional RMPowerFeature=0x55455555 write in initVGXSpecificRegistry while preserving the interleaved prologue"},
+	{"vgx-force-p2p-restore", "nvidia host kernel object (Closed CPU-RM R580/R620); NOP the unconditional ForceP2P=0 write in initVGXSpecificRegistry so native PCIe/NVLink P2P stays active even when --p2p off"},
+	{"vgx-timeout-restore", "nvidia host kernel object (Closed CPU-RM R580/R620); restore stock 4.0 s interactive and 30.0 s compute RM global timeouts in osGetTimeoutParams instead of the 1.8 s VGX clamp"},
+	{"vgx-primary-device-restore", "nvidia host kernel object (Closed CPU-RM R580/R620, display-gated); restore PDB_PROP_GPU_PRIMARY_DEVICE on os_is_vgx_hyper while keeping IS_VIRTUAL and display fuse checks intact"},
+	{"display-deferred-vblank", "nvidia host kernel object (Closed CPU-RM R580/R620, display-gated); run kdispServiceLowLatencyIntrs_HAL deferred VBlank servicing in _gpuLocksReleaseHandleDeferredWork on vGPU hosts"},
+	{"display-nvfbc-host", "nvidia host kernel object (Closed CPU-RM R580/R620, display-gated); fall back to stock host PF session initialization in nvfbcsessionConstruct_IMPL when caller PID is not a vGPU VM"},
+	{"pf-nonsriov-raw-cbc", "nvidia host kernel object (Closed CPU-RM R580/R620); NOP the hypervisorIsVgxHyper 1:1 comptagline override in memsysInitComptaglineAllocationMode so non-SR-IOV secondary GPUs keep 1:4 raw-mode CBC"},
+	{"pf-profiling-admin-policy", "nvidia host kernel object (Closed CPU-RM R580/R620); skip the VGX+SR-IOV forced CAP_PERFMON gate on host PF profiling RMCTRLs (0x20801230/0x20801237) so NVreg_RestrictProfilingToAdminUsers=0 works like stock desktop drivers"},
 }
 
 const adaChainCount = 3
@@ -138,13 +153,19 @@ func findWindow(rowName string, obj *relocObj, windows []rowWindow, edit rowEdit
 func makeWindowSite(rowName string, obj *relocObj, w rowWindow, edit rowEdit, m windowMatch) *PatchSite {
 	textOff := m.textOffset + uint64(edit.offset)
 	width := len(edit.patched)
+	var oldBytes []byte
+	if m.state == 0 {
+		oldBytes = append([]byte(nil), obj.text[textOff:textOff+uint64(width)]...)
+	} else {
+		oldBytes = append([]byte(nil), w.code[edit.offset:edit.offset+width]...)
+	}
 	site := &PatchSite{
 		Name:       rowName,
 		FileOffset: obj.textOff + textOff,
 		TextOffset: textOff,
 		Width:      width,
 		Patched:    m.state == 1,
-		OldBytes:   append([]byte(nil), w.code[edit.offset:edit.offset+width]...),
+		OldBytes:   oldBytes,
 		NewBytes:   append([]byte(nil), edit.patched...),
 	}
 	if fn, ok := obj.functionAt(m.textOffset); ok {
@@ -801,7 +822,44 @@ func locateIdx39(obj *relocObj) (*PatchSite, error) {
 
 // ------------------------------------------------------------ Dispatch & Public API
 
+func verifySiteNoRelocOverlap(obj *relocObj, site *PatchSite) error {
+	if err := checkNoRelocOverlapExcluding(obj, site.TextOffset, site.Width, site.Name, site.allRelaOffsets()); err != nil {
+		return err
+	}
+	if site.site2 != 0 {
+		w2 := site.Width
+		n2 := site.Name + "-site2"
+		if site.Name == "ada-slot" {
+			w2 = slotHeapWidth
+			n2 = "ada-slot-heap"
+		} else if site.Name == "p2p-cross-gen" {
+			n2 = "p2p-cross-gen-impl"
+		}
+		if err := checkNoRelocOverlap(obj, site.site2TextOffset, w2, n2); err != nil {
+			return err
+		}
+	}
+	for i := range site.extraSites {
+		es := &site.extraSites[i]
+		if err := checkNoRelocOverlapExcluding(obj, es.TextOffset, es.Width, es.Name, es.allRelaOffsets()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func locateObjectRow(obj *relocObj, rowName string) (*PatchSite, error) {
+	site, err := locateObjectRowRaw(obj, rowName)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifySiteNoRelocOverlap(obj, site); err != nil {
+		return nil, err
+	}
+	return site, nil
+}
+
+func locateObjectRowRaw(obj *relocObj, rowName string) (*PatchSite, error) {
 	switch rowName {
 	case "scheduler":
 		return locateScheduler(obj)
@@ -893,6 +951,36 @@ func locateObjectRow(obj *relocObj, rowName string) (*PatchSite, error) {
 		return locateMIGRollbackStatus(obj)
 	case "het-shortfall":
 		return locateHetShortfall(obj)
+	case "swrl-overrun-guard":
+		return locateSwrlOverrunGuard(obj)
+	case "host-scrub-on-free":
+		return locateHostScrubOnFree(obj)
+	case "swrl-pf-maxcount":
+		return locateSwrlPFMaxCount(obj)
+	case "sriov-pf-ctx-hostdev":
+		return locateSriovPFCtxHostDev(obj)
+	case "sriov-pf-ctx-plugin":
+		return locateSriovPFCtxPlugin(obj)
+	case "pf-pma-client-ptables":
+		return locatePFPMAClientPTables(obj)
+	case "vgx-rc-watchdog-restore":
+		return locateVgxRCWatchdogRestore(obj)
+	case "vgx-power-feature-restore":
+		return locateVgxPowerFeatureRestore(obj)
+	case "vgx-force-p2p-restore":
+		return locateVgxForceP2PRestore(obj)
+	case "vgx-timeout-restore":
+		return locateVgxTimeoutRestore(obj)
+	case "vgx-primary-device-restore":
+		return locateVgxPrimaryDeviceRestore(obj)
+	case "display-deferred-vblank":
+		return locateDisplayDeferredVblank(obj)
+	case "display-nvfbc-host":
+		return locateDisplayNvFBCHost(obj)
+	case "pf-nonsriov-raw-cbc":
+		return locatePFNonSriovRawCBC(obj)
+	case "pf-profiling-admin-policy":
+		return locatePfProfilingAdminPolicy(obj)
 	default:
 		return nil, fmt.Errorf("no revision named %s", rowName)
 	}
@@ -907,6 +995,12 @@ func isObjectRowName(name string) bool {
 		"dc-w2-present-pace", "dc-nvenc-unlimited", "dc-cuda-p0-clocks",
 		"mig-gpu-prop", "mig-validate", "mig-skyline", "mig-gb206-table", "mig-ugpu-mask", "mig-swizzid-skip", "mig-smc-devid", "mig-gi-create", "mig-gi-delete", "mig-vf-gi-fallback", "mig-rollback-status",
 		"het-shortfall",
+		"swrl-overrun-guard", "host-scrub-on-free", "swrl-pf-maxcount",
+		"sriov-pf-ctx-hostdev", "sriov-pf-ctx-plugin",
+		"pf-pma-client-ptables", "vgx-rc-watchdog-restore", "vgx-power-feature-restore",
+		"vgx-force-p2p-restore", "vgx-timeout-restore",
+		"vgx-primary-device-restore", "display-deferred-vblank", "display-nvfbc-host",
+		"pf-nonsriov-raw-cbc", "pf-profiling-admin-policy",
 		"p2p-kbus-mask", "p2p-kbus-disp", "p2p-vma-mask", "p2p-vgx-bar1",
 		"p2p-status-clean", "p2p-cap-allow", "p2p-cross-gen",
 		"p2p-cpu-allow", "p2p-hshub-ada", "p2p-sriov-gfid":
@@ -1135,11 +1229,11 @@ func PlanRows(plan PatchPlan) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p2pMode != P2POff && plan.Major < 620 {
-		return nil, fmt.Errorf("--p2p %s currently requires host driver R620+ (620.x); R%d P2P rows are not supported", p2pMode, plan.Major)
+	if p2pMode != P2POff && plan.Major != 580 && plan.Major < 620 {
+		return nil, fmt.Errorf("--p2p %s requires host driver R580+ (580.x or 620.x); R%d P2P rows are not supported", p2pMode, plan.Major)
 	}
 
-	planned := make([]string, 0, 16)
+	planned := make([]string, 0, 32)
 	if !plan.SkipBinaryScheduler {
 		planned = append(planned, "scheduler")
 	}
@@ -1153,14 +1247,16 @@ func PlanRows(plan PatchPlan) ([]string, error) {
 	if plan.Major >= 620 {
 		planned = append(planned, "config-accept")
 	}
+	planned = append(planned, ConsumerPFBaselineRows()...)
 	if plan.KeepBootDisplay {
 		planned = append(planned, "display-idx39")
+		planned = append(planned, ConsumerPFDisplayRows()...)
 	}
 	if plan.LiveMigration {
 		planned = append(planned, "vgpu-live-migration")
 	}
 	if plan.DCUnlocks {
-		planned = append(planned, DCUnlockRows...)
+		planned = append(planned, DCFeatureRows...)
 	}
 	if plan.BlackwellMIG {
 		if plan.Major >= 620 {
@@ -1174,11 +1270,11 @@ func PlanRows(plan PatchPlan) ([]string, error) {
 	}
 	switch p2pMode {
 	case P2POn:
-		planned = append(planned, P2PSameGenRows...)
+		planned = append(planned, P2PDeltaSameGenRows()...)
 	case P2PCross:
-		planned = append(planned, P2PCrossGenRows...)
+		planned = append(planned, P2PDeltaCrossGenRows()...)
 	}
-	return planned, nil
+	return DeduplicateRows(planned), nil
 }
 
 // PatchObject validates ALL planned rows against the input nv-kernel.o_binary
@@ -1204,6 +1300,7 @@ func PatchObject(data []byte, plan PatchPlan) (*PatchResult, error) {
 }
 
 func applyPlannedRows(data []byte, obj *relocObj, plan PatchPlan, planned []string) (*PatchResult, error) {
+	planned = DeduplicateRows(planned)
 	// Phase 1: Locate and validate EVERY planned row before mutating a single byte.
 	located := make([]*PatchSite, 0, len(planned))
 	allSites := make([]PatchSite, 0, len(planned)+2)
@@ -1214,6 +1311,11 @@ func applyPlannedRows(data []byte, obj *relocObj, plan PatchPlan, planned []stri
 			if name == "dc-bw-cto" && plan.Major < 620 && errors.Is(err, errNotFound) {
 				// kbifUpdateCplToWar5656465_GB202 (WAR 5656465) was introduced in R580.178.04+;
 				// skip cleanly on older R580 builds where the function does not exist.
+				continue
+			}
+			if name == "p2p-vgx-bar1" && plan.Major < 620 && errors.Is(err, errNotFound) && hasR580StaticBar1WithoutVGX(obj) {
+				// Early R580.65.05 predates NVIDIA's hypervisorIsVgxHyper() refusal inside
+				// kbusIsStaticBar1Supported_TU102; skip cleanly when that exact stock shape is verified.
 				continue
 			}
 			return nil, fmt.Errorf("row %s: %w", name, err)
@@ -1271,8 +1373,12 @@ func applyPlannedRows(data []byte, obj *relocObj, plan PatchPlan, planned []stri
 		}
 	}
 
-	// Verify no two planned sites overlap.
+	// Verify no planned site overlaps any undeclared live .rela.text relocation
+	// and no two sites overlap.
 	for i := 0; i < len(allSites); i++ {
+		if err := checkNoRelocOverlapExcluding(obj, allSites[i].TextOffset, allSites[i].Width, allSites[i].Name, allSites[i].allRelaOffsets()); err != nil {
+			return nil, fmt.Errorf("row %s: %w", allSites[i].Name, err)
+		}
 		aStart := allSites[i].FileOffset
 		aEnd := aStart + uint64(allSites[i].Width)
 		for j := i + 1; j < len(allSites); j++ {

@@ -6,7 +6,7 @@ All Ampere, Ada, and Blackwell GPUs are supported across desktop, workstation, a
 
 - [Generations and targets](#generations-and-targets)
 - [Status of every row](#status-of-every-row)
-- [Unlisted cards (D193)](#unlisted-cards-d193)
+- [Unlisted cards](#unlisted-cards)
 - [Mixing generations on one host](#mixing-generations-on-one-host)
 - [Full device table (217 GPUs)](#full-device-table-217-gpus)
 
@@ -21,7 +21,7 @@ flowchart LR
 
 | Generation | Listed GPUs | PCI ID range | Presented to NVIDIA vGPU as | Max VFs | Guide |
 |---|---:|---|---|---|----|
-| **Ampere** | 114 (64 desktop, 50 laptop) | `10de:2200` to `10de:25ff` | RTX A6000 (`10de:2230`) | 16 native (32 helper; 4 legacy) | [Ampere](ampere.md) |
+| **Ampere** | 114 (64 desktop, 50 laptop) | `10de:2200..22ff`, `10de:2400..25ff` (excludes Hopper `2300..23ff`) | RTX A6000 (`10de:2230`) | 16 native (32 helper; 4 legacy) | [Ampere](ampere.md) |
 | **Ada** | 62 (36 desktop, 26 laptop) | `10de:2600` to `10de:28ff` | RTX 6000 Ada (`10de:26b1`) | 32 via ARI (4 legacy) | [Ada](ada.md) |
 | **Blackwell** | 41 (19 desktop, 22 laptop) | `10de:2b00` to `10de:2fff` | RTX PRO 6000 Blackwell (`10de:2bb5`) | 32 | [Blackwell](blackwell.md) |
 
@@ -38,13 +38,13 @@ Every listed card is supported on any R580 (`580.x`) or R620 (`620.x`) host driv
 
 Have one of these cards? Run `sudo geforce-sriov report` and file a [compatibility report](compatibility.md) whether it works or not.
 
-## Unlisted cards (D193)
+## Unlisted cards
 
 The device table is not a hard allowlist. Any NVIDIA GPU not in the 217-row table is inferred from its PCI device ID range:
 
 | PCI device ID range | Inferred generation | Max VFs | Target |
 |---|---|---|---|
-| `10de:2200` to `10de:25ff` | Ampere | 16 native (32 helper; 4 legacy) | RTX A6000 (`10de:2230`) |
+| `10de:2200..22ff`, `10de:2400..25ff` (excludes Hopper `2300..23ff`) | Ampere | 16 native (32 helper; 4 legacy) | RTX A6000 (`10de:2230`) |
 | `10de:2600` to `10de:28ff` | Ada | 32 via ARI (4 legacy) | RTX 6000 Ada (`10de:26b1`) |
 | `10de:2b00` to `10de:2fff` | Blackwell | 32 | RTX PRO 6000 Blackwell (`10de:2bb5`) |
 

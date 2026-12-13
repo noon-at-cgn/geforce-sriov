@@ -20,7 +20,7 @@
  * 1. Standard-chain VF-count PFs (vfcount_bdfs / blackwell_bdfs, vfcount_vfs /
  *    blackwell_vfs, 1-32 VFs):
  *    For PFs whose standard extended capability chain already links SR-IOV
- *    (Blackwell, Rubin, and ARI-unlocked Ampere/Ada), bus->ops->read() raises
+ *    (Blackwell, Rubin, and ARI-enabled Ampere/Ada), bus->ops->read() raises
  *    InitialVFs and TotalVFs (1, 2, or 4-byte reads overlapping
  *    sriov_pos + PCI_SRIOV_INITIAL_VF) via gs_vf_raise() to that PF's
  *    configured count (never raising hardware 0 and never lowering hardware
@@ -50,13 +50,15 @@
  *
  * Locking discipline inside bus->ops->{read,write}:
  *    Under CONFIG_PCI_LOCKLESS_CONFIG (x86), pci_bus_read_config_* runs
- *    locklessly inside RCU, whereas pci_user_read_config_* and non-x86 arches
- *    hold raw_spin_lock_irqsave(&pci_lock). Therefore gs_ops_read() and
- *    gs_ops_write() never mutate bus->ops, never sleep, never printk, and
- *    never re-enter pci_read_config_* / pci_bus_read_config_* — all hardware
- *    accesses go directly through slot->orig_ops->{read,write}(). Each hooked
- *    bus gets its own static struct pci_ops copy preserving orig_ops->map_bus
- *    and orig_ops->add_bus for ARM64/ECAM compatibility.
+ *    locklessly (without pci_lock or rcu_read_lock), whereas
+ *    pci_user_read_config_* and non-x86 arches hold raw_spin_lock_irqsave(&pci_lock).
+ *    Therefore gs_ops_read() and gs_ops_write() never mutate bus->ops, never
+ *    sleep, never printk, and never re-enter pci_read_config_* /
+ *    pci_bus_read_config_* — all hardware accesses go directly through
+ *    slot->orig_ops->{read,write}(). Each hooked bus gets its own static
+ *    struct pci_ops copy initialized from *orig_ops to preserve map_bus and
+ *    any future kernel callbacks (add_bus and remove_bus are wrapped to keep
+ *    child buses on orig_ops and clear removed buses).
  *
  * Unload: disable VFs first, then rmmod geforce_sriov. The MSI-X hide bit is
  * volatile (reset by FLR, secondary-bus reset or cold boot) and is not
@@ -86,7 +88,7 @@
 
 #include "gs_devices.h"
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0) && !(defined(RHEL_MAJOR) && RHEL_MAJOR >= 9)
 #error "geforce_sriov supports Linux 5.15 and later"
 #endif
 #if !IS_ENABLED(CONFIG_PCI_IOV)
@@ -137,7 +139,7 @@ MODULE_PARM_DESC(vfcount_vfs, "VFs shown for standard-chain PFs in vfcount_bdfs 
 
 static char *vfcount_bdfs = "";
 module_param(vfcount_bdfs, charp, 0444);
-MODULE_PARM_DESC(vfcount_bdfs, "Optional: 1-32 comma-separated standard-chain PFs dddd:bb:ss.0 (Blackwell, Rubin, ARI-unlocked Ada/Ampere) whose TotalVFs/InitialVFs are raised (generalized alias for blackwell_bdfs)");
+MODULE_PARM_DESC(vfcount_bdfs, "Optional: 1-32 comma-separated standard-chain PFs dddd:bb:ss.0 (Blackwell, Rubin, ARI-enabled Ada/Ampere) whose TotalVFs/InitialVFs are raised (generalized alias for blackwell_bdfs)");
 
 static char *pf_vfs = "";
 module_param(pf_vfs, charp, 0444);
@@ -195,7 +197,7 @@ static int gs_hw_totalvfs_set(const char *val, const struct kernel_param *kp)
 
 static int gs_hw_totalvfs_get(char *buf, const struct kernel_param *kp)
 {
-	unsigned int i, n = READ_ONCE(gs_npfs);
+	unsigned int i, n = smp_load_acquire(&gs_npfs);
 	int len = 0;
 
 	for (i = 0; i < n; i++) {
@@ -224,7 +226,7 @@ MODULE_PARM_DESC(hw_totalvfs, "Read-only pre-hook hardware TotalVFs per configur
 
 static struct gs_bus_hook *gs_find_bus_hook(const struct pci_bus *bus)
 {
-	unsigned int i, n = READ_ONCE(gs_nbuses);
+	unsigned int i, n = smp_load_acquire(&gs_nbuses);
 
 	for (i = 0; i < n; i++)
 		if (READ_ONCE(gs_buses[i].bus) == bus)
@@ -232,9 +234,21 @@ static struct gs_bus_hook *gs_find_bus_hook(const struct pci_bus *bus)
 	return NULL;
 }
 
+static struct gs_bus_hook *gs_find_hook_by_ops(const struct pci_ops *ops)
+{
+	unsigned int i, n = smp_load_acquire(&gs_nbuses);
+
+	if (!ops)
+		return NULL;
+	for (i = 0; i < n; i++)
+		if (&gs_buses[i].ops == ops)
+			return &gs_buses[i];
+	return NULL;
+}
+
 static struct gs_pf *gs_find_pf(const struct pci_bus *bus, unsigned int devfn)
 {
-	unsigned int i, n = READ_ONCE(gs_npfs);
+	unsigned int i, n = smp_load_acquire(&gs_npfs);
 
 	for (i = 0; i < n; i++)
 		if (READ_ONCE(gs_pfs[i].bus) == bus &&
@@ -298,7 +312,21 @@ static int gs_ops_read(struct pci_bus *bus, unsigned int devfn,
 	smp_mb__after_atomic();
 
 	bh = gs_find_bus_hook(bus);
-	if (!bh || !bh->orig_ops) {
+	if (!bh) {
+		const struct pci_ops *cur_ops = READ_ONCE(bus->ops);
+
+		bh = gs_find_hook_by_ops(cur_ops);
+		if (bh && bh->orig_ops) {
+			ret = bh->orig_ops->read(bus, devfn, where, size, val);
+		} else if (cur_ops && cur_ops->read &&
+			   cur_ops->read != gs_ops_read) {
+			ret = cur_ops->read(bus, devfn, where, size, val);
+		} else {
+			ret = PCIBIOS_DEVICE_NOT_FOUND;
+		}
+		goto out;
+	}
+	if (!bh->orig_ops) {
 		ret = PCIBIOS_DEVICE_NOT_FOUND;
 		goto out;
 	}
@@ -394,7 +422,21 @@ static int gs_ops_write(struct pci_bus *bus, unsigned int devfn,
 	smp_mb__after_atomic();
 
 	bh = gs_find_bus_hook(bus);
-	if (!bh || !bh->orig_ops) {
+	if (!bh) {
+		const struct pci_ops *cur_ops = READ_ONCE(bus->ops);
+
+		bh = gs_find_hook_by_ops(cur_ops);
+		if (bh && bh->orig_ops) {
+			ret = bh->orig_ops->write(bus, devfn, where, size, val);
+		} else if (cur_ops && cur_ops->write &&
+			   cur_ops->write != gs_ops_write) {
+			ret = cur_ops->write(bus, devfn, where, size, val);
+		} else {
+			ret = PCIBIOS_DEVICE_NOT_FOUND;
+		}
+		goto out;
+	}
+	if (!bh->orig_ops) {
 		ret = PCIBIOS_DEVICE_NOT_FOUND;
 		goto out;
 	}
@@ -420,19 +462,60 @@ out:
 	return ret;
 }
 
+static int gs_ops_add_bus(struct pci_bus *bus)
+{
+	struct gs_bus_hook *bh;
+	struct pci_ops *orig = NULL;
+	int ret = 0;
+
+	atomic_inc(&gs_in_flight);
+	smp_mb__after_atomic();
+
+	bh = gs_find_hook_by_ops(READ_ONCE(bus->ops));
+	if (bh) {
+		orig = bh->orig_ops;
+		if (bus != READ_ONCE(bh->bus) && orig)
+			pci_bus_set_ops(bus, orig);
+	}
+	if (orig && orig->add_bus)
+		ret = orig->add_bus(bus);
+
+	smp_mb__before_atomic();
+	atomic_dec(&gs_in_flight);
+	return ret;
+}
+
 static void gs_ops_remove_bus(struct pci_bus *bus)
 {
-	struct gs_bus_hook *bh = gs_find_bus_hook(bus);
-	struct pci_ops *orig = bh ? bh->orig_ops : NULL;
-	unsigned int i, n = READ_ONCE(gs_npfs);
+	struct gs_bus_hook *bh;
+	struct pci_ops *orig = NULL;
+	unsigned int i, n;
 
-	if (bh)
+	atomic_inc(&gs_in_flight);
+	smp_mb__after_atomic();
+
+	bh = gs_find_bus_hook(bus);
+	if (bh) {
+		orig = bh->orig_ops;
 		WRITE_ONCE(bh->bus, NULL);
-	for (i = 0; i < n; i++)
-		if (READ_ONCE(gs_pfs[i].bus) == bus)
-			WRITE_ONCE(gs_pfs[i].bus, NULL);
-	if (orig && orig->remove_bus)
-		orig->remove_bus(bus);
+		n = smp_load_acquire(&gs_npfs);
+		for (i = 0; i < n; i++)
+			if (READ_ONCE(gs_pfs[i].bus) == bus)
+				WRITE_ONCE(gs_pfs[i].bus, NULL);
+	} else {
+		bh = gs_find_hook_by_ops(READ_ONCE(bus->ops));
+		if (bh)
+			orig = bh->orig_ops;
+	}
+	if (orig) {
+		if (READ_ONCE(bus->ops) != orig)
+			pci_bus_set_ops(bus, orig);
+		if (orig->remove_bus)
+			orig->remove_bus(bus);
+	}
+
+	smp_mb__before_atomic();
+	atomic_dec(&gs_in_flight);
 }
 
 /* ----------------------------------------------------------- MSI-X unhide */
@@ -506,6 +589,10 @@ static int gs_unhide_msix_locked(struct pci_dev *pf, const struct gs_device *e,
 	if (ret) {
 		pci_err(pf, KBUILD_MODNAME ": config read failed (%d)\n", ret);
 		return pcibios_err_to_errno(ret);
+	}
+	if (id == 0xff && flags == 0xffff && cya == ~0U) {
+		pci_err(pf, KBUILD_MODNAME ": device config space inaccessible (all-ones read)\n");
+		return -ENODEV;
 	}
 	if (id != PCI_CAP_ID_MSIX) {
 		pci_warn(pf, KBUILD_MODNAME ": no MSI-X capability at %#x (ID %#04x); MSI-X stays hidden\n",
@@ -608,7 +695,7 @@ static bool gs_hidden_ari(struct pci_dev *dev, const struct gs_device *e,
  *
  * When ARI Forwarding is already enabled on @pf->bus, return true.
  * When Linux has not yet enumerated SR-IOV on @pf (e.g. Ada/Ampere right after
- * unlocking hardware ARI/SR-IOV before the single empty-bus rescan), check
+ * enabling hardware ARI/SR-IOV before the single empty-bus rescan), check
  * whether ARI is already linked in @pf's standard chain and supported by the
  * upstream port so a single rescan suffices without falsely capping at 4 VFs.
  */
@@ -1171,9 +1258,9 @@ static int __init geforce_sriov_init(void)
 
 			bh->bus = bus;
 			bh->orig_ops = orig;
-			bh->ops.add_bus = orig->add_bus;
+			bh->ops = *orig;
+			bh->ops.add_bus = gs_ops_add_bus;
 			bh->ops.remove_bus = gs_ops_remove_bus;
-			bh->ops.map_bus = orig->map_bus;
 			bh->ops.read = gs_ops_read;
 			bh->ops.write = gs_ops_write;
 		}
@@ -1196,9 +1283,8 @@ static int __init geforce_sriov_init(void)
 		}
 	}
 
-	WRITE_ONCE(gs_npfs, npfs);
-	WRITE_ONCE(gs_nbuses, nbuses);
-	smp_wmb();
+	smp_store_release(&gs_npfs, npfs);
+	smp_store_release(&gs_nbuses, nbuses);
 
 	for (j = 0; j < nbuses; j++)
 		pci_bus_set_ops(gs_buses[j].bus, &gs_buses[j].ops);
@@ -1226,12 +1312,26 @@ out_unlock:
 	for (i = 0; i < npfs; i++)
 		pci_dev_put(w->devs[i]);
 	if (ret) {
-		WRITE_ONCE(gs_npfs, 0);
-		WRITE_ONCE(gs_nbuses, 0);
+		smp_store_release(&gs_npfs, 0);
+		smp_store_release(&gs_nbuses, 0);
 	}
 out_free:
 	kfree(w);
 	return ret;
+}
+
+static void gs_restore_bus_tree(struct pci_bus *bus,
+				const struct pci_ops *hook_ops,
+				struct pci_ops *orig_ops, unsigned int depth)
+{
+	struct pci_bus *child;
+
+	if (!bus || depth >= 256)
+		return;
+	if (READ_ONCE(bus->ops) == hook_ops)
+		pci_bus_set_ops(bus, orig_ops);
+	list_for_each_entry(child, &bus->children, node)
+		gs_restore_bus_tree(child, hook_ops, orig_ops, depth + 1);
 }
 
 static void __exit geforce_sriov_exit(void)
@@ -1239,22 +1339,29 @@ static void __exit geforce_sriov_exit(void)
 	unsigned int i, nbuses, npfs;
 
 	pci_lock_rescan_remove();
-	nbuses = READ_ONCE(gs_nbuses);
-	npfs = READ_ONCE(gs_npfs);
+	nbuses = smp_load_acquire(&gs_nbuses);
+	npfs = smp_load_acquire(&gs_npfs);
 	for (i = 0; i < nbuses; i++) {
 		struct pci_bus *bus = READ_ONCE(gs_buses[i].bus);
 
-		if (bus && bus->ops == &gs_buses[i].ops)
-			pci_bus_set_ops(bus, gs_buses[i].orig_ops);
+		if (bus)
+			gs_restore_bus_tree(bus, &gs_buses[i].ops,
+					    gs_buses[i].orig_ops, 0);
 	}
 	pci_unlock_rescan_remove();
 
 	/*
-	 * Quiesce lockless x86 config readers (RCU) and any in-flight
-	 * gs_ops_{read,write} callers. The brief sleep covers a preempted
-	 * lockless caller that loaded bus->ops->read just before restore.
+	 * Quiesce lockless x86 config readers and any in-flight gs_ops_{read,write}
+	 * callers. Under CONFIG_PCI_LOCKLESS_CONFIG + CONFIG_PREEMPT, a reader can
+	 * be preempted between loading bus->ops->read and incrementing gs_in_flight
+	 * (or after decrementing it before returning); synchronize_rcu_tasks() waits
+	 * for every preempted task to reach a voluntary schedule point before .text
+	 * is unmapped.
 	 */
 	synchronize_rcu();
+#ifdef CONFIG_TASKS_RCU
+	synchronize_rcu_tasks();
+#endif
 	while (atomic_read_acquire(&gs_in_flight) != 0)
 		cpu_relax();
 	msleep(10);
@@ -1265,8 +1372,8 @@ static void __exit geforce_sriov_exit(void)
 		WRITE_ONCE(gs_buses[i].bus, NULL);
 	for (i = 0; i < npfs; i++)
 		WRITE_ONCE(gs_pfs[i].bus, NULL);
-	WRITE_ONCE(gs_nbuses, 0);
-	WRITE_ONCE(gs_npfs, 0);
+	smp_store_release(&gs_nbuses, 0);
+	smp_store_release(&gs_npfs, 0);
 
 	pr_info("pci_ops hook removed for %u bus(es); active SR-IOV state remains until the PF is removed and rescanned\n",
 		nbuses);

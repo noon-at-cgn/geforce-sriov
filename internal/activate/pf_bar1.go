@@ -26,6 +26,7 @@
 package activate
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -658,10 +659,21 @@ func applyResource1Resize(host sys.Host, bdf devices.BDF, sizeIdx uint) (uint64,
 }
 
 // ensurePFBAR1Size performs runtime-derived two-tier driverless PF BAR1 sizing
-// on an unbound PF (Driver == "" && NumVFs == 0) before VF BAR1 sizing and
-// before nvidia.ko binds, restoring any woken upstream PCIe bridges on return.
+// on an unbound PF (Driver == "" && NumVFs == 0) before nvidia.ko binds,
+// restoring any woken upstream PCIe bridges on return.
 func ensurePFBAR1Size(acc pciAccessor, host sys.Host, cfg config.Config, c *CardInfo, opts Options) error {
-	restore, err := ensurePFBAR1SizeWithRestore(acc, host, cfg, c, opts)
+	restore, err := ensurePFBAR1SizeInternal(acc, host, cfg, c, opts, false)
+	if restore != nil && !c.Device.Laptop && !cfg.D3ColdOff {
+		restore()
+	}
+	return err
+}
+
+// ensurePFBAR1SizeForce re-applies PF BAR1 sizing even when sysfs resource
+// already reports curMiB >= targetMiB (used when PCI config 0x610 lost
+// FB_SIZE_OVERRIDE_EN while Linux's cached sysfs resource stayed stale).
+func ensurePFBAR1SizeForce(acc pciAccessor, host sys.Host, cfg config.Config, c *CardInfo, opts Options) error {
+	restore, err := ensurePFBAR1SizeInternal(acc, host, cfg, c, opts, true)
 	if restore != nil && !c.Device.Laptop && !cfg.D3ColdOff {
 		restore()
 	}
@@ -672,6 +684,10 @@ func ensurePFBAR1Size(acc pciAccessor, host sys.Host, cfg config.Config, c *Card
 // BAR1 sizing and returns any bridge power/control restore closure so callers
 // such as armCardsPreLoad can keep upstream bridges awake through rescan.
 func ensurePFBAR1SizeWithRestore(acc pciAccessor, host sys.Host, cfg config.Config, c *CardInfo, opts Options) (func(), error) {
+	return ensurePFBAR1SizeInternal(acc, host, cfg, c, opts, false)
+}
+
+func ensurePFBAR1SizeInternal(acc pciAccessor, host sys.Host, cfg config.Config, c *CardInfo, opts Options, forceRearm bool) (func(), error) {
 	if c.Driver != "" || c.NumVFs != 0 || c.IsVF {
 		return nil, nil
 	}
@@ -722,8 +738,10 @@ func ensurePFBAR1SizeWithRestore(acc pciAccessor, host sys.Host, cfg config.Conf
 	}
 	c.PFBAR1TargetMiB = targetMiB
 
-	// Strict no-op gate: zero churn on already-sized cards (never shrink BAR1).
-	if curMiB >= targetMiB {
+	// Strict no-op gate: zero churn on already-sized cards (never shrink BAR1),
+	// unless forceRearm is set because PCI config 0x610 lost FB_SIZE_OVERRIDE_EN
+	// while sysfs resource remained stale.
+	if !forceRearm && curMiB >= targetMiB {
 		opts.logf("%s: PF BAR1 already %d MiB >= target %d MiB (VRAM %d MiB); no resize needed",
 			c.BDF, curMiB, targetMiB, vramMiB)
 		return restore, nil
@@ -794,6 +812,14 @@ func ensurePFBAR1SizeWithRestore(acc pciAccessor, host sys.Host, cfg config.Conf
 				c.BDF, curMiB, chosenMiB, chosenIdx)
 			return restore, nil
 		}
+		// Unbind any boot VGA firmware framebuffer (simplefb/efifb) holding BAR1
+		// before writing resource1_resize so the kernel does not return -EBUSY.
+		if c.BootVGA && len(boundFirmwareFBs(host, *c)) > 0 {
+			if err := checkActiveDisplayManagerRefusal(context.Background(), host, cfg, []CardInfo{*c}, opts); err != nil {
+				return restore, err
+			}
+			_ = handoffFirmwareFB(host, cfg, *c, opts)
+		}
 		newBytes, err := applyResource1Resize(host, c.BDF, uint(chosenIdx))
 		if err != nil {
 			opts.warnf("%s: Tier 1 native PF BAR1 resize to %d MiB (idx=%d) failed: %v",
@@ -838,6 +864,15 @@ func ensurePFBAR1SizeWithRestore(acc pciAccessor, host sys.Host, cfg config.Conf
 		opts.logf("[dry-run] %s: would arm Tier 2 0x610 FB_SIZE_OVERRIDE (N=%d, field=0x%04x, mask=0x%04x) and resize PF BAR1 from %d MiB to %d MiB (idx=%d)",
 			c.BDF, val, field, xve610FieldMask, curMiB, targetMiB, targetIdx)
 		return restore, nil
+	}
+
+	// Unbind any boot VGA firmware framebuffer (simplefb/efifb) holding BAR1
+	// before arming 0x610 and writing resource1_resize so the kernel does not return -EBUSY.
+	if c.BootVGA && len(boundFirmwareFBs(host, *c)) > 0 {
+		if err := checkActiveDisplayManagerRefusal(context.Background(), host, cfg, []CardInfo{*c}, opts); err != nil {
+			return restore, err
+		}
+		_ = handoffFirmwareFB(host, cfg, *c, opts)
 	}
 
 	prev610 := sCheck.Val610
@@ -903,9 +938,11 @@ func ensurePFBAR1SizeWithRestore(acc pciAccessor, host sys.Host, cfg config.Conf
 }
 
 // verifyPFBAR1AfterRescan preserves PF BAR1 across an Arm B PCI remove+rescan
-// (BAR1-SRIOV-INTEGRATION.md C2): PCI remove+rescan can reset ReBAR control
-// back to firmware default (e.g. 256 MiB). If BAR1 shrank below PFBAR1TargetMiB
-// while the PF is still unbound and NumVFs == 0, re-apply ensurePFBAR1Size
+// and non-rescan paths (BAR1-SRIOV-INTEGRATION.md C2): PCI remove+rescan or FLR
+// can reset ReBAR control back to firmware default (e.g. 256 MiB) or clear
+// Tier 2 PCI config 0x610 FB_SIZE_OVERRIDE_EN (bit 11) while sysfs resource
+// stays stale. If BAR1 shrank below PFBAR1TargetMiB or 0x610 lost its enable
+// bit while the PF is still unbound and NumVFs == 0, re-apply PF BAR1 resize
 // before nvidia.ko binds.
 func verifyPFBAR1AfterRescan(acc pciAccessor, host sys.Host, cfg config.Config, c *CardInfo, opts Options) error {
 	if c.PFBAR1TargetMiB == 0 || c.Driver != "" || c.NumVFs != 0 || opts.DryRun {
@@ -919,11 +956,32 @@ func verifyPFBAR1AfterRescan(acc pciAccessor, host sys.Host, cfg config.Config, 
 	c.BAR1Size = curBytes
 	curMiB := curBytes >> 20
 	if curMiB >= c.PFBAR1TargetMiB {
+		// On Tier 2 0x610 cards, verify hardware config 0x610 still has
+		// FB_SIZE_OVERRIDE_EN (bit 11 = 0x800) set so a stale cached sysfs
+		// resource (e.g. when HasSRIOV=true and no PCI rescan ran) can never
+		// mask a disarmed 0x610 register.
+		if c.PFBAR1Armed0x610 {
+			if acc == nil {
+				acc = osPCIAccessor{}
+			}
+			v610, err := readConfigU32(acc, host, c.BDF, xve610Reg)
+			if err != nil {
+				opts.warnf("%s: could not re-read PCI config 0x610 to verify Tier 2 FB_SIZE_OVERRIDE (%v)", c.BDF, err)
+			} else if v610 == 0xffffffff {
+				return exitErr(ExitFail, "%s: PCI config 0x610 read 0xffffffff (PCIe bus loss or device in D3)", c.BDF)
+			} else if (v610 & xve610EnableBit) == 0 {
+				opts.warnf("%s: PCI config 0x610=0x%08x lost FB_SIZE_OVERRIDE_EN while sysfs BAR1 still reads %d MiB; re-arming Tier 2 PF BAR1 before driver bind",
+					c.BDF, v610, curMiB)
+				c.PFBAR1Armed0x610 = false
+				return ensurePFBAR1SizeForce(acc, host, cfg, c, opts)
+			}
+		}
 		opts.logf("%s: verified PF BAR1 %d MiB survived PCI rescan (target %d MiB)",
 			c.BDF, curMiB, c.PFBAR1TargetMiB)
 		return nil
 	}
 	opts.warnf("%s: PCI rescan reverted PF BAR1 to %d MiB (< target %d MiB); re-applying PF BAR1 resize before driver bind",
 		c.BDF, curMiB, c.PFBAR1TargetMiB)
+	c.PFBAR1Armed0x610 = false
 	return ensurePFBAR1Size(acc, host, cfg, c, opts)
 }

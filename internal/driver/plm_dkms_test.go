@@ -26,8 +26,8 @@ func TestInstallAndRemoveDKMSPLMHelper(t *testing.T) {
 
 	// Populate kernel-plm source files plus an unrelated file that must not be staged.
 	fh.AddFile(srcRoot+"/kernel-plm/main.c", "/* main v1 */\n")
-	fh.AddFile(srcRoot+"/kernel-plm/unlock.c", "/* unlock v1 */\n")
-	fh.AddFile(srcRoot+"/kernel-plm/unlock.h", "/* header v1 */\n")
+	fh.AddFile(srcRoot+"/kernel-plm/plm_tx.c", "/* plm_tx v1 */\n")
+	fh.AddFile(srcRoot+"/kernel-plm/plm_tx.h", "/* header v1 */\n")
 	fh.AddFile(srcRoot+"/kernel-plm/Kbuild", "obj-m := geforce_sriov_plm.o\n")
 	fh.AddFile(srcRoot+"/kernel-plm/Makefile", "all:\n")
 	fh.AddFile(srcRoot+"/kernel-plm/dkms.conf", "PACKAGE_NAME=\"geforce-sriov-plm\"\nPACKAGE_VERSION=\"0.0.1\"\n")
@@ -55,7 +55,7 @@ func TestInstallAndRemoveDKMSPLMHelper(t *testing.T) {
 		t.Fatalf("initial InstallDKMSPLMHelper: %v", err)
 	}
 	dstDir := "/usr/src/" + DKMSPLMModuleName + "-" + ver
-	for _, wantFile := range []string{"main.c", "unlock.c", "unlock.h", "Kbuild", "Makefile", "dkms.conf"} {
+	for _, wantFile := range []string{"main.c", "plm_tx.c", "plm_tx.h", "Kbuild", "Makefile", "dkms.conf"} {
 		if _, err := fh.Stat(dstDir + "/" + wantFile); err != nil {
 			t.Fatalf("expected staged file %s/%s: %v", dstDir, wantFile, err)
 		}
@@ -81,7 +81,7 @@ func TestInstallAndRemoveDKMSPLMHelper(t *testing.T) {
 	}
 
 	// 3. Source change triggers --force rebuild & install.
-	fh.AddFile(srcRoot+"/kernel-plm/unlock.c", "/* unlock v2 */\n")
+	fh.AddFile(srcRoot+"/kernel-plm/plm_tx.c", "/* plm_tx v2 */\n")
 	calls = nil
 	if err := InstallDKMSPLMHelper(ctx, fh, srcRoot, kver, false); err != nil {
 		t.Fatalf("source-changed InstallDKMSPLMHelper: %v", err)
@@ -89,9 +89,9 @@ func TestInstallAndRemoveDKMSPLMHelper(t *testing.T) {
 	if !strings.Contains(strings.Join(calls, "\n"), "dkms install --force -m "+DKMSPLMModuleName+" -v "+ver+" -k "+kver) {
 		t.Fatalf("expected --force on source change, calls=%v", calls)
 	}
-	gotUnlock, _ := fh.ReadFile(dstDir + "/unlock.c")
-	if string(gotUnlock) != "/* unlock v2 */\n" {
-		t.Fatalf("expected updated unlock.c staged, got %q", string(gotUnlock))
+	gotTx, _ := fh.ReadFile(dstDir + "/plm_tx.c")
+	if string(gotTx) != "/* plm_tx v2 */\n" {
+		t.Fatalf("expected updated plm_tx.c staged, got %q", string(gotTx))
 	}
 
 	// 4. Explicit force=true triggers --force even with unchanged sources.

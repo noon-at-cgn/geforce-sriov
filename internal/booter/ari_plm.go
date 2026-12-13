@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
-// If you copy or adapt this SEC2 L3 PLM ARI unlock mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
+// If you copy or adapt this SEC2 L3 PLM ARI mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 
 package booter
 
@@ -18,7 +18,7 @@ type PLMSlot struct {
 }
 
 const (
-	// Unified 3-slot SEC2 L3 PLM unlock registers for all consumer Ampere
+	// Unified 3-slot SEC2 L3 PLM registers for all consumer Ampere
 	// (GA102..GA107) and Ada (AD102..AD107) GPUs.
 	//
 	// 0x00088FE0 is intentionally omitted: it was introduced in AD102 and is
@@ -28,11 +28,11 @@ const (
 	ValWPRCfgPLM  uint32 = 0xfffff0ff
 	PLMSriovARI   uint32 = 0x00088FEC // XVE PLM guarding RegHideLatch (0x08871C)
 	PLMVFBAR1     uint32 = 0x00088FE8 // XVE PLM guarding RegVFBAR1Size (0x088CE0)
-	PLMUnlocked   uint32 = 0xffffffff
+	PLMOpen       uint32 = 0xffffffff
 	PLMColdLocked uint32 = 0xffffffcf
 
 	// Pure Host Level-0 BAR0 MMIO registers writable once PLMSriovARI and
-	// PLMVFBAR1 read PLMUnlocked.
+	// PLMVFBAR1 read PLMOpen.
 	RegHideLatch  uint32 = 0x0008871C // SR-IOV/ARI capability hide latch
 	ValHideARI    uint32 = 0x00d00011 // cold default: hidden caps, 3-bit function fold
 	ValEnableARI  uint32 = 0x00d00010 // splices 0xBB0 -> 0xBCC -> 0xC14 -> 0xC1C & 8-bit ARI
@@ -49,7 +49,7 @@ const (
 	// identifier on a healthy PCIe link and 0xffffffff on PCIe bus loss / D3.
 	RegPMCBoot42 uint32 = 0x00000a00
 
-	// Ampere/Ada SM Speed-Select FP32-accumulate Tensor Core unlock registers
+	// Ampere/Ada SM Speed-Select FP32-accumulate Tensor Core registers
 	// (gated behind PLMFeatOvr; exposed via ARIPLMSlotsWithTensor / PLMSlotsForConfig(true)).
 	PLMFeatOvr          uint32 = 0x00823804 // FEAT_OVR_PLM guarding SS0/SS1
 	RegFeatReadout1     uint32 = 0x00823818 // Effective speed-select readout (& TensorFP32Mask == 0 => full rate)
@@ -72,18 +72,18 @@ const (
 func ARIPLMSlots() []PLMSlot {
 	return []PLMSlot{
 		{Offset: RegWPRCfgPLM, Value: ValWPRCfgPLM, Name: "WPR_CFG_PLM"},
-		{Offset: PLMSriovARI, Value: PLMUnlocked, Name: "XVE_PLM_SRIOV_ARI"},
-		{Offset: PLMVFBAR1, Value: PLMUnlocked, Name: "XVE_PLM_VF_BAR1"},
+		{Offset: PLMSriovARI, Value: PLMOpen, Name: "XVE_PLM_SRIOV_ARI"},
+		{Offset: PLMVFBAR1, Value: PLMOpen, Name: "XVE_PLM_VF_BAR1"},
 	}
 }
 
 // ARIPLMSlotsWithTensor returns the 4-slot SEC2 L3 register write table adding
 // FEAT_OVR_PLM (0x00823804 = 0xffffffff) on top of ARIPLMSlots() so Host Level-0
-// can unlock full-rate FP32-accumulate Tensor Core throughput via SS0/SS1.
+// can enable full-rate FP32-accumulate Tensor Core throughput via SS0/SS1.
 func ARIPLMSlotsWithTensor() []PLMSlot {
 	return append(ARIPLMSlots(), PLMSlot{
 		Offset: PLMFeatOvr,
-		Value:  PLMUnlocked,
+		Value:  PLMOpen,
 		Name:   "FEAT_OVR_PLM",
 	})
 }
@@ -100,7 +100,7 @@ func PLMSlotsForConfig(enableTensorFP32 bool) []PLMSlot {
 
 // IsPRIFault reports whether val lies in NVIDIA's PRI error range
 // (0xbad00000..0xbadfffff). Note that 0xffffffff is NOT a PRI fault: on PLM
-// registers it is the valid Level-0-unlocked value, while bus loss must be
+// registers it is the valid Level-0-open value, while bus loss must be
 // detected separately via RegPMCBoot42 == 0xffffffff.
 func IsPRIFault(val uint32) bool {
 	return (val & 0xfff00000) == 0xbad00000
@@ -112,11 +112,11 @@ func TensorFP32FullRate(readout1 uint32) bool {
 	return !IsPRIFault(readout1) && (readout1&TensorFP32Mask) == 0
 }
 
-// PLMsUnlocked reports whether both XVE PLMs guarding ARI (0x00088FEC) and
+// PLMsOpen reports whether both XVE PLMs guarding ARI (0x00088FEC) and
 // VF BAR1 sizing (0x00088FE8) are already open, allowing an idempotent skip
 // of the SEC2 booter helper within the same power cycle.
-func PLMsUnlocked(sriovARI, vfBAR1 uint32) bool {
-	return sriovARI == PLMUnlocked && vfBAR1 == PLMUnlocked
+func PLMsOpen(sriovARI, vfBAR1 uint32) bool {
+	return sriovARI == PLMOpen && vfBAR1 == PLMOpen
 }
 
 // VFBAR1RegValue encodes a per-VF BAR1 size in MiB into the BAR0 0x00088CE0

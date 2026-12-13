@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov 0.6.3 top-level build (static Go CLI + minimal C hook/livepatch).
+# geforce-sriov 0.6.4 top-level build (static Go CLI + minimal C hook/livepatch).
 
-VERSION := 0.6.3
+VERSION := 0.6.4
 
 GO      ?= go
 GOOS    ?= linux
@@ -30,13 +30,13 @@ DOC_TESTS   := $(wildcard tests/docs/test-*.sh)
 
 all: $(BIN) $(HOOK)
 
-$(BIN): $(shell find cmd internal -type f -name '*.go') assets.go go.mod
+$(BIN): $(shell find cmd internal -type f -name '*.go') $(shell find driver-patches systemd -type f) assets.go go.mod
 	@mkdir -p $(dir $@)
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $@ ./cmd/geforce-sriov
 
 hook: $(HOOK)
 
-$(HOOK):
+$(HOOK): hook/gs_hook.c hook/Makefile $(wildcard include/*.h)
 	$(MAKE) -C hook all
 
 module:
@@ -81,7 +81,7 @@ $(GT_ISO): scripts/build-guest-tools-iso.sh $(GUEST_TOOLS_PIN) $(GUEST_TOOLS_SRC
 	mv $@.tmp $@
 
 install: $(HOOK)
-	@if [ ! -x "$(BIN)" ]; then $(MAKE) $(BIN); fi
+	@if [ ! -x "$(BIN)" ] || { [ -d .git ] && command -v "$(GO)" >/dev/null 2>&1; }; then $(MAKE) $(BIN); fi
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" \
 		"$(DESTDIR)$(DATADIR)/kernel" "$(DESTDIR)$(DATADIR)/kernel-plm" \
 		"$(DESTDIR)$(DATADIR)/include" "$(DESTDIR)$(DATADIR)/guest-tools"
@@ -93,8 +93,13 @@ install: $(HOOK)
 	install -m 0644 kernel-plm/*.c kernel-plm/*.h kernel-plm/Kbuild kernel-plm/Makefile kernel-plm/dkms.conf \
 		"$(DESTDIR)$(DATADIR)/kernel-plm/"
 	install -m 0644 include/gs_devices.h "$(DESTDIR)$(DATADIR)/include/"
-	cp -R guest-tools/. "$(DESTDIR)$(DATADIR)/guest-tools/"
+	(cd guest-tools && find . -type f ! -name '.*' | LC_ALL=C sort) | while IFS= read -r f; do \
+		install -d -m 0755 "$(DESTDIR)$(DATADIR)/guest-tools/$$(dirname "$$f")"; \
+		install -m 0644 "guest-tools/$$f" "$(DESTDIR)$(DATADIR)/guest-tools/$$f"; \
+	done
 	install -m 0644 config/config.example "$(DESTDIR)$(DATADIR)/config.example"
+	rm -f "$(DESTDIR)$(DATADIR)"/geforce-sriov-guest-tools-*.iso
+	@if [ -f "$(GT_ISO)" ]; then install -m 0644 "$(GT_ISO)" "$(DESTDIR)$(DATADIR)/$(GT_ISO)"; fi
 
 uninstall:
 	@if [ -z "$(DESTDIR)" ]; then \
@@ -108,16 +113,19 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/geforce-sriov"
 	rm -rf "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(DATADIR)"
 
-dist: $(BIN) $(GT_ISO)
+dist:
+	@if [ -n "$$(git status --porcelain 2>/dev/null)" ]; then \
+		echo "WARNING: working tree has uncommitted changes; dist builds strictly from HEAD" >&2; \
+	fi
 	rm -rf dist
-	mkdir -p dist/$(DIST_NAME)/build
+	mkdir -p dist/$(DIST_NAME)
 	git archive HEAD | tar -x -C dist/$(DIST_NAME)
-	install -m 0755 $(BIN) dist/$(DIST_NAME)/build/geforce-sriov
+	$(MAKE) -C dist/$(DIST_NAME) GO="$(GO)" GOOS="$(GOOS)" GOARCH="$(GOARCH)" $(BIN) $(GT_ISO)
+	chmod 0755 dist/$(DIST_NAME)/$(BIN)
 	@if ldd dist/$(DIST_NAME)/build/geforce-sriov 2>&1 | grep -q '=>'; then \
 		echo "ERROR: dist/$(DIST_NAME)/build/geforce-sriov is dynamically linked" >&2; \
 		exit 1; \
 	fi
-	cp $(GT_ISO) dist/$(DIST_NAME)/
 	tar -C dist --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
 		--mode=u+rw,go=rX -cf - $(DIST_NAME) | gzip -n > dist/$(DIST_NAME).tar.gz
 	@sha256sum dist/$(DIST_NAME).tar.gz

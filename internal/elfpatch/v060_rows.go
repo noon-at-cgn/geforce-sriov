@@ -11,7 +11,7 @@ import (
 	"fmt"
 )
 
-// DCUnlockRows lists the bare-metal surgical datacenter/workstation rows
+// DCFeatureRows lists the bare-metal surgical datacenter/workstation rows
 // applied when PatchPlan.DCUnlocks is true (both R580 and R620+; dc-bw-cto is
 // skipped cleanly on R580 < 580.178.04 where WAR 5656465 did not yet exist).
 // Includes the 11-byte datacenter and workstation delta rows:
@@ -19,7 +19,7 @@ import (
 //   - dc-w2-present-pace (W2, 2B Quadro GR HW register HAL)
 //   - dc-nvenc-unlimited (D5, 7B RMCTRL 0x20808165 NV_TRUE)
 //   - dc-cuda-p0-clocks (D6, 1B skip PSTATE_FLAG_CUDA_SAFE P2 clamp)
-var DCUnlockRows = []string{
+var DCFeatureRows = []string{
 	"dc-info-tesla",
 	"dc-bw-atomics",
 	"dc-bw-cto",
@@ -274,7 +274,7 @@ func locateVFCountCfg(obj *relocObj) (*PatchSite, error) {
 		isPatched := curOff == cycOff
 		var w int
 		var ob, nb []byte
-		if isPatched || bytes.Equal(oldD[1:], newD[1:]) {
+		if !isPatched && bytes.Equal(oldD[1:], newD[1:]) {
 			w = 1
 			ob = append([]byte(nil), oldD[:1]...)
 			nb = append([]byte(nil), newD[:1]...)
@@ -753,7 +753,7 @@ func locateDCBrandQuadro(obj *relocObj) (*PatchSite, error) {
 // grInitCaps (`83 c8 06` -> `83 c8 02`) so grCaps.capsTbl[1] bit 2 (0x04) stays
 // clear on bare-metal host OpenGL (preventing libnvidia-glcore's 311 ms
 // DELAY(0x1A24) stalls while keeping MAXCLIPS=8, AA_POLYS bit 3, !GEFORCE_GENERIC,
-// and the FE_BUNDLE unlock intact).
+// and the FE_BUNDLE path intact).
 
 func locateDCGrWsCaps(obj *relocObj) (*PatchSite, error) {
 	_, teslaOff, err := locateDCInfoTeslaWithOff(obj)
@@ -859,7 +859,7 @@ func locateDCGrWsCaps(obj *relocObj) (*PatchSite, error) {
 
 	// Sub-site (dc-gr-ws-caps-nocaps4): 1-byte immediate edit in grInitCaps
 	// (`83 c8 06` -> `83 c8 02`) so capsTbl[1] bit 2 (0x04) stays clear on
-	// bare-metal host OpenGL while pGr_quadro_off stays 1 for the FE_BUNDLE unlock.
+	// bare-metal host OpenGL while pGr_quadro_off stays 1 for the FE_BUNDLE path.
 	// 29-byte structural anchor:
 	//   0f b6 45 0a              movzbl 0xa(%rbp), %eax
 	//   66 81 4d 09 b0 02        orw    $0x2b0, 0x9(%rbp)
@@ -988,14 +988,17 @@ func locateDCW2PresentPace(obj *relocObj) (*PatchSite, error) {
 		count    int
 	)
 
-	for pos := 0; pos+24 <= len(obj.text); {
+	for pos := 0; pos+26 <= len(obj.text); {
 		rel := bytes.Index(obj.text[pos:], qOffBytes[:])
 		if rel < 0 {
 			break
 		}
 		offPos := pos + rel
 		pos = offPos + 1
-		if offPos < 3 || offPos+22 > len(obj.text) {
+		if offPos+26 > len(obj.text) {
+			break
+		}
+		if offPos < 3 {
 			continue
 		}
 		i := offPos - 3
@@ -1240,6 +1243,9 @@ func locateMIGGpuProp(obj *relocObj) (*PatchSite, error) {
 			break
 		}
 		i := pos + rel
+		if i+len(anc620)+4 > len(obj.text) {
+			break
+		}
 		pos = i + 1
 		if !bytes.Equal(obj.text[i-7:i-4], []byte{0x89, 0xd1, 0xbe}) {
 			continue
@@ -1282,6 +1288,9 @@ func locateMIGGpuProp(obj *relocObj) (*PatchSite, error) {
 			break
 		}
 		i := pos + rel
+		if i+len(anc580)+4 > len(obj.text) {
+			break
+		}
 		pos = i + 1
 		if obj.text[i-6] != 0x41 || obj.text[i-5] != 0xb8 {
 			continue
@@ -2561,7 +2570,7 @@ func locateMIGVfGiFallback(obj *relocObj) (*PatchSite, error) {
 		return nil, fmt.Errorf("relocation: %d relocations inside mig-vf-gi-fallback tail [0x%x..0x%x) (want 4)", len(tailRelas), tailOff, tailOff+migVfGiTailWidth)
 	}
 
-	// 5. Compute dynamic displacements and build all 4 patched payloads.
+	// 5. Compute dynamic displacements and build all 4 patched instruction sequences.
 	s1Disp, err := checkRel32("mig-vf-gi-fallback-assert1", int64(tailOff)-int64(site1Off+6))
 	if err != nil {
 		return nil, err
@@ -2614,8 +2623,8 @@ func locateMIGVfGiFallback(obj *relocObj) (*PatchSite, error) {
 		0x48, 0x8b, 0x88, 0xe0, 0x01, 0x00, 0x00, // +0x19 mov 0x1e0(%rax), %rcx (pKHVD)
 		0xe3, jrcxzEpiR12, // +0x20 jrcxz epilogueR12 (host client -> original 0x57)
 		0x8b, 0x51, 0x1c, // +0x22 mov 0x1c(%rcx), %edx (swizzId)
-		0x48, 0x8b, 0xb6, 0xe8, 0x00, 0x00, 0x00, // +0x25 mov 0xe8(%rsi), %rsi (pGpu)
-		0x48, 0x8b, 0xb6, // +0x2c mov <kmigmgrOff>(%rsi), %rsi (pKernelMIGManager)
+		0x48, 0x8b, 0xbe, 0xe8, 0x00, 0x00, 0x00, // +0x25 mov 0xe8(%rsi), %rdi (pGpu)
+		0x48, 0x8b, 0xb7, // +0x2c mov <kmigmgrOff>(%rdi), %rsi (pKernelMIGManager)
 	)
 	tailNew = le.AppendUint32(tailNew, kmigmgrOff)
 	tailNew = append(tailNew,
@@ -2976,7 +2985,7 @@ func locateMIGRollbackStatus(obj *relocObj) (*PatchSite, error) {
 		return nil, fmt.Errorf("window: mig-rollback-status check-cave at 0x%x+%d exceeds %s", site4Off, migRollbackCheckCaveWidth, fn.name)
 	}
 
-	// 3. Build exact dynamic payloads for all 4 sites.
+	// 3. Build exact dynamic replacement bytes for all 4 sites.
 	initStub := site3Off + 9
 	checkStub := site4Off + 9
 

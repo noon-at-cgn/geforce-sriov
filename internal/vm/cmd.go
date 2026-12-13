@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/noon-at-cgn/geforce-sriov/internal/activate"
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
+	"github.com/noon-at-cgn/geforce-sriov/internal/driver"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
 
@@ -91,6 +94,9 @@ func cmdList(ctx context.Context, h sys.Host, cfg config.Config, defaultHV strin
 	hv := fs.String("hypervisor", defaultHV, "hypervisor backend (proxmox, libvirt, qemu)")
 	showAll := fs.Bool("all", false, "show all VMs on this host without capping at 20 rows")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"--hypervisor": true})); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitUsage
 	}
 
@@ -107,7 +113,11 @@ func cmdList(ctx context.Context, h sys.Host, cfg config.Config, defaultHV strin
 		return ExitFail
 	}
 
-	if len(cards) == 0 {
+	totalVFs := 0
+	for _, c := range cards {
+		totalVFs += len(c.VFs)
+	}
+	if len(cards) == 0 || totalVFs == 0 {
 		fmt.Fprintln(stdout, "No selected GPU has VFs yet. Run: sudo geforce-sriov activate")
 		printOtherVMs(stdout, vms, nil, *showAll)
 		return ExitOK
@@ -119,21 +129,38 @@ func cmdList(ctx context.Context, h sys.Host, cfg config.Config, defaultHV strin
 			vfToCard[vf] = c.PF
 		}
 	}
+	pciMappings := ReadProxmoxPCIMappings(h)
+	localNode := localHostShortName(h)
 
 	usedVFs := make(map[devices.BDF]bool)
 	attachedVMs := make(map[string]bool)
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	rows := 0
 	for _, vm := range vms {
+		if vm.IsTemplate {
+			continue
+		}
 		for _, a := range vm.HostPCIs {
 			pf, ours := vfToCard[a.VF]
-			if !ours && !a.ViaMapping {
-				continue
+			resolvedVF := a.VF
+			if !ours {
+				if !a.ViaMapping {
+					continue
+				}
+				if mappedVF, matchedPF, ok := resolveMappedVGPU(a, vfToCard, pciMappings, localNode); ok {
+					resolvedVF = mappedVF
+					pf = matchedPF
+					ours = matchedPF != (devices.BDF{})
+				} else {
+					continue
+				}
 			}
 			if rows == 0 {
 				fmt.Fprintln(tw, "HYPERVISOR\tVM\tSTATE\tGPU\tVF\tATTACHMENT\tSTATUS")
 			}
-			usedVFs[a.VF] = true
+			if resolvedVF != (devices.BDF{}) {
+				usedVFs[resolvedVF] = true
+			}
 			attachedVMs[string(vm.Hypervisor)+":"+vm.ID] = true
 			vmLabel := vm.ID
 			if vm.Name != "" && vm.Name != vm.ID {
@@ -144,8 +171,8 @@ func cmdList(ctx context.Context, h sys.Host, cfg config.Config, defaultHV strin
 			if !ours {
 				pfStr = "-"
 			}
-			vfStr := a.VF.String()
-			if a.ViaMapping && a.VF == (devices.BDF{}) {
+			vfStr := resolvedVF.String()
+			if a.ViaMapping && resolvedVF == (devices.BDF{}) {
 				vfStr = "(mapping:" + a.MappingName + ")"
 			}
 			status := quickAttachmentStatus(vm, a)
@@ -187,6 +214,9 @@ const otherVMsDefaultLimit = 20
 func printOtherVMs(stdout io.Writer, vms []VMInfo, attachedVMs map[string]bool, showAll bool) {
 	var others []VMInfo
 	for _, v := range vms {
+		if v.IsTemplate {
+			continue
+		}
 		if attachedVMs != nil && attachedVMs[string(v.Hypervisor)+":"+v.ID] {
 			continue
 		}
@@ -225,6 +255,9 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 	fs.SetOutput(stderr)
 	hv := fs.String("hypervisor", defaultHV, "hypervisor backend (proxmox, libvirt, qemu)")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"--hypervisor": true})); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitUsage
 	}
 	if fs.NArg() < 1 {
@@ -248,11 +281,14 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 	allVMs, _ := backend.ListVMs(ctx)
 	cards := DiscoverCards(h, cfg)
 	vfToCard := make(map[devices.BDF]CardVFs)
+	vfToPF := make(map[devices.BDF]devices.BDF)
 	for _, c := range cards {
 		for _, vf := range c.VFs {
 			vfToCard[vf] = c
+			vfToPF[vf] = c.PF
 		}
 	}
+	pciMappings := ReadProxmoxPCIMappings(h)
 
 	var errs, warns []string
 
@@ -266,7 +302,7 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 	if !IsOVMFBIOS(detail.BIOS) {
 		warns = append(warns, "firmware is not OVMF/UEFI; OVMF is recommended (required for Windows guests)")
 	}
-	if detail.IsWindows && (detail.Localtime == nil || !*detail.Localtime) {
+	if detail.IsWindows && !detail.EffectiveLocaltime() {
 		warns = append(warns, "Windows VM does not have localtime enabled; enable localtime to avoid guest clock windback")
 	}
 	if detail.IsWindows && detail.VideoModel == "qxl" {
@@ -277,120 +313,227 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 	}
 
 	// Host daemon readiness (informational warning if daemons are inactive).
-	if active, err := h.IsUnitActive(ctx, "nvidia-vgpu-mgr.service"); err == nil && !active {
+	if !activate.IsVGPUMgrActive(ctx, h) {
 		if _, err := h.Stat(h.SysfsPath("bus", "pci", "devices")); err == nil && len(cards) > 0 {
-			warns = append(warns, "host nvidia-vgpu-mgr.service is not active (run 'sudo geforce-sriov activate')")
+			if sys.HasSystemd(h) {
+				warns = append(warns, "host nvidia-vgpu-mgr.service is not active (run 'sudo geforce-sriov activate')")
+			} else {
+				warns = append(warns, "host nvidia-vgpu-mgr daemon is not running (run 'sudo geforce-sriov activate')")
+			}
 		}
 	}
 
 	defaultVGPUParams, hasDefaultVGPUParams := ReadDefaultVGPUParams(h)
+	localNode := localHostShortName(h)
 	ourCount := 0
 	hasLargeVFBAR1 := false
+	seenSlotByVF := make(map[devices.BDF]string)
+	checkedPool := make(map[string]bool)
 	for _, a := range detail.HostPCIs {
 		card, ours := vfToCard[a.VF]
-		if !ours && !a.ViaMapping {
-			continue
+		var poolVFs []devices.BDF
+		if a.ViaMapping {
+			poolVFs = mappingPoolOwnedVFs(a, vfToCard, pciMappings, localNode)
+		}
+		if !ours {
+			if !a.ViaMapping {
+				continue
+			}
+			if mappedVF, _, ok := resolveMappedVGPU(a, vfToPF, pciMappings, localNode); ok {
+				if mappedVF != (devices.BDF{}) {
+					a.VF = mappedVF
+					card, ours = vfToCard[mappedVF]
+				} else if len(poolVFs) > 0 {
+					card, ours = vfToCard[poolVFs[0]]
+				}
+			} else {
+				continue
+			}
+		}
+		isPool := a.ViaMapping && len(poolVFs) > 1
+		attLabel := a.VF.String()
+		if a.VF == (devices.BDF{}) && a.ViaMapping {
+			attLabel = "mapping=" + a.MappingName
+		}
+		if a.VF != (devices.BDF{}) {
+			if prevSlot, dup := seenSlotByVF[a.VF]; dup {
+				warns = append(warns, fmt.Sprintf("duplicate attachment: VF %s appears on both %s and %s in VM '%s'", a.VF, prevSlot, a.Slot, detail.ID))
+			} else {
+				seenSlotByVF[a.VF] = a.Slot
+			}
 		}
 		ourCount++
-		if ours && VFNeedsOVMFMMIO64(h, cfg, card.PF, a.VF) {
-			hasLargeVFBAR1 = true
+		if a.VF != (devices.BDF{}) && ours {
+			if VFNeedsOVMFMMIO64(h, cfg, card.PF, a.VF) {
+				hasLargeVFBAR1 = true
+			}
+		} else if isPool {
+			for _, pvf := range poolVFs {
+				if VFNeedsOVMFMMIO64(h, cfg, vfToCard[pvf].PF, pvf) {
+					hasLargeVFBAR1 = true
+					break
+				}
+			}
 		}
 
 		if detail.Hypervisor == HypervisorProxmox && !a.ViaArgs && a.MdevType == 0 {
-			errs = append(errs, fmt.Sprintf("%s (%s): missing mdev=nvidia-<type> on Proxmox hostpci line; run 'sudo geforce-sriov vm attach %s --vf %s'", a.Slot, a.VF, detail.ID, a.VF))
+			if a.VF != (devices.BDF{}) {
+				errs = append(errs, fmt.Sprintf("%s (%s): missing mdev=nvidia-<type> on Proxmox hostpci line; run 'sudo geforce-sriov vm attach %s --vf %s'", a.Slot, attLabel, detail.ID, a.VF))
+			} else {
+				errs = append(errs, fmt.Sprintf("%s (%s): missing mdev=nvidia-<type> on Proxmox hostpci line; run 'sudo geforce-sriov vm attach %s'", a.Slot, attLabel, detail.ID))
+			}
 		}
 		if detail.Hypervisor == HypervisorProxmox && !a.ViaArgs && !a.PCIe {
-			warns = append(warns, fmt.Sprintf("%s (%s): pcie=1 is not set", a.Slot, a.VF))
+			warns = append(warns, fmt.Sprintf("%s (%s): pcie=1 is not set", a.Slot, attLabel))
 		}
 		if detail.Hypervisor == HypervisorLibvirt && a.IsManaged() {
-			errs = append(errs, fmt.Sprintf("%s (%s): libvirt hostdev has managed='yes' (must be managed='no'); run 'sudo geforce-sriov vm attach %s --vf %s'", a.Slot, a.VF, detail.ID, a.VF))
+			errs = append(errs, fmt.Sprintf("%s (%s): libvirt hostdev has managed='yes' (must be managed='no'); run 'sudo geforce-sriov vm attach %s --vf %s'", a.Slot, attLabel, detail.ID, a.VF))
 		}
 
-		// Check cross-VM VF sharing.
+		// Check cross-VM VF sharing (and pool capacity for multi-VF Proxmox mappings).
 		heldByOtherRunning := false
-		for _, other := range allVMs {
-			if other.ID == detail.ID && other.Hypervisor == detail.Hypervisor {
-				continue
-			}
-			for _, oa := range other.HostPCIs {
-				if oa.VF != a.VF {
+		runningHeldVFs := make(map[devices.BDF]bool)
+		if a.VF != (devices.BDF{}) {
+			for _, other := range allVMs {
+				if other.ID == detail.ID && other.Hypervisor == detail.Hypervisor {
 					continue
 				}
-				if other.Running {
-					heldByOtherRunning = true
-					errs = append(errs, fmt.Sprintf("VF %s is currently held by running VM '%s'", a.VF, other.ID))
-				} else {
-					warns = append(warns, fmt.Sprintf("VF %s is also referenced by stopped VM '%s' (do not run both simultaneously)", a.VF, other.ID))
+				for _, oa := range other.HostPCIs {
+					if oa.VF != a.VF {
+						continue
+					}
+					if other.Running {
+						heldByOtherRunning = true
+						errs = append(errs, fmt.Sprintf("VF %s is currently held by running VM '%s'", a.VF, other.ID))
+					} else {
+						warns = append(warns, fmt.Sprintf("VF %s is also referenced by stopped VM '%s' (do not run both simultaneously)", a.VF, other.ID))
+					}
+				}
+			}
+		}
+		if isPool {
+			poolSet := make(map[devices.BDF]bool, len(poolVFs))
+			for _, pvf := range poolVFs {
+				poolSet[pvf] = true
+			}
+			runningInPool := 0
+			totalInPool := 0
+			for _, other := range allVMs {
+				isSelf := other.ID == detail.ID && other.Hypervisor == detail.Hypervisor
+				for _, oa := range other.HostPCIs {
+					inPool := (oa.VF != (devices.BDF{}) && poolSet[oa.VF]) ||
+						(oa.ViaMapping && oa.MappingName == a.MappingName)
+					if !inPool {
+						continue
+					}
+					totalInPool++
+					if !isSelf && other.Running {
+						runningInPool++
+						if oa.VF != (devices.BDF{}) && poolSet[oa.VF] {
+							runningHeldVFs[oa.VF] = true
+						}
+					}
+				}
+			}
+			if !checkedPool[a.MappingName] {
+				checkedPool[a.MappingName] = true
+				if !detail.Running && runningInPool >= len(poolVFs) {
+					errs = append(errs, fmt.Sprintf("PCI mapping '%s' has %d VFs and all %d are currently held by running VMs", a.MappingName, len(poolVFs), runningInPool))
+				} else if totalInPool > len(poolVFs) {
+					warns = append(warns, fmt.Sprintf("PCI mapping '%s' has %d VFs but %d VM attachments reference it (at most %d can run simultaneously)", a.MappingName, len(poolVFs), totalInPool, len(poolVFs)))
 				}
 			}
 		}
 
 		// Inspect sysfs VF state when present.
-		if ours {
-			drv := ReadVFDriver(h, a.VF)
+		inspectVF := a.VF
+		inspectCard := card
+		inspectHeldByOther := heldByOtherRunning
+		if inspectVF == (devices.BDF{}) && isPool {
+			for _, pvf := range poolVFs {
+				if !runningHeldVFs[pvf] {
+					inspectVF = pvf
+					inspectCard = vfToCard[pvf]
+					break
+				}
+			}
+			if inspectVF == (devices.BDF{}) {
+				inspectVF = poolVFs[0]
+				inspectCard = vfToCard[inspectVF]
+				inspectHeldByOther = true
+			}
+		}
+		if ours && inspectVF != (devices.BDF{}) {
+			drv := ReadVFDriver(h, inspectVF)
 			switch {
 			case drv == "":
-				errs = append(errs, fmt.Sprintf("VF %s has no kernel driver bound (expected nvidia; run 'sudo geforce-sriov activate')", a.VF))
-			case drv == "vfio-pci" && !detail.Running && !heldByOtherRunning:
-				warns = append(warns, fmt.Sprintf("VF %s is bound to vfio-pci while VM '%s' is stopped (orphaned vfio-pci binding)", a.VF, detail.ID))
+				errs = append(errs, fmt.Sprintf("VF %s has no kernel driver bound (expected nvidia; run 'sudo geforce-sriov activate')", inspectVF))
+			case drv == "vfio-pci" && !detail.Running && !inspectHeldByOther:
+				warns = append(warns, fmt.Sprintf("VF %s is bound to vfio-pci while VM '%s' is stopped (orphaned vfio-pci binding)", inspectVF, detail.ID))
 			case drv != "nvidia" && drv != "vfio-pci":
-				errs = append(errs, fmt.Sprintf("VF %s is bound to %q instead of nvidia/vfio-pci", a.VF, drv))
+				errs = append(errs, fmt.Sprintf("VF %s is bound to %q instead of nvidia/vfio-pci", inspectVF, drv))
 			}
-			if pwr := ReadVFPowerControl(h, a.VF); pwr != "" && pwr != "on" {
-				warns = append(warns, fmt.Sprintf("VF %s power/control is %q (expected 'on')", a.VF, pwr))
+			if pwr := ReadVFPowerControl(h, inspectVF); pwr != "" && pwr != "on" {
+				warns = append(warns, fmt.Sprintf("VF %s power/control is %q (expected 'on')", inspectVF, pwr))
 			}
-			curType := ReadVFCurrentType(h, a.VF)
+			curType := ReadVFCurrentType(h, inspectVF)
 			wantType := a.PersistedType
 			if wantType == 0 {
 				wantType = a.MdevType
 			}
 			if wantType == 0 {
-				wantType = PlannedTypeForVF(h, cfg, card, a.VF)
+				wantType = PlannedTypeForVF(h, cfg, inspectCard, inspectVF)
 			}
 			if detail.Hypervisor == HypervisorLibvirt && !a.ViaMdev {
 				if curType == 0 {
 					if wantType > 0 {
 						errs = append(errs, fmt.Sprintf(
 							"VF %s current_vgpu_type is 0 in sysfs (expected %d before starting libvirt domain); fix with 'sudo geforce-sriov retype %s' or 'sudo geforce-sriov vm attach %s --vf %s --type %d'",
-							a.VF, wantType, a.VF, detail.ID, a.VF, wantType,
+							inspectVF, wantType, inspectVF, detail.ID, inspectVF, wantType,
 						))
 					} else {
 						errs = append(errs, fmt.Sprintf(
 							"VF %s current_vgpu_type is 0 in sysfs; fix with 'sudo geforce-sriov retype %s' or 'sudo geforce-sriov vm attach %s --vf %s --type <TYPE_ID>'",
-							a.VF, a.VF, detail.ID, a.VF,
+							inspectVF, inspectVF, detail.ID, inspectVF,
 						))
 					}
 				} else if a.PersistedType > 0 && curType != a.PersistedType {
 					warns = append(warns, fmt.Sprintf(
 						"VF %s current_vgpu_type is %d in sysfs, differs from persisted domain metadata type %d (run 'sudo geforce-sriov retype %s' or let the libvirt prepare hook retype on start)",
-						a.VF, curType, a.PersistedType, a.VF,
+						inspectVF, curType, a.PersistedType, inspectVF,
 					))
 				}
 			}
 
-			// Check configured vgpu_params (override_bar1_size=1 / frame_rate_limiter=0) against
-			// per-VF nvidia/vgpu_params and module default_vgpu_params when present in sysfs.
-			if cfgParams := cfg.VFParamsForCard(card.PF); len(cfgParams) > 0 {
+			// Check configured vgpu_params (override_bar1_size=1 / frame_rate_limiter=0 /
+			// enable_p2p_on_fractional_profile=1) against per-VF nvidia/vgpu_params and
+			// module default_vgpu_params when present in sysfs.
+			checkType := curType
+			if checkType <= 0 {
+				checkType = wantType
+			}
+			isMIG := driver.IsPFMIGEnabled(ctx, h, inspectCard.PF) || isVFTypeMIG(h, inspectCard.PF, inspectVF, checkType)
+			if cfgParams := cfg.VFParamsForCardWithMIG(inspectCard.PF, isMIG); len(cfgParams) > 0 {
 				var requiredKeys []string
 				for _, p := range cfgParams {
-					if p.Key == "override_bar1_size" || p.Key == "frame_rate_limiter" {
+					if p.Key == "override_bar1_size" || p.Key == "frame_rate_limiter" || p.Key == "enable_p2p_on_fractional_profile" {
 						requiredKeys = append(requiredKeys, p.Key+"="+p.Value)
 					}
 				}
 				if len(requiredKeys) > 0 {
-					vfParamsPath := h.SysfsPath("bus", "pci", "devices", a.VF.String(), "nvidia", "vgpu_params")
+					vfParamsPath := h.SysfsPath("bus", "pci", "devices", inspectVF.String(), "nvidia", "vgpu_params")
 					_, hasVFParamsFile := h.Stat(vfParamsPath)
-					liveVFParams := ReadVFParams(h, a.VF)
+					liveVFParams := ReadVFParams(h, inspectVF)
 					if curType > 0 && hasVFParamsFile == nil {
 						for _, req := range requiredKeys {
-							if !strings.Contains(liveVFParams, req) && !defaultParamsCoverPF(defaultVGPUParams, card.PF, req) {
-								warns = append(warns, fmt.Sprintf("VF %s nvidia/vgpu_params is missing configured %s (run 'sudo geforce-sriov retype %s')", a.VF, req, a.VF))
+							if !strings.Contains(liveVFParams, req) && !defaultParamsCoverPF(defaultVGPUParams, inspectCard.PF, req) {
+								warns = append(warns, fmt.Sprintf("VF %s nvidia/vgpu_params is missing configured %s (run 'sudo geforce-sriov retype %s')", inspectVF, req, inspectVF))
 							}
 						}
 					} else if curType == 0 && hasDefaultVGPUParams {
 						for _, req := range requiredKeys {
-							if !defaultParamsCoverPF(defaultVGPUParams, card.PF, req) {
-								warns = append(warns, fmt.Sprintf("VF %s: nvidia_vgpu_vfio default_vgpu_params is missing configured %s (run 'sudo geforce-sriov activate')", a.VF, req))
+							if !defaultParamsCoverPF(defaultVGPUParams, inspectCard.PF, req) {
+								warns = append(warns, fmt.Sprintf("VF %s: nvidia_vgpu_vfio default_vgpu_params is missing configured %s (run 'sudo geforce-sriov activate')", inspectVF, req))
 							}
 						}
 					}
@@ -462,6 +605,13 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 		"--gpu": true, "--iso": true,
 	}
 	if err := fs.Parse(reorderFlags(args, valFlags)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
+		return ExitUsage
+	}
+	if *typeID < 0 {
+		fmt.Fprintf(stderr, "geforce-sriov: invalid --type %d (--type must be a positive integer)\n", *typeID)
 		return ExitUsage
 	}
 
@@ -503,10 +653,17 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 	allVMs, _ := backend.ListVMs(ctx)
 
 	// Resolve card and VF.
-	card, vf, err := resolveCardAndVF(cards, allVMs, *gpuStr, *vfStr)
+	card, vf, err := resolveCardAndVF(h, cards, allVMs, *gpuStr, *vfStr, *printOnly)
 	if err != nil {
 		fmt.Fprintf(stderr, "geforce-sriov: %v\n", err)
 		return ExitRefused
+	}
+
+	vfToPF := make(map[devices.BDF]devices.BDF)
+	for _, c := range cards {
+		for _, v := range c.VFs {
+			vfToPF[v] = c.PF
+		}
 	}
 
 	vgpuType := *typeID
@@ -521,7 +678,7 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 		}
 		snippet := backend.PrintAttachSnippet(info, vf, vgpuType, *isoPath)
 		if !strings.Contains(snippet, "X-PciMmio64Mb") && (info == nil || !info.HasOVMFMMIO64) &&
-			(VFNeedsOVMFMMIO64(h, cfg, card.PF, vf) || vmHasMultipleVFsAfter(info, vf)) {
+			(VFNeedsOVMFMMIO64(h, cfg, card.PF, vf) || vmHasMultipleVFsAfterOwned(info, vf, vfToPF)) {
 			if snippet != "" && !strings.HasSuffix(snippet, "\n") {
 				snippet += "\n"
 			}
@@ -546,6 +703,14 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 		if loc, err := LocateGuestISO(ctx, h, cfg, ""); err == nil {
 			if _, statErr := h.Stat(loc.Path); statErr == nil {
 				attachISO = loc.VMRef()
+			} else if prebuilt := FindPrebuiltGuestISO(h); prebuilt != "" {
+				if _, ierr := InstallPrebuiltGuestISO(h, prebuilt, loc); ierr == nil {
+					attachISO = loc.VMRef()
+				} else if loc.Proxmox {
+					fmt.Fprintf(stderr, "WARNING: could not stage guest-tools ISO into Proxmox storage %q (%v); skipping ISO auto-attach\n", loc.Storage, ierr)
+				} else {
+					attachISO = prebuilt
+				}
 			}
 		}
 	}
@@ -573,12 +738,6 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 	if !detail.HasOVMFMMIO64 {
 		largeBAR1 := VFNeedsOVMFMMIO64(h, cfg, card.PF, vf)
 		if !largeBAR1 {
-			vfToPF := make(map[devices.BDF]devices.BDF)
-			for _, c := range cards {
-				for _, v := range c.VFs {
-					vfToPF[v] = c.PF
-				}
-			}
 			for _, a := range detail.HostPCIs {
 				if VFNeedsOVMFMMIO64(h, cfg, vfToPF[a.VF], a.VF) {
 					largeBAR1 = true
@@ -586,7 +745,7 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 				}
 			}
 		}
-		multiVF := vmHasMultipleVFsAfter(&detail.VMInfo, vf)
+		multiVF := vmHasMultipleVFsAfterOwned(&detail.VMInfo, vf, vfToPF)
 		if largeBAR1 || multiVF {
 			fmt.Fprintf(stderr, "hint: %s\n", FormatOVMFMMIO64Warning(detail.Hypervisor, &detail.VMInfo, mmio64Reason(largeBAR1, multiVF)))
 		}
@@ -622,6 +781,9 @@ func cmdDetach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 
 	valFlags := map[string]bool{"--hypervisor": true, "--vf": true, "--gpu": true}
 	if err := fs.Parse(reorderFlags(args, valFlags)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitUsage
 	}
 	if fs.NArg() < 1 {
@@ -667,6 +829,7 @@ func cmdDetach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 				return ExitUsage
 			}
 			filterPF = &pf
+			opts.ExplicitGPUFilter = true
 		}
 		for _, c := range cards {
 			if filterPF != nil && c.PF != *filterPF {
@@ -678,13 +841,23 @@ func cmdDetach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 		}
 		if len(owned) > 0 {
 			opts.OwnedVFs = owned
+		} else if filterPF != nil {
+			opts.FilterPFs = []devices.BDF{*filterPF}
+		} else if len(cfg.BDFs) > 0 {
+			opts.FilterPFs = append([]devices.BDF(nil), cfg.BDFs...)
+		} else {
+			for _, c := range cards {
+				if c.PF != (devices.BDF{}) {
+					opts.FilterPFs = append(opts.FilterPFs, c.PF)
+				}
+			}
 		}
 		// When multiple VFs are attached and neither --vf nor --all is given, refuse
 		// with a self-describing error listing each attached VF and slot.
 		if !*all {
 			var matched []Attachment
 			for _, a := range detail.HostPCIs {
-				if len(opts.OwnedVFs) == 0 || opts.OwnedVFs[a.VF] {
+				if attachmentMatchesDetach(h, a, opts) {
 					matched = append(matched, a)
 				}
 			}
@@ -696,10 +869,21 @@ func cmdDetach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 					if slot == "" {
 						slot = "hostdev"
 					}
+					label := a.VF.String()
+					if a.VF == (devices.BDF{}) {
+						switch {
+						case a.ViaMapping && a.MappingName != "":
+							label = "mapping=" + a.MappingName
+						case a.ViaMdev && a.MdevUUID != "":
+							label = "mdev=" + a.MdevUUID
+						default:
+							label = slot
+						}
+					}
 					if a.MdevType > 0 {
-						fmt.Fprintf(&sb, "  %s: %s (type %d)\n", slot, a.VF, a.MdevType)
+						fmt.Fprintf(&sb, "  %s: %s (type %d)\n", slot, label, a.MdevType)
 					} else {
-						fmt.Fprintf(&sb, "  %s: %s\n", slot, a.VF)
+						fmt.Fprintf(&sb, "  %s: %s\n", slot, label)
 					}
 				}
 				fmt.Fprint(stderr, sb.String())
@@ -721,11 +905,26 @@ func cmdDetach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 		return ExitOK
 	}
 
-	// Best-effort reset of detached VFs to type 0 if no other VM references them.
+	// Best-effort reset of detached VFs to type 0 if idle and no other VM references them.
 	allVMs, _ := backend.ListVMs(ctx)
 	for _, rem := range res.Removed {
-		fmt.Fprintf(stdout, "VM %s: detached VF %s (%s)\n", detail.ID, rem.VF, rem.Slot)
-		if !vfReferencedByOtherVM(allVMs, detail.ID, detail.Hypervisor, rem.VF) && ReadVFCurrentType(h, rem.VF) > 0 {
+		label := rem.VF.String()
+		if rem.VF == (devices.BDF{}) {
+			switch {
+			case rem.ViaMapping && rem.MappingName != "":
+				label = "mapping=" + rem.MappingName
+			case rem.ViaMdev && rem.MdevUUID != "":
+				label = "mdev=" + rem.MdevUUID
+			default:
+				label = rem.Slot
+			}
+		}
+		fmt.Fprintf(stdout, "VM %s: detached VF %s (%s)\n", detail.ID, label, rem.Slot)
+		if rem.VF == (devices.BDF{}) {
+			continue
+		}
+		active, _ := activate.IsVFActiveInVM(h, rem.VF)
+		if !active && !vfReferencedByOtherVM(allVMs, detail.ID, detail.Hypervisor, rem.VF) && ReadVFCurrentType(h, rem.VF) > 0 {
 			_ = WriteVFCurrentType(h, rem.VF, 0)
 		}
 	}
@@ -758,6 +957,9 @@ func cmdISO(ctx context.Context, h sys.Host, cfg config.Config, defaultHV string
 		"--guest-tools-dir": true, "--linux-driver": true, "--windows-driver": true,
 	}
 	if err := fs.Parse(reorderFlags(args, valFlags)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitUsage
 	}
 
@@ -769,6 +971,10 @@ func cmdISO(ctx context.Context, h sys.Host, cfg config.Config, defaultHV string
 
 	isoRef := *isoFlag
 	if *build {
+		if strings.Contains(*isoFlag, ":iso/") {
+			fmt.Fprintf(stderr, "geforce-sriov: --iso %q is a Proxmox storage volume ID; with --build pass --storage <NAME> instead (or pass a filesystem path to --iso)\n", *isoFlag)
+			return ExitUsage
+		}
 		resolvedGTDir := *gtDir
 		if resolvedGTDir == "" {
 			resolvedGTDir = FindGuestToolsDir(h)
@@ -787,6 +993,9 @@ func cmdISO(ctx context.Context, h sys.Host, cfg config.Config, defaultHV string
 		built, err := BuildGuestISO(ctx, h, cfg, bopts)
 		if err != nil {
 			fmt.Fprintf(stderr, "geforce-sriov: build guest-tools ISO: %v\n", err)
+			if errors.Is(err, ErrInvalidDriverFilename) {
+				return ExitUsage
+			}
 			return ExitFail
 		}
 		fmt.Fprintf(stdout, "Built guest-tools ISO (%s): %s (sha256=%s)\n", built.Tool, built.Location.Path, built.SHA256)
@@ -852,10 +1061,22 @@ func cmdISO(ctx context.Context, h sys.Host, cfg config.Config, defaultHV string
 			return ExitRefused
 		}
 		if _, err := h.Stat(loc.Path); err != nil {
-			fmt.Fprintf(stderr, "geforce-sriov: guest-tools ISO not found at %s (build it with 'geforce-sriov vm iso --build' or pass --iso PATH)\n", loc.Path)
-			return ExitRefused
+			if prebuilt := FindPrebuiltGuestISO(h); prebuilt != "" {
+				if _, ierr := InstallPrebuiltGuestISO(h, prebuilt, loc); ierr == nil {
+					isoRef = loc.VMRef()
+				} else if loc.Proxmox {
+					fmt.Fprintf(stderr, "geforce-sriov: failed to install prebuilt guest-tools ISO into Proxmox storage %q (%s): %v\n", loc.Storage, loc.Path, ierr)
+					return ExitFail
+				} else {
+					isoRef = prebuilt
+				}
+			} else {
+				fmt.Fprintf(stderr, "geforce-sriov: guest-tools ISO not found at %s (build it with 'geforce-sriov vm iso --build' or pass --iso PATH)\n", loc.Path)
+				return ExitRefused
+			}
+		} else {
+			isoRef = loc.VMRef()
 		}
-		isoRef = loc.VMRef()
 	}
 
 	res, err := backend.AttachISO(ctx, detail.ID, isoRef)
@@ -893,6 +1114,9 @@ func cmdTypes(_ context.Context, h sys.Host, cfg config.Config, args []string, s
 	fs.SetOutput(stderr)
 	gpuStr := fs.String("gpu", "", "show vGPU types for one GPU PF PCI address")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"--gpu": true})); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitUsage
 	}
 
@@ -971,28 +1195,99 @@ func cmdTypes(_ context.Context, h sys.Host, cfg config.Config, args []string, s
 
 // --- helpers ---
 
-func resolveCardAndVF(cards []CardVFs, allVMs []VMInfo, gpuStr, vfStr string) (CardVFs, devices.BDF, error) {
+func resolveCardAndVF(h sys.Host, cards []CardVFs, allVMs []VMInfo, gpuStr, vfStr string, printOnly bool) (CardVFs, devices.BDF, error) {
+	var wantPF devices.BDF
+	if gpuStr != "" {
+		var err error
+		wantPF, err = devices.ParsePF(gpuStr)
+		if err != nil {
+			return CardVFs{}, devices.BDF{}, fmt.Errorf("invalid --gpu %q: %w", gpuStr, err)
+		}
+	}
+
 	if vfStr != "" {
 		vf, err := devices.ParseBDF(vfStr)
 		if err != nil {
 			return CardVFs{}, devices.BDF{}, fmt.Errorf("invalid --vf %q: %w", vfStr, err)
 		}
+
+		// Unconditionally reject physical GPU PFs (configured, --gpu, or sysfs PF).
+		if wantPF != (devices.BDF{}) && vf == wantPF {
+			return CardVFs{}, devices.BDF{}, fmt.Errorf("%s is a physical GPU function (PF), not an SR-IOV VF; pass a VF address or omit --vf", vf)
+		}
+		for _, c := range cards {
+			if c.PF == vf {
+				return CardVFs{}, devices.BDF{}, fmt.Errorf("%s is a physical GPU function (PF), not an SR-IOV VF; pass a VF address or omit --vf", vf)
+			}
+		}
+
+		// Unconditionally reject any materialized non-VF or non-display host PCI device
+		// (unconfigured GPU PFs, companion HD Audio/USB, NVMe, NICs, HBAs, or non-display SR-IOV VFs).
+		if h != nil {
+			if isMaterializedNonVF(h, vf) {
+				_, hasSRIOVTotal := h.Stat(h.SysfsPath("bus", "pci", "devices", vf.String(), "sriov_totalvfs"))
+				if (isNVIDIAPCIDevice(h, vf) && !isNonDisplayPCIDevice(h, vf)) || hasSRIOVTotal == nil {
+					return CardVFs{}, devices.BDF{}, fmt.Errorf("%s is a physical GPU function (PF), not an SR-IOV VF; pass a VF address or omit --vf", vf)
+				}
+				return CardVFs{}, devices.BDF{}, fmt.Errorf("%s is a host PCI device, not an SR-IOV VF", vf)
+			}
+			if isNonDisplayPCIDevice(h, vf) {
+				return CardVFs{}, devices.BDF{}, fmt.Errorf("%s is a non-display PCI device, not an NVIDIA vGPU VF", vf)
+			}
+		}
+
+		// Match active VFs on known/configured GPUs first.
 		for _, c := range cards {
 			for _, candidate := range c.VFs {
 				if candidate == vf {
+					if wantPF != (devices.BDF{}) && c.PF != wantPF {
+						return CardVFs{}, devices.BDF{}, fmt.Errorf("VF %s belongs to GPU %s, not --gpu %s", vf, c.PF, wantPF)
+					}
 					return c, vf, nil
 				}
 			}
 		}
-		// Allow explicit --vf even on a fresh/unactivated host when --print or explicit GPU is given.
-		if gpuStr != "" {
-			if pf, err := devices.ParsePF(gpuStr); err == nil {
+
+		// Match active NVIDIA SR-IOV VFs via sysfs physfn symlink.
+		if h != nil {
+			if parentPF, ok := resolveVFParentPF(h, vf); ok {
+				if !isNVIDIAPCIDevice(h, vf) && !isNVIDIAPCIDevice(h, parentPF) {
+					return CardVFs{}, devices.BDF{}, fmt.Errorf("%s is an SR-IOV VF of non-NVIDIA device %s, not an NVIDIA vGPU VF", vf, parentPF)
+				}
+				if wantPF != (devices.BDF{}) && parentPF != wantPF {
+					return CardVFs{}, devices.BDF{}, fmt.Errorf("VF %s belongs to GPU %s, not --gpu %s", vf, parentPF, wantPF)
+				}
 				for _, c := range cards {
-					if c.PF == pf {
+					if c.PF == parentPF {
 						return c, vf, nil
 					}
 				}
-				return CardVFs{PF: pf, VFs: []devices.BDF{vf}}, vf, nil
+				return CardVFs{PF: parentPF, Device: readPCIDevice(h, parentPF), VFs: []devices.BDF{vf}}, vf, nil
+			}
+		}
+
+		// When mutating a VM (!printOnly), refuse any --vf that is not an active NVIDIA SR-IOV VF.
+		if !printOnly {
+			return CardVFs{}, devices.BDF{}, fmt.Errorf("%s is not an active NVIDIA SR-IOV VF (run 'sudo geforce-sriov activate' or 'geforce-sriov status' to see active VFs)", vf)
+		}
+
+		// Offline/unactivated --print snippet mode: allow unmaterialized VF addresses,
+		// while still enforcing --gpu ownership when --gpu is explicitly specified.
+		if wantPF != (devices.BDF{}) {
+			ariSameBus := vf.Domain == wantPF.Domain && vf.Bus == wantPF.Bus && vf.Slot != wantPF.Slot
+			if !vfBelongsToPF(h, vf, wantPF) && !ariSameBus {
+				return CardVFs{}, devices.BDF{}, fmt.Errorf("VF %s does not belong to --gpu %s", vf, wantPF)
+			}
+			for _, c := range cards {
+				if c.PF == wantPF {
+					return c, vf, nil
+				}
+			}
+			return CardVFs{PF: wantPF, Device: readPCIDevice(h, wantPF), VFs: []devices.BDF{vf}}, vf, nil
+		}
+		for _, c := range cards {
+			if c.PF != (devices.BDF{}) && vfBelongsToPF(h, vf, c.PF) {
+				return c, vf, nil
 			}
 		}
 		if len(cards) == 1 {
@@ -1005,6 +1300,9 @@ func resolveCardAndVF(cards []CardVFs, allVMs []VMInfo, gpuStr, vfStr string) (C
 	usedByAny := make(map[devices.BDF]bool)
 	for _, vm := range allVMs {
 		for _, a := range vm.HostPCIs {
+			if a.VF == (devices.BDF{}) {
+				continue
+			}
 			usedByAny[a.VF] = true
 			if vm.Running {
 				usedByRunning[a.VF] = true
@@ -1014,20 +1312,16 @@ func resolveCardAndVF(cards []CardVFs, allVMs []VMInfo, gpuStr, vfStr string) (C
 
 	var card CardVFs
 	if gpuStr != "" {
-		pf, err := devices.ParsePF(gpuStr)
-		if err != nil {
-			return CardVFs{}, devices.BDF{}, fmt.Errorf("invalid --gpu %q: %w", gpuStr, err)
-		}
 		found := false
 		for _, c := range cards {
-			if c.PF == pf {
+			if c.PF == wantPF {
 				card = c
 				found = true
 				break
 			}
 		}
 		if !found {
-			return CardVFs{}, devices.BDF{}, fmt.Errorf("GPU %s is not a selected GPU with VFs", pf)
+			return CardVFs{}, devices.BDF{}, fmt.Errorf("GPU %s is not a selected GPU with VFs", wantPF)
 		}
 	} else {
 		if len(cards) == 0 {
@@ -1095,6 +1389,9 @@ func exitCodeForVMError(err error) int {
 }
 
 func vmStateLabel(vm VMInfo) string {
+	if vm.State != "" {
+		return vm.State
+	}
 	if vm.Running {
 		return "running"
 	}
@@ -1141,10 +1438,13 @@ func quickAttachmentStatus(vm VMInfo, a Attachment) string {
 
 // --- vm prepare-libvirt <DOMAIN> ---
 
-func cmdPrepareLibvirt(_ context.Context, h sys.Host, cfg config.Config, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func cmdPrepareLibvirt(ctx context.Context, h sys.Host, cfg config.Config, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("vm prepare-libvirt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitUsage
 	}
 	if fs.NArg() < 1 {
@@ -1175,13 +1475,39 @@ func cmdPrepareLibvirt(_ context.Context, h sys.Host, cfg config.Config, args []
 		return ExitOK
 	}
 
+	// Pre-check every target VF before mutating any VF so multi-VF domains stay atomic.
+	for _, entry := range entries {
+		if active, reason := activate.IsVFActiveInVM(h, entry.VF); active {
+			fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: refusing to modify active VF %s: %s\n", domain, entry.VF, reason)
+			return ExitRefused
+		}
+	}
+
 	for _, entry := range entries {
 		vf := entry.VF
 		if err := WriteVFPowerOn(h, vf); err != nil {
 			fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s power/control=on failed: %v\n", domain, vf, err)
 			return ExitFail
 		}
+		pf, hasPF := resolveVFParentPF(h, vf)
+		pidPath := h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "placement_id")
+		isMixed := hasPF && len(cfg.VFTypesFor(pf)) > 0
 		cur := ReadVFCurrentType(h, vf)
+		savedPID := ""
+		if isMixed {
+			// Only preserve an existing sysfs placement_id when the VF already holds
+			// entry.Type; when switching from a different type, the previous type's
+			// placement stride may be invalid for entry.Type.
+			if cur == entry.Type {
+				if p, err := sys.ReadTrimmed(h, pidPath); err == nil && p != "" && p != "65535" {
+					savedPID = p
+				}
+			}
+			if savedPID == "" {
+				savedPID = solveMixedPlacementIDForVF(h, cfg, pf, vf, entry.Type)
+			}
+		}
+
 		if cur != entry.Type {
 			if cur != 0 {
 				if err := WriteVFCurrentType(h, vf, 0); err != nil {
@@ -1198,12 +1524,35 @@ func cmdPrepareLibvirt(_ context.Context, h sys.Host, cfg config.Config, args []
 				return ExitFail
 			}
 		}
+		if savedPID != "" {
+			if curPID, err := sys.ReadTrimmed(h, pidPath); err == nil && curPID != savedPID {
+				pidInt, pErr := strconv.Atoi(savedPID)
+				if pErr != nil {
+					fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s invalid placement_id %q: %v\n", domain, vf, savedPID, pErr)
+					return ExitFail
+				}
+				canonical, fErr := driver.FormatPlacementID(pidInt)
+				if fErr != nil {
+					fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s placement_id format error: %v\n", domain, vf, fErr)
+					return ExitFail
+				}
+				if wErr := h.WriteFile(pidPath, []byte(canonical), 0o644); wErr != nil {
+					fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s write placement_id %s failed: %v\n", domain, vf, canonical, wErr)
+					return ExitFail
+				}
+				if gotPID, rErr := sys.ReadTrimmed(h, pidPath); rErr == nil && gotPID != canonical {
+					fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s placement_id reads %q after writing %q\n", domain, vf, gotPID, canonical)
+					return ExitFail
+				}
+			}
+		}
 		// Apply configured vgpu_params for this VF's parent PF when available.
-		if pf, ok := resolveVFParentPF(h, vf); ok {
-			if payload := config.FormatVFParams(cfg.VFParamsForCard(pf)); payload != "" {
+		if hasPF {
+			isMIG := driver.IsPFMIGEnabled(ctx, h, pf) || isVFTypeMIG(h, pf, vf, entry.Type)
+			if paramsText := config.FormatVFParams(cfg.VFParamsForCardWithMIG(pf, isMIG)); paramsText != "" {
 				paramsPath := h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params")
-				if _, statErr := h.Stat(paramsPath); statErr == nil && ReadVFParams(h, vf) != payload {
-					if err := WriteVFParams(h, vf, payload); err != nil {
+				if _, statErr := h.Stat(paramsPath); statErr == nil && ReadVFParams(h, vf) != paramsText {
+					if err := WriteVFParams(h, vf, paramsText); err != nil {
 						fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: warning: VF %s vgpu_params write failed: %v\n", domain, vf, err)
 					}
 				}
@@ -1212,6 +1561,218 @@ func cmdPrepareLibvirt(_ context.Context, h sys.Host, cfg config.Config, args []
 		fmt.Fprintf(stdout, "prepare-libvirt %s: VF %s ready (type %d)\n", domain, vf, entry.Type)
 	}
 	return ExitOK
+}
+
+// isMIGTypeName reports whether a vGPU profile name encodes a MIG slice
+// suffix of the form "-<digits>-<digits><class>" (for example "DC-1-4Q" or
+// "A100-2-20C").
+func isMIGTypeName(name string) bool {
+	name = strings.TrimSpace(name)
+	if len(name) < 4 {
+		return false
+	}
+	last := name[len(name)-1]
+	if !((last >= 'A' && last <= 'Z') || (last >= 'a' && last <= 'z')) {
+		return false
+	}
+	lastDash := strings.LastIndexByte(name, '-')
+	if lastDash <= 0 || lastDash >= len(name)-2 {
+		return false
+	}
+	// Trailing numeric VRAM before the class letter (e.g. "4" in "4Q").
+	sizeDigits := name[lastDash+1 : len(name)-1]
+	for i := 0; i < len(sizeDigits); i++ {
+		if sizeDigits[i] < '0' || sizeDigits[i] > '9' {
+			return false
+		}
+	}
+	before := name[:lastDash]
+	prevDash := strings.LastIndexByte(before, '-')
+	if prevDash < 0 || prevDash >= len(before)-1 {
+		return false
+	}
+	seg := before[prevDash+1:]
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isVFTypeMIG reports whether typeID on vf/pf is a MIG-backed vGPU profile by
+// delegating to driver.IsVFTypeMIG (sysfs mdev_supported_types + PF
+// vgpu_supported_types) and falling back to the scaled or stock vgpuConfig.xml
+// profile table when sysfs metadata is absent.
+func isVFTypeMIG(h sys.Host, pf, vf devices.BDF, typeID int) bool {
+	if typeID <= 0 {
+		return false
+	}
+	if driver.IsVFTypeMIG(h, pf, vf, typeID) {
+		return true
+	}
+	for _, xmlPath := range []string{config.TypeTableXMLPath, config.StockVGPUConfigXML} {
+		data, err := h.ReadFile(h.RootPath(strings.TrimPrefix(xmlPath, "/")))
+		if err != nil {
+			continue
+		}
+		profiles, err := driver.ParseVGPUProfiles(data)
+		if err != nil {
+			continue
+		}
+		if prof, ok := profiles[typeID]; ok {
+			return prof.GPUInstanceSize > 0 || driver.IsMIGTypeLabel(prof.Name) || isMIGTypeName(prof.Name)
+		}
+	}
+	return false
+}
+
+// solveMixedPlacementIDForVF computes the configured mixed-size placement_id for
+// vf on pf when sysfs nvidia/placement_id is currently unset (or across a type
+// change) and wantType matches the VF's configured vf_types slot. If wantType
+// differs from vf_types[vfIdx], returns "" so RM picks a valid placement_id.
+func solveMixedPlacementIDForVF(h sys.Host, cfg config.Config, pf, vf devices.BDF, wantType int) string {
+	vfTypes := cfg.VFTypesFor(pf)
+	if len(vfTypes) == 0 {
+		return ""
+	}
+	vfs := ReadPFVFs(h, pf)
+	vfIdx := -1
+	for i, cand := range vfs {
+		if cand == vf {
+			vfIdx = i
+			break
+		}
+	}
+	if vfIdx < 0 || vfIdx >= len(vfTypes) {
+		return ""
+	}
+	if wantType > 0 && vfTypes[vfIdx] != wantType {
+		return ""
+	}
+
+	var xmlData []byte
+	for _, p := range []string{
+		h.RootPath(strings.TrimPrefix(config.TypeTableXMLPath, "/")),
+		h.RootPath("etc", "geforce-sriov", "vgpuConfig.xml"),
+		h.RootPath("usr", "share", "nvidia", "vgpu", "vgpuConfig.xml"),
+	} {
+		if data, err := h.ReadFile(p); err == nil && len(data) > 0 {
+			xmlData = data
+			break
+		}
+	}
+	if len(xmlData) == 0 {
+		return ""
+	}
+
+	fbMiB := resolveCardFBTotalMiBOffline(h, pf)
+	if fbMiB <= 0 {
+		return ""
+	}
+	drvCard := driver.CardInfo{
+		BDF:        pf,
+		Device:     readPCIDevice(h, pf),
+		FBTotalMiB: fbMiB,
+	}
+	tableOpts, err := driver.ParseScaledCardOptions(xmlData, drvCard)
+	if err != nil {
+		return ""
+	}
+	numVFs := len(vfs)
+	if cfgVFs := cfg.VFsFor(pf); cfgVFs > numVFs {
+		numVFs = cfgVFs
+	}
+	fit, err := driver.ValidateAndSolveMixedTypes(drvCard, numVFs, vfTypes, tableOpts)
+	if err != nil || fit == nil || vfIdx >= len(fit.PlacementIDStrings) {
+		return ""
+	}
+	return fit.PlacementIDStrings[vfIdx]
+}
+
+func resolveCardFBTotalMiBOffline(h sys.Host, pf devices.BDF) int {
+	if ttData, err := h.ReadFile(h.RootPath(strings.TrimPrefix(config.TypeTableRecordPath, "/"))); err == nil {
+		if rec, err := config.ParseTypeTableRecord(ttData); err == nil {
+			if gib := rec.CardMemoryGiB[pf]; gib > 0 {
+				return gib * 1024
+			}
+		}
+	}
+	if sub := readCardPresentedSubsystem(h, pf); sub > devices.PresentedSubBase {
+		return int(sub-devices.PresentedSubBase) * 1024
+	}
+	return 0
+}
+
+// mappingPoolOwnedVFs returns the deduplicated owned VFs belonging to a Proxmox
+// PCI resource mapping on this host.
+func mappingPoolOwnedVFs(att Attachment, vfToCard map[devices.BDF]CardVFs, mappings map[string]ProxmoxPCIMapping, localNode string) []devices.BDF {
+	if !att.ViaMapping {
+		return nil
+	}
+	cands := att.MappingBDFs
+	if len(cands) == 0 {
+		if m, found := mappings[att.MappingName]; found {
+			cands = localMappingBDFs(m, localNode)
+		}
+	}
+	seen := make(map[devices.BDF]bool, len(cands))
+	var out []devices.BDF
+	for _, bdf := range cands {
+		if bdf == (devices.BDF{}) || seen[bdf] {
+			continue
+		}
+		if _, ours := vfToCard[bdf]; ours {
+			seen[bdf] = true
+			out = append(out, bdf)
+		}
+	}
+	return out
+}
+
+// resolveMappedVGPU determines whether a Proxmox hostpciN: mapping=<name>
+// attachment targets a vGPU VF (either because mdev=nvidia-<type> is explicitly
+// present or because /etc/pve/mapping/pci.cfg resolves mapping=<name> to one or
+// more of our configured vGPU VFs). Non-GPU resource mappings (NVMe, NIC, USB,
+// HBA) return ok=false so vm list and vm check never flag them as broken vGPU VFs.
+// When the mapping is a multi-VF pool and att.VF is unset, vf is returned as zero
+// while pf is populated from the pool so callers preserve pool semantics.
+func resolveMappedVGPU(att Attachment, vfToPF map[devices.BDF]devices.BDF, mappings map[string]ProxmoxPCIMapping, localNode string) (vf devices.BDF, pf devices.BDF, ok bool) {
+	if !att.ViaMapping {
+		return devices.BDF{}, devices.BDF{}, false
+	}
+	cands := att.MappingBDFs
+	if len(cands) == 0 {
+		if m, found := mappings[att.MappingName]; found {
+			cands = localMappingBDFs(m, localNode)
+		}
+	}
+	seen := make(map[devices.BDF]bool, len(cands))
+	var matched []devices.BDF
+	for _, bdf := range cands {
+		if bdf == (devices.BDF{}) || seen[bdf] {
+			continue
+		}
+		if _, ours := vfToPF[bdf]; ours {
+			seen[bdf] = true
+			matched = append(matched, bdf)
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0], vfToPF[matched[0]], true
+	}
+	if len(matched) > 1 {
+		if att.VF != (devices.BDF{}) {
+			if p, ours := vfToPF[att.VF]; ours {
+				return att.VF, p, true
+			}
+		}
+		return devices.BDF{}, vfToPF[matched[0]], true
+	}
+	if att.MdevType > 0 {
+		return att.VF, devices.BDF{}, true
+	}
+	return devices.BDF{}, devices.BDF{}, false
 }
 
 func resolveVFParentPF(h sys.Host, vf devices.BDF) (devices.BDF, bool) {
@@ -1228,25 +1789,36 @@ func resolveVFParentPF(h sys.Host, vf devices.BDF) (devices.BDF, bool) {
 
 // defaultParamsCoverPF reports whether nvidia_vgpu_vfio's default_vgpu_params string
 // applies req (e.g. "override_bar1_size=1") to pf (either globally or under pf's
-// per-PF stanza "0000:bb:dd.f:...").
+// per-PF stanza "0000:bb:dd.f=k=v,..." or legacy "0000:bb:dd.f:k=v,...").
 func defaultParamsCoverPF(raw string, pf devices.BDF, req string) bool {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	req = strings.TrimSpace(req)
+	if raw == "" || req == "" {
 		return false
 	}
-	pfPrefix := pf.String() + ":"
+	pfEq := strings.ToLower(pf.String()) + "="
+	pfColon := strings.ToLower(pf.String()) + ":"
 	for _, stanza := range strings.Split(raw, ";") {
 		stanza = strings.TrimSpace(stanza)
 		if stanza == "" {
 			continue
 		}
-		if strings.HasPrefix(stanza, pfPrefix) {
-			if strings.Contains(stanza[len(pfPrefix):], req) {
-				return true
-			}
-		} else if !strings.Contains(stanza, ":") {
+		lower := strings.ToLower(stanza)
+		var params string
+		switch {
+		case strings.HasPrefix(lower, pfEq):
+			params = stanza[len(pfEq):]
+		case strings.HasPrefix(lower, pfColon):
+			params = stanza[len(pfColon):]
+		case !strings.Contains(stanza, ":"):
 			// Global fallback stanza without a PF prefix.
-			if strings.Contains(stanza, req) {
+			params = stanza
+		default:
+			// Scoped to a different PF.
+			continue
+		}
+		for _, tok := range strings.Split(params, ",") {
+			if strings.TrimSpace(tok) == req {
 				return true
 			}
 		}

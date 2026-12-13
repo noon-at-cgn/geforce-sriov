@@ -10,7 +10,7 @@
 
 #include <linux/types.h>
 
-#include "payload.h"
+#include "dmem_frame.h"
 #include "sha256.h"
 
 #define PLM_DEFAULT_FW_PREFIX "geforce-sriov/booter"

@@ -39,7 +39,7 @@
 # Test overrides: GS_MODPROBE_DIR, GS_DISC_DIR, GS_PCI_DEVICES_DIR, GS_PCI_IDS,
 # GS_PKG (apt, dnf, zypper, pacman or none), GS_KERNEL, GS_BOOT_DIR, GS_MODULES_DIR, GS_PREREQ_PATH (where the build tools are
 # looked up), GS_INITRAMFS_PATH (where initramfs tools are looked up), GS_SESSION_TYPE, GS_SYSMOD, GS_INSTALLER_LOG, GS_USR_SRC,
-# GS_EFIVARS_DIR, and those of driver-files.sh.
+# GS_EFIVARS_DIR, GS_OS_RELEASE, and those of driver-files.sh.
 set -u
 PATH=$PATH:/usr/sbin:/sbin   # update-initramfs and ldconfig, also when root's PATH lacks them (Debian's su)
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -52,6 +52,7 @@ moddir=${GS_MODULES_DIR:-/lib/modules}
 ilog=${GS_INSTALLER_LOG:-/var/log/nvidia-installer.log}
 usrsrc=${GS_USR_SRC:-/usr/src}
 efivars=${GS_EFIVARS_DIR:-/sys/firmware/efi/efivars}
+osrelease=${GS_OS_RELEASE:-/etc/os-release}
 
 die() { echo "install: $1" >&2; exit "${2:-1}"; }
 usage="usage: install.sh [--yes] [--existing=patch|replace] [--force-patch]   (uninstall: uninstall.sh [--yes] [--keep-driver])"
@@ -73,7 +74,12 @@ for a in "$@"; do
 done
 { [ "$un" = 1 ] && { [ -n "$existing" ] || [ "$force_patch" = 1 ]; }; } || { [ "$un" = 0 ] && [ "$keep" = 1 ]; } && die "$usage" 2
 
-applied='' skipped='' kept='' notes='' restart=0 reload=0 rc=0
+# Upfront root check on real guests (skipped when test harness overrides are active).
+if [ -z "${GS_MODPROBE_DIR:-}${GS_STATE_DIR:-}${GS_PKG:-}${GS_PREREQ_PATH:-}${GS_DISC_DIR:-}" ] && [ "$(id -u 2>/dev/null || echo 0)" != 0 ]; then
+	die "run as root (use: sudo sh $0 $*)" 1
+fi
+
+applied='' skipped='' kept='' notes='' restart=0 reload=0 rc=0 revert_failed=0
 note() { printf '%s\n' "$*"; }
 add() { eval "$1=\"\${$1}  - \$2
 \""; }
@@ -111,8 +117,9 @@ rebuild_initramfs() {   # a failed rebuild is reported (exit code 1) and the run
 		if (PATH=$ip; dracut --regenerate-all --force); then return 0; fi
 		note "'dracut --regenerate-all --force' failed; falling back to 'dracut -f'."
 		set -- dracut -f
+	elif (PATH=$ip; command -v limine-mkinitcpio >/dev/null 2>&1); then set -- limine-mkinitcpio
 	elif (PATH=$ip; command -v mkinitcpio >/dev/null 2>&1); then set -- mkinitcpio -P
-	else note "No update-initramfs, dracut or mkinitcpio found: if this guest loads nvidia from an initramfs, rebuild it yourself."; return 0
+	else note "No update-initramfs, dracut, limine-mkinitcpio or mkinitcpio found: if this guest loads nvidia from an initramfs, rebuild it yourself."; return 0
 	fi
 	(PATH=$ip; "$@") && return 0
 	note "'$*' failed: run it again yourself before you restart the VM."
@@ -141,11 +148,11 @@ classify_nvidia_pci_id() {
 	case $dev in '' | *[!0-9a-f]*) return 0 ;; esac
 	dec=$((0x$dev))
 	nv_total=$((nv_total + 1))
-	if { [ "$dec" -ge $((0x2200)) ] && [ "$dec" -le $((0x25ff)) ]; } || { [ "$dec" -ge $((0x20b0)) ] && [ "$dec" -le $((0x20ff)) ]; }; then
+	if { [ "$dec" -ge $((0x2200)) ] && [ "$dec" -le $((0x22ff)) ]; } || { [ "$dec" -ge $((0x2400)) ] && [ "$dec" -le $((0x25ff)) ]; } || { [ "$dec" -ge $((0x20b0)) ] && [ "$dec" -le $((0x20ff)) ]; }; then
 		nv_ampere=$((nv_ampere + 1))
 	elif [ "$dec" -ge $((0x2600)) ] && [ "$dec" -le $((0x28ff)) ]; then
 		nv_ada=$((nv_ada + 1))
-	elif [ "$dec" -ge $((0x2900)) ] && [ "$dec" -le $((0x2fff)) ]; then
+	elif [ "$dec" -ge $((0x2b00)) ] && [ "$dec" -le $((0x2fff)) ]; then
 		nv_blackwell=$((nv_blackwell + 1))
 	else
 		nv_other=$((nv_other + 1))
@@ -221,9 +228,20 @@ has_drm_display_helper() {
 	return 1
 }
 
+os_id() {
+	[ -r "$osrelease" ] || return 0
+	awk -F= '$1 == "ID" { gsub(/["\047]/, "", $2); print tolower($2); exit }' "$osrelease" 2>/dev/null
+}
+
 drm_missing_hint() {
-	note "Warning: kernel $kver is missing the drm_display_helper module (common on minimal or cloud kernels such as linux-kvm)."
-	note "Install a full kernel such as 'linux-generic' (with its 'linux-modules-extra' package), reboot into it, and run install.sh again."
+	case $(os_id) in
+	debian)
+		note "Warning: kernel $kver is missing the drm_display_helper module (common on minimal or cloud kernels such as linux-image-cloud-amd64)."
+		note "Install the full Debian kernel ('linux-image-amd64' and 'linux-headers-amd64'), reboot into it, and run install.sh again." ;;
+	*)
+		note "Warning: kernel $kver is missing the drm_display_helper module (common on minimal or cloud kernels such as linux-kvm)."
+		note "Install a full kernel such as 'linux-generic' (with its 'linux-modules-extra' package), reboot into it, and run install.sh again." ;;
+	esac
 }
 
 secure_boot_enabled() {
@@ -293,7 +311,18 @@ kernel_header_pkg() {
 	apt) printf 'linux-headers-%s\n' "$1" ;;
 	dnf) printf 'kernel-devel-%s\n' "$1" ;;
 	zypper) printf 'kernel-%s-devel\n' "${1##*-}" ;;   # the kernel flavour: 6.4.0-150600.23-default -> kernel-default-devel
-	pacman) printf '%s-headers\n' "$(pacman -Qoq -- "$moddir/$1/vmlinuz" 2>/dev/null || echo linux)" ;;
+	pacman)
+		_kpkg=$(pacman -Qoq -- "$moddir/$1/vmlinuz" 2>/dev/null)
+		if [ -n "$_kpkg" ]; then
+			printf '%s-headers\n' "$_kpkg"
+		else
+			case $1 in
+			*-lts | *-lts-*) printf 'linux-lts-headers\n' ;;
+			*-zen | *-zen-*) printf 'linux-zen-headers\n' ;;
+			*-hardened | *-hardened-*) printf 'linux-hardened-headers\n' ;;
+			*) printf 'linux-headers\n' ;;
+			esac
+		fi ;;
 	*) printf '%s\n' - ;;
 	esac
 }
@@ -304,14 +333,24 @@ apt_pkg_available() {
 	[ -n "$cand" ] && [ "$cand" != "(none)" ]
 }
 
-no_compat32=0 multilib_noted=0 zypper_no_dkms=0 zypper_dkms_noted=0 drm_unavail=0 drm_unavail_noted=0
+pkg_available() {
+	case $fam in
+	apt) apt_pkg_available "$1" ;;
+	dnf) dnf info "$1" >/dev/null 2>&1 ;;
+	zypper) zypper --non-interactive se -x "$1" >/dev/null 2>&1 ;;
+	pacman) pacman -Si "$1" >/dev/null 2>&1 ;;
+	*) return 0 ;;
+	esac
+}
+
+no_compat32=0 compat32_pkg='' multilib_noted=0 repo_no_dkms=0 repo_dkms_noted=0 drm_unavail=0 drm_unavail_noted=0
 
 # missing_prereqs <driver>: sets miss (what is missing, for people) and pkgs (the packages of $fam that provide it),
 # plus req_miss/staged_miss/opt_miss and req_pkgs/staged_pkgs separating running-kernel/required items from extra staged kernels.
 # python3 always (the driver file step needs it); with <driver> 1 also what NVIDIA's installer needs.
 missing_prereqs() {
-	miss='' req_miss='' staged_miss='' opt_miss='' pkgs='' req_pkgs='' staged_pkgs='' i386=0
-	no_compat32=0 zypper_no_dkms=0 drm_unavail=0
+	miss='' req_miss='' staged_miss='' opt_miss='' pkgs='' req_pkgs='' staged_pkgs='' deferred_avail_pkgs='' i386=0
+	no_compat32=0 compat32_pkg='' repo_no_dkms=0 drm_unavail=0
 	add_pkg() {
 		# shellcheck disable=SC2086
 		for _p in $1; do
@@ -361,7 +400,14 @@ missing_prereqs() {
 	if [ "$fam" = apt ]; then
 		for kv in $(target_kernels); do
 			has_drm_display_helper "$kv" && continue
-			if apt_pkg_available "linux-modules-extra-$kv"; then
+			if [ "$apt_updated" = 0 ] && apt_needs_update; then
+				deferred_avail_pkgs="$deferred_avail_pkgs linux-modules-extra-$kv"
+				if [ "$kv" = "$kver" ]; then
+					need "the DRM display helper modules of the running kernel $kv" "linux-modules-extra-$kv"
+				else
+					need_staged "the DRM display helper modules of staged kernel $kv" "linux-modules-extra-$kv"
+				fi
+			elif apt_pkg_available "linux-modules-extra-$kv"; then
 				if [ "$kv" = "$kver" ]; then
 					need "the DRM display helper modules of the running kernel $kv" "linux-modules-extra-$kv"
 				else
@@ -373,8 +419,8 @@ missing_prereqs() {
 		done
 	fi
 	if ! have dkms; then
-		if [ "$fam" = zypper ] && ! zypper --non-interactive se -x dkms >/dev/null 2>&1; then
-			zypper_no_dkms=1
+		if { [ "$fam" = zypper ] || [ "$fam" = dnf ]; } && ! pkg_available dkms; then
+			repo_no_dkms=1
 		else
 			need dkms dkms
 		fi
@@ -384,31 +430,110 @@ missing_prereqs() {
 		apt)
 			dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386 || i386=1
 			need "the 32-bit C library (for 32-bit programs)" 'libc6:i386' ;;
-		dnf) need "the 32-bit C library (for 32-bit programs)" glibc.i686 ;;
-		zypper) need "the 32-bit C library (for 32-bit programs)" glibc-32bit ;;
+		dnf)
+			if pkg_available glibc.i686; then
+				need "the 32-bit C library (for 32-bit programs)" glibc.i686
+			else
+				no_compat32=1
+				compat32_pkg=glibc.i686
+			fi ;;
+		zypper)
+			if pkg_available glibc-32bit; then
+				need "the 32-bit C library (for 32-bit programs)" glibc-32bit
+			else
+				no_compat32=1
+				compat32_pkg=glibc-32bit
+			fi ;;
 		pacman)
-			if pacman -Si lib32-glibc >/dev/null 2>&1; then
+			if [ "$pacman_synced" = 0 ] && pacman_needs_sync; then
+				deferred_avail_pkgs="$deferred_avail_pkgs lib32-glibc"
+				need "the 32-bit C library (for 32-bit programs)" lib32-glibc
+			elif pkg_available lib32-glibc; then
 				need "the 32-bit C library (for 32-bit programs)" lib32-glibc
 			else
 				no_compat32=1
+				compat32_pkg=lib32-glibc
 			fi ;;
 		*) need "the 32-bit C library (for 32-bit programs)" - ;;
 		esac
 	fi
 	if [ "$fam" = dnf ] && ! rpm -q elfutils-libelf-devel >/dev/null 2>&1; then
-		if dnf info elfutils-libelf-devel >/dev/null 2>&1; then
+		if pkg_available elfutils-libelf-devel; then
 			need_opt "ELF library development headers (for kernel module builds)" elfutils-libelf-devel
 		fi
 	fi
 }
 
+filter_staged_pkgs() {
+	installed_pkgs=''
+	_src_label="$fam repositories"
+	[ "$fam" = apt ] && _src_label="apt cache"
+	# shellcheck disable=SC2086
+	for p in $pkgs; do
+		case " $staged_pkgs " in
+		*" $p "*)
+			if ! pkg_available "$p"; then
+				note "Warning: staged kernel header package $p is not available in $_src_label; skipping it."
+				add notes "staged kernel header package $p is not available in $_src_label (skipped)"
+				continue
+			fi ;;
+		esac
+		case " $deferred_avail_pkgs " in
+		*" $p "*)
+			if ! pkg_available "$p"; then
+				continue
+			fi ;;
+		esac
+		installed_pkgs="$installed_pkgs $p"
+	done
+}
+
+pacman_sync_dir=${GS_PACMAN_SYNC_DIR:-/var/lib/pacman/sync}
+pacman_synced=0
+pacman_needs_sync() {
+	if [ -n "${GS_PKG:-}" ] && [ -z "${GS_PACMAN_SYNC_DIR:-}" ]; then return 1; fi
+	[ ! -d "$pacman_sync_dir" ] || ! ls "$pacman_sync_dir"/*.db >/dev/null 2>&1
+}
+
+ensure_pacman_synced() {
+	[ "$fam" = pacman ] || return 0
+	[ "$pacman_synced" = 0 ] || return 0
+	pacman_needs_sync || return 0
+	run_pm_with_lock_retry pacman -Sy --noconfirm || return 1
+	pacman_synced=1
+}
+
+apt_lists_dir=${GS_APT_LISTS_DIR:-/var/lib/apt/lists}
+apt_updated=0
+apt_needs_update() {
+	if [ -n "${GS_PKG:-}" ] && [ -z "${GS_APT_LISTS_DIR:-}" ]; then return 1; fi
+	[ ! -d "$apt_lists_dir" ] || ! ls "$apt_lists_dir"/*_Packages* >/dev/null 2>&1
+}
+
 pm_line() {   # the commands pm_install runs, for the question
 	case $fam in
-	apt) [ "$i386" = 0 ] || printf 'dpkg --add-architecture i386; '; printf 'apt-get update; apt-get install -y%s' "$pkgs" ;;
+	apt) [ "$i386" = 0 ] || printf 'dpkg --add-architecture i386; '; printf 'apt-get -o DPkg::Lock::Timeout=120 update; apt-get -o DPkg::Lock::Timeout=120 install -y%s' "$pkgs" ;;
 	dnf) printf 'dnf install -y%s' "$pkgs" ;;
 	zypper) printf 'zypper -n install%s' "$pkgs" ;;
-	pacman) printf 'pacman -S --needed --noconfirm%s' "$pkgs" ;;
+	pacman)
+		if [ "$pacman_synced" = 0 ] && pacman_needs_sync; then printf 'pacman -Sy --noconfirm; pacman -S --needed --noconfirm%s' "$pkgs"
+		else printf 'pacman -S --needed --noconfirm%s' "$pkgs"; fi ;;
 	esac
+}
+
+run_pm_with_lock_retry() {
+	_attempt=0
+	while :; do
+		"$@" && return 0
+		_r=$?
+		_attempt=$((_attempt + 1))
+		# Retry briefly if another package manager instance holds a lock on real hosts.
+		if [ -n "${GS_PKG:-}" ] || [ "$_attempt" -ge 5 ]; then
+			return "$_r"
+		fi
+		note "Package manager busy (exit $_r); retrying in 5s ($_attempt/5)..."
+		sleep 5
+	done
 }
 
 pm_install() {
@@ -416,44 +541,63 @@ pm_install() {
 	# shellcheck disable=SC2086
 	case $fam in
 	apt)
-		{ [ "$i386" = 0 ] || dpkg --add-architecture i386; } && apt-get update || return 1
-		for p in $pkgs; do
-			case " $staged_pkgs " in
-			*" $p "*)
-				if ! apt_pkg_available "$p"; then
-					note "Warning: staged kernel header package $p is not available in apt cache; skipping it."
-					add notes "staged kernel header package $p is not available in apt cache (skipped)"
-					continue
-				fi ;;
-			esac
-			installed_pkgs="$installed_pkgs $p"
-		done
+		if [ "$i386" != 0 ]; then
+			dpkg --add-architecture i386 || return 1
+			apt_updated=0
+		fi
+		if [ "$apt_updated" = 0 ]; then
+			apt-get -o DPkg::Lock::Timeout=120 update || return 1
+			apt_updated=1
+		fi
+		filter_staged_pkgs
 		[ -n "$installed_pkgs" ] || return 0
-		DEBIAN_FRONTEND=noninteractive apt-get install -y $installed_pkgs ;;
-	dnf) installed_pkgs=$pkgs; dnf install -y $pkgs ;;
-	zypper) installed_pkgs=$pkgs; zypper -n install $pkgs ;;
-	pacman) installed_pkgs=$pkgs; pacman -S --needed --noconfirm $pkgs ;;
+		DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y $installed_pkgs ;;
+	dnf)
+		filter_staged_pkgs
+		[ -n "$installed_pkgs" ] || return 0
+		run_pm_with_lock_retry dnf install -y $installed_pkgs ;;
+	zypper)
+		filter_staged_pkgs
+		[ -n "$installed_pkgs" ] || return 0
+		run_pm_with_lock_retry zypper -n install $installed_pkgs ;;
+	pacman)
+		ensure_pacman_synced || return 1
+		filter_staged_pkgs
+		[ -n "$installed_pkgs" ] || return 0
+		run_pm_with_lock_retry pacman -S --needed --noconfirm $installed_pkgs ;;
 	esac
+}
+
+emit_prereq_notes() {
+	if [ "$drm_unavail" = 1 ] && [ "$drm_unavail_noted" = 0 ]; then
+		drm_unavail_noted=1
+		drm_missing_hint
+		case $(os_id) in
+		debian) add notes "kernel $kver lacks drm_display_helper: install linux-image-amd64 and linux-headers-amd64 and reboot" ;;
+		*) add notes "kernel $kver lacks drm_display_helper and linux-modules-extra-$kver is unavailable: install linux-generic (with linux-modules-extra) and reboot" ;;
+		esac
+	fi
+	if [ "$repo_no_dkms" = 1 ] && [ "$repo_dkms_noted" = 0 ]; then
+		repo_dkms_noted=1
+		note "Warning: dkms is unavailable in configured $fam repositories; continuing without DKMS."
+		add notes "dkms is unavailable in configured $fam repositories; continued without DKMS"
+	fi
+	if [ "$no_compat32" = 1 ] && [ "$multilib_noted" = 0 ]; then
+		multilib_noted=1
+		if [ "$fam" = pacman ]; then
+			note "Note: lib32-glibc skipped because [multilib] is disabled in /etc/pacman.conf (passing --no-install-compat32-libs to NVIDIA's installer)."
+			add notes "lib32-glibc skipped because [multilib] is disabled in /etc/pacman.conf (--no-install-compat32-libs used)"
+		else
+			note "Note: ${compat32_pkg:-32-bit libc} is unavailable in configured $fam repositories (passing --no-install-compat32-libs to NVIDIA's installer)."
+			add notes "${compat32_pkg:-32-bit libc} unavailable in $fam repositories (--no-install-compat32-libs used)"
+		fi
+	fi
 }
 
 # prerequisites <driver>: 0 when nothing is missing or the missing packages were installed after one confirmation.
 prerequisites() {
 	missing_prereqs "$1"
-	if [ "$drm_unavail" = 1 ] && [ "$drm_unavail_noted" = 0 ]; then
-		drm_unavail_noted=1
-		drm_missing_hint
-		add notes "kernel $kver lacks drm_display_helper and linux-modules-extra-$kver is unavailable: install linux-generic (with linux-modules-extra) and reboot"
-	fi
-	if [ "$zypper_no_dkms" = 1 ] && [ "$zypper_dkms_noted" = 0 ]; then
-		zypper_dkms_noted=1
-		note "Warning: dkms is unavailable in configured zypper repositories; continuing without DKMS."
-		add notes "dkms is unavailable in configured zypper repositories; continued without DKMS"
-	fi
-	if [ "$no_compat32" = 1 ] && [ "$multilib_noted" = 0 ]; then
-		multilib_noted=1
-		note "Note: lib32-glibc skipped because [multilib] is disabled in /etc/pacman.conf (passing --no-install-compat32-libs to NVIDIA's installer)."
-		add notes "lib32-glibc skipped because [multilib] is disabled in /etc/pacman.conf (--no-install-compat32-libs used)"
-	fi
+	emit_prereq_notes
 	[ -n "$miss" ] || return 0
 	note
 	note "Step: prerequisites"
@@ -475,6 +619,7 @@ prerequisites() {
 	pm_install || { note "Installing the packages failed (see above). Nothing else was changed."; return 1; }
 	[ -z "$installed_pkgs" ] || add applied "packages installed:$installed_pkgs"
 	missing_prereqs "$1"
+	emit_prereq_notes
 	[ -n "$miss" ] || return 0
 	if [ -z "$req_miss" ]; then
 		if [ -n "$staged_miss" ]; then
@@ -498,17 +643,40 @@ prerequisites() {
 	return 1
 }
 
-# driver_packages: the packages that own the installed driver's files (libcuda, nvidia-smi), one per line; nothing
+# driver_packages: the packages that own the installed driver's files (libcuda, nvidia-smi,
+# nvidia.ko, Xorg nvidia_drv.so, and companion DKMS/kernel packages), one per line; nothing
 # when NVIDIA's .run installer put them there.
 driver_packages() {
 	l=$(ldconfig -p 2>/dev/null | awk '$1 == "libcuda.so.1" && /x86-64/ { sub(/^.*=>[ \t]*/, ""); print; exit }')
-	for f in $l ${l:+$(readlink -f -- "$l")} $(command -v nvidia-smi 2>/dev/null); do
+	nvko=''
+	if command -v modinfo >/dev/null 2>&1; then
+		nvko=$(modinfo -k "$kver" -n nvidia 2>/dev/null)
+	fi
+	_base_pkgs=$(
+		for f in $l ${l:+$(readlink -f -- "$l")} $(command -v nvidia-smi 2>/dev/null) \
+			${nvko:+"$nvko"} ${nvko:+$(readlink -f -- "$nvko")} \
+			/usr/lib/xorg/modules/drivers/nvidia_drv.so /usr/lib64/xorg/modules/drivers/nvidia_drv.so; do
+			[ -e "$f" ] || continue
+			case $fam in
+			apt) p=$(dpkg-query -S -- "$f" 2>/dev/null) && printf '%s\n' "$p" | grep -v '^diversion' | sed 's/: \/.*$//' | tr ',' '\n' ;;
+			dnf | zypper) p=$(rpm -qf --qf '%{NAME}\n' -- "$f" 2>/dev/null) && printf '%s\n' "$p" ;;
+			pacman) p=$(pacman -Qoq -- "$f" 2>/dev/null) && printf '%s\n' "$p" ;;
+			esac
+		done | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | awk 'NF && !seen[$0]++'
+	)
+	[ -n "$_base_pkgs" ] || return 0
+	{
+		printf '%s\n' "$_base_pkgs"
 		case $fam in
-		apt) p=$(dpkg-query -S -- "$f" 2>/dev/null) && printf '%s\n' "$p" | grep -v '^diversion' | sed 's/: \/.*$//' | tr ',' '\n' ;;
-		dnf | zypper) p=$(rpm -qf --qf '%{NAME}\n' -- "$f" 2>/dev/null) && printf '%s\n' "$p" ;;
-		pacman) p=$(pacman -Qoq -- "$f" 2>/dev/null) && printf '%s\n' "$p" ;;
+		apt)
+			dpkg-query -W -f='${Status}\t${Package}\n' 'nvidia-dkms-*' 'nvidia-kernel-*' 'nvidia-driver-*' 'xserver-xorg-video-nvidia-*' 2>/dev/null |
+				awk -F'\t' '$1 == "install ok installed" { print $2 }' ;;
+		dnf | zypper)
+			for _extra in akmod-nvidia nvidia-open; do
+				rpm -q --qf '%{NAME}\n' "$_extra" 2>/dev/null || true
+			done ;;
 		esac
-	done | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | awk 'NF && !seen[$0]++'
+	} | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | awk 'NF && !seen[$0]++'
 }
 
 # remove_driver: removes the installed NVIDIA driver; the remover's exit code.
@@ -519,7 +687,7 @@ remove_driver() {
 		note "The installed driver comes from the packages $pk; they are removed with the package manager."
 		# shellcheck disable=SC2086
 		case $fam in
-		apt) DEBIAN_FRONTEND=noninteractive apt-get remove -y $pk ;;
+		apt) DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 remove -y $pk ;;
 		dnf) dnf remove -y $pk ;;
 		zypper) zypper -n remove $pk ;;
 		pacman) pacman -R --noconfirm $pk ;;
@@ -538,7 +706,31 @@ dm_stopped=0
 session_type() {   # the type of the login session this runs in (x11, wayland, tty...), empty when unknown
 	if [ "${GS_SESSION_TYPE+set}" ]; then printf '%s\n' "$GS_SESSION_TYPE"; return; fi
 	id=$(sed -n 's|.*/session-\([^/]*\)\.scope.*|\1|p' /proc/self/cgroup 2>/dev/null | head -n 1)
-	[ -z "$id" ] || loginctl show-session "$id" -p Type --value 2>/dev/null
+	if [ -n "$id" ]; then
+		_st=$(loginctl show-session "$id" -p Type --value 2>/dev/null)
+		if [ -n "$_st" ]; then printf '%s\n' "$_st"; return; fi
+	fi
+	# Modern systemd desktops run terminal emulators inside user@UID.service/app.slice/vte-spawn-*.scope.
+	if [ -z "${SSH_CONNECTION:-}" ]; then
+		case ${XDG_SESSION_TYPE:-} in
+		x11 | wayland | mir) printf '%s\n' "$XDG_SESSION_TYPE"; return ;;
+		esac
+		if [ -n "${WAYLAND_DISPLAY:-}" ]; then printf 'wayland\n'; return; fi
+		if [ -n "${DISPLAY:-}" ]; then printf 'x11\n'; return; fi
+		_cg=$(cat /proc/self/cgroup 2>/dev/null || true)
+		_tty=$(tty 2>/dev/null || true)
+		case $_cg in
+		*vte-spawn* | *gnome-terminal* | *konsole* | *alacritty* | *kitty* | *foot* | *wezterm* | *xfce4-terminal* | *xterm* | *tilix* | *ghostty*)
+			_u=${SUDO_USER:-${USER:-}}
+			if [ -n "$_u" ] && command -v loginctl >/dev/null 2>&1; then
+				for _sid in $(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$_u" '$3 == u { print $1 }'); do
+					_st=$(loginctl show-session "$_sid" -p Type --value 2>/dev/null)
+					case $_st in x11 | wayland | mir) printf '%s\n' "$_st"; return ;; esac
+				done
+			fi
+			case $_tty in /dev/pts/*) printf 'x11\n'; return ;; esac ;;
+		esac
+	fi
 }
 desktop_stop() {   # 0 when no desktop runs or it was stopped
 	command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet display-manager.service 2>/dev/null || return 0
@@ -785,26 +977,43 @@ fi
 
 # ---- install: the driver setting
 if [ "$un" = 0 ] && [ "$ampere_only" = 1 ]; then
+	want="options nvidia-drm modeset=1"
 	note
 	note "Step: the driver setting and driver files"
-	note "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no guest patches or modprobe setting on Ampere."
-	note "Skipped writing $conf and patching driver files. Pass --force-patch to apply them anyway."
-	add skipped "driver setting and driver files (Ampere-only guest: stock driver needs no guest patches; use --force-patch to override)"
+	note "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no guest patches on Ampere."
+	note "Skipped patching driver files (pass --force-patch to apply them anyway); enabling nvidia-drm modeset=1 for Wayland KMS."
+	if [ "$(cat -- "$conf" 2>/dev/null)" = "$want" ]; then
+		note "Already in $conf."
+		add kept "driver setting"
+	else
+		note "Changes: writes one line to $conf (options nvidia-drm modeset=1) and rebuilds the initramfs."
+		note "Solves: enables DRM kernel modesetting (KMS) for Wayland compositors on R580 Linux guests."
+		if ask "Enable nvidia-drm modeset=1 in $conf?"; then
+			{ mkdir -p -- "$(dirname -- "$conf")" && printf '%s\n' "$want" >"$conf"; } || die "cannot write $conf"
+			rebuild_initramfs
+			add applied "driver setting written to $conf (nvidia-drm modeset=1)"
+			restart=1
+		else
+			add skipped "driver setting (nvidia-drm modeset=1)"
+		fi
+	fi
+	add skipped "driver files (Ampere-only guest: stock driver needs no guest patches; use --force-patch to override)"
 elif [ "$un" = 0 ]; then
 	if [ "$force_patch" = 0 ] && [ "$nv_ada" -gt 0 ] && [ "$nv_blackwell" = 0 ] && [ "$nv_other" = 0 ]; then
 		dwords="RMSetVgpuGspPluginOffloadMode=0"
 	else
 		dwords="RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6"
 	fi
-	want="options nvidia NVreg_RegistryDwords=\"$dwords\""
+	want="options nvidia NVreg_RegistryDwords=\"$dwords\"
+options nvidia-drm modeset=1"
 	note
 	note "Step: the driver setting"
 	if [ "$(cat -- "$conf" 2>/dev/null)" = "$want" ]; then
 		note "Already in $conf."
 		add kept "driver setting"
 	else
-		note "Changes: writes one line to $conf ($dwords) and rebuilds the initramfs."
-		note "Solves: without it the NVIDIA driver in this guest cannot start the GPU."
+		note "Changes: writes $conf ($dwords and nvidia-drm modeset=1) and rebuilds the initramfs."
+		note "Solves: without it the NVIDIA driver in this guest cannot start the GPU, and R580 Wayland compositors need DRM KMS."
 		note "Needed here because this host runs NVIDIA's driver with its resource manager on the host CPU."
 		if ask "Without this setting the GPU will not work in this guest."; then
 			{ mkdir -p -- "$(dirname -- "$conf")" && printf '%s\n' "$want" >"$conf"; } || die "cannot write $conf"
@@ -825,7 +1034,11 @@ if [ "$un" = 0 ]; then
 	if [ "$action" = skip ] || [ "$ampere_only" = 1 ]; then files=''
 	else
 		files=$(printf '%s\n' "$plan" | sed -n 's/^patch	//p')
-		for f in $(printf '%s\n' "$plan" | sed -n 's/^already	//p'); do add kept "$f already patched"; done
+		while IFS= read -r f; do
+			[ -z "$f" ] || add kept "$f already patched"
+		done <<EOF
+$(printf '%s\n' "$plan" | sed -n 's/^already	//p')
+EOF
 		while IFS='	' read -r f why; do
 			[ -z "$f" ] || add skipped "$f (does not match the expected binary pattern for driver $cur ($why); left unchanged)"
 		done <<EOF
@@ -857,7 +1070,8 @@ else
 			yn "Remove NVIDIA's guest driver too?" && removedrv=1
 		fi
 	fi
-	files=$(driver_files saved) || { add skipped "driver files (they could not be checked)"; rc=1; }
+	files=''
+	[ -z "$cur" ] || files=$(driver_files saved) || { add skipped "driver files (they could not be checked)"; rc=1; revert_failed=1; }
 fi
 if [ -n "$files" ]; then
 	note
@@ -884,11 +1098,16 @@ if [ -n "$files" ]; then
 		frc=$?
 		if [ "$un" = 0 ]; then verb=patched; else verb=restored; fi
 		if [ "$frc" = 0 ]; then
-			for f in $files; do add applied "$f $verb"; done
+			while IFS= read -r f; do
+				[ -z "$f" ] || add applied "$f $verb"
+			done <<EOF
+$files
+EOF
 			reload=1
 		else
 			add skipped "driver files (failed, see the messages above; driver-files.sh status shows each file)"
 			rc=1
+			[ "$un" = 0 ] || revert_failed=1
 		fi
 	else add skipped "$lost"; fi
 fi
@@ -913,8 +1132,11 @@ fi
 if [ "$removedrv" = 1 ]; then
 	note
 	note "Step: removing NVIDIA's guest driver $cur"
-	if [ "$rc" != 0 ]; then
+	if [ "$revert_failed" != 0 ]; then
 		add skipped "NVIDIA's guest driver (the driver files were not put back, see above)"
+	elif ! desktop_stop; then
+		add skipped "NVIDIA's guest driver (the desktop is running)"
+		rc=1
 	elif remove_driver; then
 		rm -rf -- "${state:?}/$cur"
 		add applied "NVIDIA's guest driver $cur removed"

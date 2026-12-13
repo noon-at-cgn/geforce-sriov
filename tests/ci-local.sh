@@ -5,9 +5,9 @@
 #   tests/ci-local.sh [<commit>] [job...]
 #
 # <commit> defaults to HEAD of the repository this script lives in. It is exported with
-# git archive into a fresh directory under /tmp, so the working tree is never touched and
-# an uncommitted change is never tested by mistake. Jobs: go hook shell units module
-# (default: all of them, in that order). Exit status is 0 only if every job passed.
+# git archive into a fresh temporary directory, so the working tree is never touched and
+# an uncommitted change is never tested by mistake. Jobs: go hook shell units module dist
+# (default: go hook shell units module, in that order). Exit status is 0 only if every job passed.
 #
 # Images (both labeled gs-local-ci=1, built once, reused):
 #   gs-local-ci:ubuntu-go  ubuntu:24.04 (the runner of ci.yml) + Go 1.23, gcc, clang, shellcheck,
@@ -20,13 +20,12 @@ set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 commit=HEAD
-case "${1:-}" in ''|go|hook|shell|units|module) ;; *) commit=$1; shift ;; esac
+case "${1:-}" in ''|go|hook|shell|units|module|dist) ;; *) commit=$1; shift ;; esac
 [ "$#" -gt 0 ] || set -- go hook shell units module
 
 command -v docker >/dev/null || { echo "ci-local: docker is required" >&2; exit 2; }
 sha=$(git -C "$here" rev-parse --short=12 "$commit^{commit}")
-mkdir -p /tmp/ci-local
-work=$(mktemp -d "/tmp/ci-local/$sha.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/geforce-sriov-ci-$sha.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
 mkdir "$work/src"
 git -C "$here" archive "$commit" | tar -x -C "$work/src"
@@ -47,7 +46,7 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 ENV DEBIAN_FRONTEND=noninteractive
 # powershell: the runner image of GitHub has it, and the Windows guest-tools suites run the real .ps1 files under pwsh.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-	build-essential clang shellcheck dash systemd kmod git patch python3 ca-certificates curl \
+	build-essential clang shellcheck dash systemd kmod git patch python3 xorriso ca-certificates curl \
 	&& curl -fsSL https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb -o /tmp/ms.deb \
 	&& dpkg -i /tmp/ms.deb && rm /tmp/ms.deb && apt-get update && apt-get install -y --no-install-recommends powershell \
 	&& rm -rf /var/lib/apt/lists/*
@@ -109,6 +108,7 @@ test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/kernel-plm/dkms.conf"
 test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/include/gs_devices.h"
 test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/config.example"
 test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/guest-tools/iso.sha256"
+test ! -e "$RUNNER_TEMP/stage/usr/share/geforce-sriov/guest-tools/.gitattributes"
 "$RUNNER_TEMP/stage/usr/bin/geforce-sriov" --version
 "$RUNNER_TEMP/stage/usr/bin/gs" --version
 "$RUNNER_TEMP/stage/usr/bin/gsriov" --version
@@ -127,6 +127,26 @@ job_hook() {
 for cc in gcc clang; do
 	echo "== hook ($cc)"
 	make CC="$cc" -C hook clean check
+	readelf -d hook/libgeforce_sriov.so | grep -Eq "NEEDED.*\[libdl\.so\.2\]" || {
+		echo "missing DT_NEEDED: libdl.so.2 in hook/libgeforce_sriov.so (required for glibc <= 2.33)" >&2
+		exit 1
+	}
+	readelf -V hook/libgeforce_sriov.so | awk "
+		/Name:[[:space:]]*GLIBC_/ {
+			for (i = 1; i <= NF; i++) {
+				if (\$i ~ /^GLIBC_/) {
+					v = \$i; sub(/^GLIBC_/, \"\", v)
+					if (v == \"PRIVATE\") { bad = 1; next }
+					n = split(v, p, \".\")
+					if ((p[1] + 0) > 2 || ((p[1] + 0) == 2 && (n >= 2 ? p[2] + 0 : 0) > 33)) {
+						printf \"glibc ABI ceiling exceeded (max GLIBC_2.33): GLIBC_%s\\n\", v > \"/dev/stderr\"
+						bad = 1
+					}
+				}
+			}
+		}
+		END { exit bad }
+	"
 done
 echo "== hook (gcc UBSan + ASan/UBSan harness)"
 export UBSAN_OPTIONS=print_stacktrace=1
@@ -145,8 +165,9 @@ hook/build/run_hook_tests \
 
 job_shell() {
 	run_ubuntu '
-shellcheck -S warning scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh
-for f in scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh; do
+shellcheck -x -S warning scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh tests/docs/*.sh
+shellcheck -x -S warning -e SC2034,SC2115,SC2209 tests/guest-tools/*.sh
+for f in scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh tests/docs/*.sh tests/guest-tools/*.sh; do
 	dash -n "$f"
 done
 for t in tests/guest-tools/test-*.sh tests/docs/test-*.sh; do
@@ -158,7 +179,7 @@ done'
 
 job_units() {
 	run_ubuntu '
-RUNNER_TEMP=/tmp/rt; mkdir -p "$RUNNER_TEMP/units" "$RUNNER_TEMP/dropins"
+RUNNER_TEMP=/tmp/rt; mkdir -p "$RUNNER_TEMP/units"
 make install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr
 stage="$RUNNER_TEMP/stage"
 ver=$(sed -n "s/^VERSION := //p" Makefile)
@@ -175,15 +196,52 @@ render_unit() {
 for f in systemd/*.service.in systemd/*.path.in; do
 	render_unit "$f" "$RUNNER_TEMP/units/$(basename "$f" .in)"
 done
-for f in systemd/*.conf.in systemd/*/*.conf.in; do
-	render_unit "$f" "$RUNNER_TEMP/dropins/$(basename "$f" .in)"
+for f in systemd/*/*.conf.in; do
+	rel=${f#systemd/}
+	out="$RUNNER_TEMP/units/${rel%.in}"
+	mkdir -p "$(dirname "$out")"
+	render_unit "$f" "$out"
+	svc=${rel%%.d/*}
+	printf "[Unit]\nDescription=stub %s\n[Service]\nExecStart=/bin/true\n" "$svc" >"$RUNNER_TEMP/units/$svc"
 done
+mkdir -p "$RUNNER_TEMP/units/display-manager.service.d" "$RUNNER_TEMP/units/pve-guests.service.d"
+render_unit systemd/geforce-sriov-display-manager.conf.in "$RUNNER_TEMP/units/display-manager.service.d/geforce-sriov.conf"
+render_unit systemd/geforce-sriov-vm-autostart.conf.in "$RUNNER_TEMP/units/pve-guests.service.d/geforce-sriov.conf"
+printf "[Unit]\nDescription=stub display-manager\n[Service]\nExecStart=/bin/true\n" >"$RUNNER_TEMP/units/display-manager.service"
+printf "[Unit]\nDescription=stub pve-guests\n[Service]\nExecStart=/bin/true\n" >"$RUNNER_TEMP/units/pve-guests.service"
 test -f "$RUNNER_TEMP/units/geforce-sriov-livepatch.service"
 test -f "$RUNNER_TEMP/units/geforce-sriov-activate.service"
 test -f "$RUNNER_TEMP/units/geforce-sriov-activate-finish.service"
 test -f "$RUNNER_TEMP/units/geforce-sriov-retype.service"
 test -f "$RUNNER_TEMP/units/geforce-sriov-retype.path"
+test -f "$RUNNER_TEMP/units/nvidia-vgpud.service.d/geforce-sriov.conf"
+test -f "$RUNNER_TEMP/units/nvidia-vgpu-mgr.service.d/geforce-sriov.conf"
+test -f "$RUNNER_TEMP/units/nvidia-xid-logd.service.d/geforce-sriov.conf"
+test -f "$RUNNER_TEMP/units/display-manager.service.d/geforce-sriov.conf"
+test -f "$RUNNER_TEMP/units/pve-guests.service.d/geforce-sriov.conf"
 systemd-analyze verify "$RUNNER_TEMP"/units/*.service "$RUNNER_TEMP"/units/*.path'
+}
+
+job_dist() {
+	run_ubuntu '
+RUNNER_TEMP=/tmp/rt; mkdir -p "$RUNNER_TEMP"
+ver=$(sed -n "s/^VERSION := //p" Makefile)
+make all iso
+tarball="geforce-sriov-$ver.tar.gz"
+rm -rf "$RUNNER_TEMP/dist-tree" "$RUNNER_TEMP/destdir"
+mkdir -p "$RUNNER_TEMP/dist-tree/geforce-sriov-$ver"
+cp -a . "$RUNNER_TEMP/dist-tree/geforce-sriov-$ver/"
+rm -rf "$RUNNER_TEMP/dist-tree/geforce-sriov-$ver/dist"
+tar -C "$RUNNER_TEMP/dist-tree" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+	--mode=u+rw,go=rX -cf - "geforce-sriov-$ver" | gzip -n >"$RUNNER_TEMP/$tarball"
+sh tests/docs/test-no-nvidia-files.sh "$RUNNER_TEMP/$tarball"
+env PATH="/usr/bin:/bin" sh -ec "
+	! command -v go
+	make -C \"\$1\" install DESTDIR=\"\$2\"
+" _ "$RUNNER_TEMP/dist-tree/geforce-sriov-$ver" "$RUNNER_TEMP/destdir"
+"$RUNNER_TEMP/destdir/usr/local/bin/geforce-sriov" --version | grep -qF "$ver"
+test -f "$RUNNER_TEMP/destdir/usr/local/lib/geforce-sriov/libgeforce_sriov.so"
+test ! -e "$RUNNER_TEMP/destdir/usr/local/share/geforce-sriov/guest-tools/.gitattributes"'
 }
 
 job_module() {
@@ -200,7 +258,7 @@ status=0
 results=
 for j in "$@"; do
 	case "$j" in
-	go|hook|shell|units) build_ubuntu ;;
+	go|hook|shell|units|dist) build_ubuntu ;;
 	module) build_kmod ;;
 	*) echo "ci-local: unknown job $j" >&2; exit 2 ;;
 	esac

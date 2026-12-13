@@ -25,9 +25,9 @@ function Get-NvidiaVersion($driverVersion) {   # 32.0.15.8253 -> 582.53, the for
 	$d = $d.Substring($d.Length - 5)
 	"$($d.Substring(0, 3)).$($d.Substring(3))"
 }
-function Get-VersionRows($version) {   # the rows of a literal file name for this version: Name, and Unchanged when the pattern is -
+function Get-VersionRows($version) {   # the rows of a literal Windows file name for this version: Name, and Unchanged when the pattern is -
 	@(Get-Content -LiteralPath $ROWS | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') } |
-		ForEach-Object { $c = $_ -split "`t"; if (($c[1] -eq $version -or ($version.Split('.')[0] -like $c[1].Replace('x', '?'))) -and $c[0] -notmatch '[*?]') { [pscustomobject]@{ Name = $c[0]; Unchanged = ($c[2].Trim() -eq '-') } } })
+		ForEach-Object { $c = $_ -split "`t"; if (($c[1] -eq $version -or ($version.Split('.')[0] -like $c[1].Replace('x', '?'))) -and $c[0] -notmatch '[*?]' -and $c[0] -match '\.(dll|exe|sys)$') { [pscustomobject]@{ Name = $c[0]; Unchanged = ($c[2].Trim() -eq '-') } } })
 }
 function Get-RowFiles($version) {   # the literal file names that have a row to apply for this version
 	@(Get-VersionRows $version | Where-Object { -not $_.Unchanged } | ForEach-Object { $_.Name } | Select-Object -Unique)

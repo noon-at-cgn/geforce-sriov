@@ -3,20 +3,12 @@
 package main
 
 import (
-	"sync"
-
 	"github.com/noon-at-cgn/geforce-sriov/internal/driver"
 	"github.com/noon-at-cgn/geforce-sriov/internal/elfpatch"
 )
 
 // elfPatcher adapts internal/elfpatch to driver.Patcher.
-// It remembers the last elfpatch.PatchSite slice returned by PatchObject so
-// CompareText preserves unexported function-offset metadata needed for
-// link-time .text shift resolution against linked nvidia.ko.
-type elfPatcher struct {
-	mu        sync.Mutex
-	lastSites []elfpatch.PatchSite
-}
+type elfPatcher struct{}
 
 var _ driver.Patcher = (*elfPatcher)(nil)
 
@@ -41,10 +33,6 @@ func (p *elfPatcher) PatchObject(data []byte, plan driver.PatchPlan) (*driver.Pa
 	if err != nil {
 		return nil, err
 	}
-
-	p.mu.Lock()
-	p.lastSites = append([]elfpatch.PatchSite(nil), res.Sites...)
-	p.mu.Unlock()
 
 	sites := make([]driver.PatchSite, len(res.Sites))
 	for i, s := range res.Sites {
@@ -73,16 +61,8 @@ func (p *elfPatcher) PatchGrCaps(data []byte) ([]byte, string, error) {
 }
 
 func (p *elfPatcher) CompareText(stockKO, patchedKO []byte, sites []driver.PatchSite) error {
-	p.mu.Lock()
-	cached := p.lastSites
-	p.mu.Unlock()
-
 	epSites := make([]elfpatch.PatchSite, len(sites))
 	for i, s := range sites {
-		if matched, ok := matchCachedSite(cached, s); ok {
-			epSites[i] = matched
-			continue
-		}
 		epSites[i] = elfpatch.PatchSite{
 			Name:        s.Name,
 			FileOffset:  s.FileOffset,
@@ -101,13 +81,4 @@ func (p *elfPatcher) CompareText(stockKO, patchedKO []byte, sites []driver.Patch
 
 func (p *elfPatcher) ABICheck(coreKO string, modules []string, symversPath, wantVermagic string) error {
 	return elfpatch.ABICheck(coreKO, modules, symversPath, wantVermagic)
-}
-
-func matchCachedSite(cached []elfpatch.PatchSite, s driver.PatchSite) (elfpatch.PatchSite, bool) {
-	for _, c := range cached {
-		if c.Name == s.Name && c.FileOffset == s.FileOffset && c.TextOffset == s.TextOffset && c.Width == s.Width {
-			return c, true
-		}
-	}
-	return elfpatch.PatchSite{}, false
 }

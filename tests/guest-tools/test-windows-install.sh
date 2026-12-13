@@ -22,6 +22,8 @@ $root = $env:GS_TMP
 $env:ProgramData = Join-Path $root 'pd'
 $env:SystemRoot = Join-Path $root 'win'
 . (Join-Path $env:GS_DIR 'install.ps1')
+$realGetNvHardwareIds = ${function:Get-NvHardwareIds}
+$realTestNvDeviceWithoutDriver = ${function:Test-NvDeviceWithoutDriver}
 $fail = 0
 function Check($ok, $what) { if (-not $ok) { Write-Host "install: $what"; $script:fail = 1 } }
 function Stop-NvService {}
@@ -44,7 +46,7 @@ function Get-NvHardwareIds { $HWIDS }
 function Get-RegValueNames($p) { foreach ($k in @($global:reg.Keys)) { if ($k.StartsWith("$p|")) { $k.Substring($p.Length + 1) } } }
 $global:undriven = $false; $global:scans = 0
 function Test-NvDeviceWithoutDriver { $global:undriven }
-function Invoke-DeviceScan { $global:scans++; 0 }
+function Invoke-DeviceScan { $global:scans++; if ($global:hasDriver) { $global:undriven = $false }; 0 }
 # NVIDIA's installer and uninstaller: Start-Program records each run (with whether example.dll was patched then); the installer
 # installs the version in its name, the uninstaller removes the driver
 $global:hasDriver = $true; $global:runs = @(); $global:runRc = 0; $global:extractRc = 0; $global:noSetupExe = $false; $global:lastExtractDir = $null; $global:extractPreExisted = $null; $global:pendingVer = $null; $global:unStr = '"C:\nv\RunDll32.EXE" NVI2.DLL,UninstallPackage Display.Driver'
@@ -158,7 +160,7 @@ function Get-NvDisplayDevices { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DE
 # hardware-accelerated GPU scheduling: two Blackwell vGPUs bound to the 21.x vGPU driver next to an Ada get one write of each
 # guest-wide value, one record, the sentence once and a restart; a second run changes nothing; uninstall puts the values back
 $MODEKEY = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers|HwSchMode'
-$BYPASSKEY = 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters|RmDisableVgpuHwsBypass'
+$HWSKEY = 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters|RmDisableVgpuHwsBypass'
 function Get-WindowsDriver { param([switch]$Online) [pscustomobject]@{ Driver = 'oem7.inf'; OriginalFileName = 'C:\x\nvgridsw.inf' } }
 function Get-RegTyped($p, $n) { if ($global:reg.ContainsKey("$p|$n")) { [pscustomobject]@{ Kind = 'DWord'; Value = $global:reg["$p|$n"] } } }
 $setRegVal = ${function:Set-RegVal}
@@ -174,14 +176,14 @@ function Hags($bwVersion) {   # Reset, the adapters' drivers, an unattended inst
 function Writes($k) { @($global:wrote | Where-Object { $_ -eq $k }).Count }
 Hags '32.0.16.2140'
 $o = Text { Invoke-Install } @()
-Check ($global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and -not $global:reg.ContainsKey("$SVC|Rm4598628") -and (Writes $MODEKEY) -eq 1 -and (Writes $BYPASSKEY) -eq 1 -and (Test-Path -LiteralPath (Get-HagsRecord))) 'a mixed-adapter Blackwell guest did not get one write of each scheduling value and one record without Rm4598628'
+Check ($global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and -not $global:reg.ContainsKey("$SVC|Rm4598628") -and (Writes $MODEKEY) -eq 1 -and (Writes $HWSKEY) -eq 1 -and (Test-Path -LiteralPath (Get-HagsRecord))) 'a mixed-adapter Blackwell guest did not get one write of each scheduling value and one record without Rm4598628'
 Check ([regex]::Matches($o, [regex]::Escape($HAGS_SENTENCE)).Count -eq 1 -and $o -like '*Restart Windows to finish*' -and $o -like '*Done:*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*' -and $script:rc -eq 0) 'the scheduling step did not say what it configured and that a restart is needed'
 $first = Get-Content -LiteralPath (Get-HagsRecord) -Raw; $global:wrote = @()
 $o = Text { Invoke-Install } @()
-Check (-not (Writes $MODEKEY) -and -not (Writes $BYPASSKEY) -and $o -like '*Already in place:*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*' -and (Get-Content -LiteralPath (Get-HagsRecord) -Raw) -eq $first) 'a second run touched the scheduling values or their record'
+Check (-not (Writes $MODEKEY) -and -not (Writes $HWSKEY) -and $o -like '*Already in place:*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*' -and (Get-Content -LiteralPath (Get-HagsRecord) -Raw) -eq $first) 'a second run touched the scheduling values or their record'
 $doUninstall = $true; $doKeep = $true
 $o = Text { Invoke-Install } @()
-Check (-not $global:reg.ContainsKey($MODEKEY) -and -not $global:reg.ContainsKey($BYPASSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $o -like '*previous HwSchMode value restored*' -and $o -like '*previous RmDisableVgpuHwsBypass value restored*') 'uninstall did not remove the scheduling values the tools added'
+Check (-not $global:reg.ContainsKey($MODEKEY) -and -not $global:reg.ContainsKey($HWSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $o -like '*previous HwSchMode value restored*' -and $o -like '*previous RmDisableVgpuHwsBypass value restored*') 'uninstall did not remove the scheduling values the tools added'
 # a value that does not read back: exit code 1, no success claimed, the record kept for undo
 Hags '32.0.16.2140'; $global:stuck = 'RmDisableVgpuHwsBypass'
 $o = Text { Invoke-Install } @()
@@ -189,7 +191,7 @@ Check ($script:rc -eq 1 -and $o -like '*RmDisableVgpuHwsBypass did not read back
 # Blackwell on 19.x next to a 21.x Ada: nothing written to HAGS, no Rm4598628, explicit non-silent WARNING + Skipped in Summary
 Hags '32.0.15.8253'
 $o = Text { Invoke-Install } @()
-Check (-not (Writes $MODEKEY) -and -not (Writes $BYPASSKEY) -and $global:reg[$SETKEY] -eq 0 -and -not $global:reg.ContainsKey("$SVC|Rm4598628") -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $o -like '*WARNING: Skipping Blackwell HAGS settings*' -and $o -like '*32.0.15.8253*' -and $o -like '*Skipped:*Blackwell GPU scheduling settings*') 'Blackwell on 19.x either wrote HAGS/Rm4598628 or skipped HAGS silently without a WARNING and Summary entry'
+Check (-not (Writes $MODEKEY) -and -not (Writes $HWSKEY) -and $global:reg[$SETKEY] -eq 0 -and -not $global:reg.ContainsKey("$SVC|Rm4598628") -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $o -like '*WARNING: Skipping Blackwell HAGS settings*' -and $o -like '*32.0.15.8253*' -and $o -like '*Skipped:*Blackwell GPU scheduling settings*') 'Blackwell on 19.x either wrote HAGS/Rm4598628 or skipped HAGS silently without a WARNING and Summary entry'
 ${function:Set-RegVal} = $setRegVal
 
 # unrecognized driver version: exit code 0 with a warning, the setting is written, the files are not touched
@@ -257,6 +259,7 @@ Reset; $global:hasDriver = $false; $doYes = $true
 $exe = MkDisc '999.1'
 $o = Text { Invoke-Install } @()
 Check ($global:runs.Count -eq 2 -and $global:runs[0] -like "$exe -y -gm2 -nr -InstallPath=*" -and $global:runs[1] -like "*setup.exe -s -n -noeula -nofinish *" -and (Patched $f1) -and $global:reg[$SETKEY] -eq 0 -and $script:rc -eq 0) '-Yes did not install the disc driver and run every step'
+Check ($o -like '*Verifying driver installer checksum (*may take 2-3 minutes over virtual CD-ROM)*') 'Get-DiscDriver did not print checksum verification progress message'
 Reset; $global:hasDriver = $false; $doYes = $true
 $exe = MkDisc '999.1'; Add-Content -LiteralPath $exe -Value 'changed'
 $o = Text { Invoke-Install } @()
@@ -460,7 +463,7 @@ Reset; $doYes = $true
 $global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
 $global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and (Patched $f1) -and (Patched $f2) -and $null -eq $global:reg[$MODEKEY] -and $null -eq $global:reg[$BYPASSKEY] -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'Ada-only guest did not skip HAGS while keeping setting and driver files'
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and (Patched $f1) -and (Patched $f2) -and $null -eq $global:reg[$MODEKEY] -and $null -eq $global:reg[$HWSKEY] -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'Ada-only guest did not skip HAGS while keeping setting and driver files'
 
 # Blackwell-only guest (21.x vGPU driver, non-MIG DC-4Q): applies HwSchMode=2 (HAGS on), RmDisableVgpuHwsBypass=1, RMSetVgpuGspPluginOffloadMode=0 and driver-rows.tsv patching (also overwrites prior HwSchMode=1 and restores it on uninstall)
 function Get-NvDisplayDevices {
@@ -471,10 +474,10 @@ $global:reg[$MODEKEY] = 1
 $global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
 $global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and (Patched $f1) -and (Patched $f2) -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*') 'Blackwell-only non-MIG guest did not apply HwSchMode=2, RmDisableVgpuHwsBypass=1, setting and driver files'
+Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and (Patched $f1) -and (Patched $f2) -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*') 'Blackwell-only non-MIG guest did not apply HwSchMode=2, RmDisableVgpuHwsBypass=1, setting and driver files'
 $doUninstall = $true; $doKeep = $true
 $ou = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 1 -and -not $global:reg.ContainsKey($BYPASSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $ou -like '*previous HwSchMode value restored*' -and $ou -like '*previous RmDisableVgpuHwsBypass value restored*') 'Blackwell-only non-MIG undo did not restore prior HwSchMode=1'
+Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 1 -and -not $global:reg.ContainsKey($HWSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $ou -like '*previous HwSchMode value restored*' -and $ou -like '*previous RmDisableVgpuHwsBypass value restored*') 'Blackwell-only non-MIG undo did not restore prior HwSchMode=1'
 
 # Blackwell MIG guest (21.x vGPU driver: DC-4-24Q pre-license, DC-4-4Q post-license, DC-1-2Q): applies HwSchMode=2 + RmDisableVgpuHwsBypass=1, idempotent, upgrades from 0.6.0 Target=1, clean undo
 foreach ($migName in 'NVIDIA RTX PRO 6000 Blackwell DC-4-24Q', 'NVIDIA RTX Pro 6000 Blackwell DC-4-4Q', 'NVIDIA RTX PRO 6000 Blackwell DC-1-2Q') {
@@ -486,13 +489,13 @@ foreach ($migName in 'NVIDIA RTX PRO 6000 Blackwell DC-4-24Q', 'NVIDIA RTX Pro 6
 	$global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
 	$global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
 	$o = Text { Invoke-Install } @()
-	Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*' -and (Test-Path -LiteralPath (Get-HagsRecord))) "Blackwell MIG ($migName) did not set HwSchMode=2 + RmDisableVgpuHwsBypass=1"
+	Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*' -and (Test-Path -LiteralPath (Get-HagsRecord))) "Blackwell MIG ($migName) did not set HwSchMode=2 + RmDisableVgpuHwsBypass=1"
 	$firstMig = Get-Content -LiteralPath (Get-HagsRecord) -Raw
 	$o2 = Text { Invoke-Install } @()
-	Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and $o2 -like '*Already in place:*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*' -and (Get-Content -LiteralPath (Get-HagsRecord) -Raw) -eq $firstMig) "Blackwell MIG ($migName) second run was not idempotent"
+	Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $o2 -like '*Already in place:*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*' -and (Get-Content -LiteralPath (Get-HagsRecord) -Raw) -eq $firstMig) "Blackwell MIG ($migName) second run was not idempotent"
 	$doUninstall = $true; $doKeep = $true
 	$ou = Text { Invoke-Install } @()
-	Check ($script:rc -eq 0 -and -not $global:reg.ContainsKey($MODEKEY) -and -not $global:reg.ContainsKey($BYPASSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $ou -like '*previous HwSchMode value restored*' -and $ou -like '*previous RmDisableVgpuHwsBypass value restored*') "Blackwell MIG ($migName) undo did not restore both values cleanly"
+	Check ($script:rc -eq 0 -and -not $global:reg.ContainsKey($MODEKEY) -and -not $global:reg.ContainsKey($HWSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $ou -like '*previous HwSchMode value restored*' -and $ou -like '*previous RmDisableVgpuHwsBypass value restored*') "Blackwell MIG ($migName) undo did not restore both values cleanly"
 }
 
 # Blackwell MIG guest upgrade from 0.6.0 (hags.xml with Target=1, original Absent): updates to HwSchMode=2 and uninstall restores Absent
@@ -508,10 +511,10 @@ $legacyVals = @(
 )
 $null = Invoke-HagsApply (Get-HagsRecord) $false (Get-HagsCurrent) $legacyVals
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*') 'Blackwell MIG upgrade from 0.6.0 Target=1 did not write HwSchMode=2'
+Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*') 'Blackwell MIG upgrade from 0.6.0 Target=1 did not write HwSchMode=2'
 $doUninstall = $true; $doKeep = $true
 $ou = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and -not $global:reg.ContainsKey($MODEKEY) -and -not $global:reg.ContainsKey($BYPASSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'Blackwell MIG uninstall after 0.6.0 -> 0.6.1 upgrade did not restore original Absent'
+Check ($script:rc -eq 0 -and -not $global:reg.ContainsKey($MODEKEY) -and -not $global:reg.ContainsKey($HWSKEY) -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'Blackwell MIG uninstall after 0.6.0 -> 0.6.1 upgrade did not restore original Absent'
 
 # Blackwell MIG guest on 19.x (582.53): untouched HAGS
 function Get-NvDisplayDevices {
@@ -521,7 +524,7 @@ Reset; $doYes = $true
 $global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
 $global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.15.8253'
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $null -eq $global:reg[$MODEKEY] -and $null -eq $global:reg[$BYPASSKEY] -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'Blackwell MIG on 19.x touched HAGS values'
+Check ($script:rc -eq 0 -and $null -eq $global:reg[$MODEKEY] -and $null -eq $global:reg[$HWSKEY] -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'Blackwell MIG on 19.x touched HAGS values'
 
 # Mixed standard + MIG Blackwell 21.x guest: unified HwSchMode=2 + RmDisableVgpuHwsBypass=1
 function Get-NvDisplayDevices {
@@ -532,7 +535,7 @@ Reset; $doYes = $true
 $global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'; $global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
 $global:reg['HKLM:\Example\Class\0002|InfPath'] = 'oem7.inf'; $global:reg['HKLM:\Example\Class\0002|DriverVersion'] = '32.0.16.2140'
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*') 'Mixed standard + MIG Blackwell guest did not set HwSchMode=2 + RmDisableVgpuHwsBypass=1'
+Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $o -like '*Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)*') 'Mixed standard + MIG Blackwell guest did not set HwSchMode=2 + RmDisableVgpuHwsBypass=1'
 
 # Mixed Ampere + Blackwell guest: does not skip patches; applies HwSchMode=2 + RmDisableVgpuHwsBypass=1 (on 21.x Blackwell), RMSetVgpuGspPluginOffloadMode=0 and driver-rows.tsv patching
 function Get-NvDisplayDevices {
@@ -543,7 +546,7 @@ Reset; $doYes = $true
 $global:reg['HKLM:\Example\Class\0002|InfPath'] = 'oem7.inf'
 $global:reg['HKLM:\Example\Class\0002|DriverVersion'] = '32.0.16.2140'
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and (Patched $f1) -and (Patched $f2) -and $o -notlike '*Ampere-only*') 'Mixed Ampere + Blackwell guest skipped patches or missed HAGS'
+Check ($script:rc -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $global:reg[$SETKEY] -eq 0 -and (Patched $f1) -and (Patched $f2) -and $o -notlike '*Ampere-only*') 'Mixed Ampere + Blackwell guest skipped patches or missed HAGS'
 
 # No-PCI-device fallback: does not trigger Ampere-only skip; still patches driver-rows.tsv
 function Get-NvDisplayDevices { @() }
@@ -566,7 +569,7 @@ function Get-ActivePackage { $null }
 FastStartup 1 $null 1; $global:hasDriver = $false; $doYes = $true; $global:runRc = 3010
 $exe = MkDisc '621.40'
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and (Test-Path -LiteralPath (Get-HagsRecord))) "fresh Blackwell 621.40 exit 3010 did not apply RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1: rc=$script:rc"
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and (Test-Path -LiteralPath (Get-HagsRecord))) "fresh Blackwell 621.40 exit 3010 did not apply RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1: rc=$script:rc"
 Check ($global:hib.Count -eq 1 -and -not $global:hib[0] -and $global:reg[$BLK] -eq 1) 'fresh Blackwell 621.40 exit 3010 skipped Fast Startup or driver-update block'
 Check ($o -like '*single reboot completes installation*' -and $o -like '*RMSetVgpuGspPluginOffloadMode=0*' -and $o -like '*HwSchMode=2*' -and $o -like '*RmDisableVgpuHwsBypass=1*' -and $o -like '*windows\driver-setting.ps1 status*' -and $o -like '*nvidia-smi*') "fresh Blackwell 621.40 exit 3010 summary missed settings, single-reboot note, or verify commands: $o"
 
@@ -580,7 +583,7 @@ $global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.15.8253'
 $global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
 $exe = MkDisc '621.40'
 $o = Text { Invoke-Install } @()
-Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and -not (Patched $f1) -and $o -like '*single reboot completes installation*') "upgraded Blackwell 582.53->621.40 exit 3010 did not apply HAGS/GSP cleanly: rc=$script:rc"
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and -not (Patched $f1) -and $o -like '*single reboot completes installation*') "upgraded Blackwell 582.53->621.40 exit 3010 did not apply HAGS/GSP cleanly: rc=$script:rc"
 
 # 3. Fresh R580 VM (582.53) with exit 3010 and Get-ActivePackage returning $null:
 #    Still applies RMSetVgpuGspPluginOffloadMode=0 + Fast Startup + driver-update block, and prints reminder to reboot and re-run install.cmd once so file patching finishes.
@@ -616,7 +619,230 @@ Reset
 $global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
 $global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
 $o = Text { Invoke-Install } @('n', 'y', 'n', 'n')
-Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $null -eq $global:reg[$MODEKEY] -and $null -eq $global:reg[$BYPASSKEY] -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'declining HAGS interactively still wrote HAGS during Invoke-GspApply'
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $null -eq $global:reg[$MODEKEY] -and $null -eq $global:reg[$HWSKEY] -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'declining HAGS interactively still wrote HAGS during Invoke-GspApply'
+
+# 6. P1-1: Real Get-NvDisplayDevices when DEVPKEY_Device_Driver is empty on fresh reboot-pending (3010) installs:
+#    re-source driver-setting.ps1 to test the real Get-NvDisplayDevices & Resolve-NvClassKey with mocked PnP cmdlets.
+. (Join-Path $env:GS_DIR 'driver-setting.ps1')
+function Get-RegVal($p, $n) { $global:reg["$p|$n"] }
+function Set-RegVal($p, $n, $v, $type) { $global:reg["$p|$n"] = $v; $global:keys[$p] = $true }
+function Remove-RegVal($p, $n) { $global:reg.Remove("$p|$n") }
+function Get-RegSubkeys($p) { @(KeyPaths | ForEach-Object { if ($_.StartsWith("$p\")) { $_.Substring($p.Length + 1).Split('\')[0] } }) | Sort-Object -Unique }
+function Get-RegTyped($p, $n) { if ($global:reg.ContainsKey("$p|$n")) { [pscustomobject]@{ Kind = 'DWord'; Value = $global:reg["$p|$n"] } } }
+function Restart-NvDevice($id) {}
+function Get-PnpDeviceProperty {
+	param($InstanceId, $KeyName)
+	if ($KeyName -eq 'DEVPKEY_Device_Driver') { return [pscustomobject]@{ Data = $null } }
+	if ($KeyName -eq 'DEVPKEY_Device_HardwareIds') { return [pscustomobject]@{ Data = @($global:pnpHwId) } }
+	[pscustomobject]@{ Data = $null }
+}
+function Get-ActivePackage { $null }
+
+# 6a. Fresh Blackwell 621.40 exit 3010 with empty DEVPKEY_Device_Driver and NO class key yet:
+#     MUST still apply HwSchMode=2, RmDisableVgpuHwsBypass=1, and RMSetVgpuGspPluginOffloadMode=0 (in nvlddmkm service key).
+$global:pnpHwId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE'
+function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; FriendlyName = '3D Video Controller'; Status = 'Error'; Class = 'Unknown' } }
+FastStartup 1 $null 1; $global:hasDriver = $false; $doYes = $true; $global:runRc = 3010
+$exe = MkDisc '621.40'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and (Test-Path -LiteralPath (Get-HagsRecord))) "P1-1 fresh Blackwell 621.40 3010 with empty DEVPKEY_Device_Driver missed HAGS or GSP DWORD: rc=$script:rc out=$o"
+Check ($null -eq $global:reg[$BLK] -and -not (Test-Path -LiteralPath $DRIVER_BLOCK_RECORD) -and $o -like '*deferring the driver-install block*') "Audit #5 P1 fresh 3010 unbound device wrote DenyDeviceIDs before reboot: blk=$($global:reg[$BLK]) out=$o"
+Check ($o -like '*has not created the display adapter class key yet*' -and $o -notlike '*single reboot completes installation*') "Wave 1B P1-17 fresh 621.40 with unbound class key falsely claimed single reboot completion: $o"
+
+# 6b. Fresh Blackwell 621.40 exit 3010 with empty DEVPKEY_Device_Driver where Enum\...\Driver exists:
+#     resolves the class key from Enum registry and writes RMSetVgpuGspPluginOffloadMode=0 there too.
+FastStartup 1 $null 1; $global:hasDriver = $false; $doYes = $true; $global:runRc = 3010
+$global:reg['HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0|Driver'] = '{4d36e968-e325-11ce-bfc1-08002be10318}\0002'
+$exe = MkDisc '621.40'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $global:reg["$CLASS\0002|$NAME"] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1) "P1-1 Enum Driver fallback did not write class key or HAGS: rc=$script:rc out=$o"
+
+# 6c. Fresh Ampere 582.53 exit 3010 with empty DEVPKEY_Device_Driver:
+#     MUST still detect Ampere-only and skip RMSetVgpuGspPluginOffloadMode=0.
+$global:pnpHwId = 'PCI\VEN_10DE&DEV_2204&SUBSYS_000010DE'
+function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2204&SUBSYS_000010DE\0'; FriendlyName = '3D Video Controller'; Status = 'Error'; Class = 'Unknown' } }
+FastStartup 1 $null 1; $global:hasDriver = $false; $doYes = $true; $global:runRc = 3010
+$exe = MkDisc '582.53'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and -not $global:reg.ContainsKey($SETKEY) -and $o -like '*Ampere-only NVIDIA GPU detected*') "P1-1 fresh Ampere 3010 with empty DEVPKEY_Device_Driver failed Ampere auto-skip: rc=$script:rc out=$o"
+
+# 7. Wave 1B P0-6: invoking pattern-apply.ps1 twice in the same PowerShell process must NOT crash with duplicate PatternScan type!
+$pRows = Join-Path $root 'dup-rows.tsv'
+$pIn   = Join-Path $root 'dup-in.bin'
+$pOut1 = Join-Path $root 'dup-out1.bin'
+$pOut2 = Join-Path $root 'dup-out2.bin'
+Set-Content -LiteralPath $pRows -Value "dup-in.bin`t58x`t11 ?? ?? 22`t1`tAA BB`tCC DD`t1" -Encoding ASCII
+[IO.File]::WriteAllBytes($pIn, [byte[]](0x11, 0xAA, 0xBB, 0x22))
+& (Join-Path $env:GS_DIR 'pattern-apply.ps1') -Rows $pRows -Version '582.53' -In $pIn -Out $pOut1 | Out-Null
+$rc1 = $LASTEXITCODE
+& (Join-Path $env:GS_DIR 'pattern-apply.ps1') -Rows $pRows -Version '582.53' -In $pIn -Out $pOut2 | Out-Null
+$rc2 = $LASTEXITCODE
+$b1 = if (Test-Path -LiteralPath $pOut1) { [BitConverter]::ToString([IO.File]::ReadAllBytes($pOut1)) } else { '' }
+$b2 = if (Test-Path -LiteralPath $pOut2) { [BitConverter]::ToString([IO.File]::ReadAllBytes($pOut2)) } else { '' }
+Check ($rc1 -eq 0 -and $rc2 -eq 0 -and $b1 -eq '11-CC-DD-22' -and $b2 -eq '11-CC-DD-22') "Wave 1B P0-6 repeated in-process pattern-apply.ps1 failed: rc1=$rc1 rc2=$rc2 b1=$b1 b2=$b2"
+
+# 8. Wave 1B P2-9: Real Test-NvDeviceWithoutDriver ignores unbound NVIDIA HDA Audio (Class=MEDIA, Code 28)
+${function:Get-NvHardwareIds} = $realGetNvHardwareIds
+${function:Test-NvDeviceWithoutDriver} = $realTestNvDeviceWithoutDriver
+function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_22BC&SUBSYS_000010DE\0'; FriendlyName = 'High Definition Audio'; Status = 'Error'; Class = 'MEDIA'; ConfigManagerErrorCode = 28 } }
+Check (-not (Test-NvDeviceWithoutDriver)) "Wave 1B P2-9 Test-NvDeviceWithoutDriver matched unbound NVIDIA HDA Audio"
+
+# 9. Audit #5 P1: Real Get-NvHardwareIds excludes unbound pending-reboot devices, and Invoke-Install never writes DenyDeviceIDs=1 before reboot
+$global:pnpHwId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE'
+function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; FriendlyName = 'Microsoft Basic Display Adapter'; Status = 'OK'; Class = 'Display'; ConfigManagerErrorCode = 0 } }
+function Get-PnpDeviceProperty {
+	param($InstanceId, $KeyName)
+	if ($KeyName -eq 'DEVPKEY_Device_Driver') { return [pscustomobject]@{ Data = '{4d36e968-e325-11ce-bfc1-08002be10318}\0002' } }
+	if ($KeyName -eq 'DEVPKEY_Device_HardwareIds') { return [pscustomobject]@{ Data = @('PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1', 'PCI\VEN_10DE&DEV_2BB5') } }
+	[pscustomobject]@{ Data = $null }
+}
+Reset; $doYes = $true; $global:hasDriver = $false; $global:runRc = 3010
+# Simulate a BasicDisplay class key on the current device (and a stale NVIDIA class key 0001 from an earlier slot)
+$global:reg["$CLASS\0001|MatchingDeviceId"] = 'pci\ven_10de&dev_2bb5&subsys_204e10de'
+$global:reg["$CLASS\0002|InfPath"] = 'display.inf'
+$global:reg["$CLASS\0002|Service"] = 'BasicDisplay'
+$global:reg["$CLASS\0002|DriverDesc"] = 'Microsoft Basic Display Adapter'
+$script:setupRebootPending = $true
+Check (-not @(Get-NvHardwareIds).Count) "Audit #5 P1 real Get-NvHardwareIds returned IDs for BasicDisplay-bound device"
+Check (Test-NvDeviceWithoutDriver) "Audit #5 P1 real Test-NvDeviceWithoutDriver did not detect NVIDIA VF bound to BasicDisplay/display.inf (ConfigManagerErrorCode=0)"
+$exe = MkDisc '621.40'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $null -eq $global:reg[$BLK] -and -not (Test-Path -LiteralPath $DRIVER_BLOCK_RECORD) -and $o -like '*deferring the driver-install block*') "Audit #5 P1 BasicDisplay pending-reboot install wrote DenyDeviceIDs=1 before reboot: rc=$script:rc blk=$($global:reg[$BLK]) out=$o"
+
+# 10. Audit #5 P1: Re-run on a VM with a stale DenyDeviceIDs=1 block whose VF fell back to Microsoft Basic Display Adapter (ConfigManagerErrorCode=0)
+#     MUST lift the stale DenyDeviceIDs block and run pnputil /scan-devices, and keep DenyDeviceIDs lifted while still unbound.
+Reset; $doYes = $true; $global:hasDriver = $true; $global:ver = '621.40'
+$global:reg["$CLASS\0001|MatchingDeviceId"] = 'pci\ven_10de&dev_2bb5&subsys_204e10de'
+$global:reg["$CLASS\0002|InfPath"] = 'basicdisplay.inf'
+$global:reg["$CLASS\0002|ProviderName"] = 'Microsoft'
+$global:reg["$CLASS\0002|MatchingDeviceId"] = 'pci\cc_0300'
+Add-DriverBlock @('PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1')
+Check ($global:reg[$BLK] -eq 1 -and (Test-Path -LiteralPath $DRIVER_BLOCK_RECORD)) "Audit #5 P1 test setup did not seed stale DenyDeviceIDs block"
+function Get-ActivePackage { [pscustomobject]@{ Folder = $pkgDir; Version = '32.0.16.2140'; Device = 'RTX'; Inf = 'oem1.inf' } }
+$o = Text { Invoke-Install } @()
+Check ($global:scans -eq 1 -and $null -eq $global:reg[$BLK] -and -not (Test-Path -LiteralPath $DRIVER_BLOCK_RECORD) -and $o -like "*Lifted the tools' block*new NVIDIA device*" -and $o -like '*does not have the NVIDIA driver bound yet*') "Audit #5 P1 BasicDisplay fallback did not lift stale DenyDeviceIDs and scan: scans=$global:scans blk=$($global:reg[$BLK]) out=$o"
+
+# 11. Wave 1B P1-17: replace flow after 3010 uninstall with DELETE_PENDING service stops cleanly before setup.exe!
+function Get-NvDisplayDevices { param([switch]$IncludeUnbound) @([pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; Name = 'RTX'; Status = 'OK'; ClassKey = "$CLASS\0000" }) }
+function Get-ActivePackage { if ($global:hasDriver) { [pscustomobject]@{ Folder = $pkgDir; Version = $global:ver; Device = 'RTX'; Inf = 'oem1.inf' } } }
+function Test-NvServicePresent { $true }
+Reset; $doYes = $true; $global:hasDriver = $true; $global:ver = '582.53'; $global:runRc = 3010
+$exe = MkDisc '621.40'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $script:restart -and $o -like '*pending deletion*' -and -not ($global:runs | Where-Object { $_ -like '*setup.exe*' })) "Wave 1B P1-17 replace did not pause for DELETE_PENDING service before setup.exe: rc=$script:rc runs=$($global:runs -join ';') out=$o"
+
+# 12. Audit #6 P2-1: Code 28 unbound NVIDIA VF with a sibling/stale NVIDIA $CLASS\0000 key MUST NOT borrow $CLASS\0000,
+#     MUST stay unbound (ClassKey=$null), and Invoke-Install MUST keep DenyDeviceIDs lifted/deferred.
+. (Join-Path $env:GS_DIR 'driver-setting.ps1')
+function Get-RegVal($p, $n) { $global:reg["$p|$n"] }
+function Set-RegVal($p, $n, $v, $type) { $global:reg["$p|$n"] = $v; $global:keys[$p] = $true }
+function Remove-RegVal($p, $n) { $global:reg.Remove("$p|$n") }
+function Get-RegSubkeys($p) { @(KeyPaths | ForEach-Object { if ($_.StartsWith("$p\")) { $_.Substring($p.Length + 1).Split('\')[0] } }) | Sort-Object -Unique }
+function Get-RegTyped($p, $n) { if ($global:reg.ContainsKey("$p|$n")) { [pscustomobject]@{ Kind = 'DWord'; Value = $global:reg["$p|$n"] } } }
+function Restart-NvDevice($id) {}
+${function:Get-NvHardwareIds} = $realGetNvHardwareIds
+${function:Test-NvDeviceWithoutDriver} = $realTestNvDeviceWithoutDriver
+
+# 12a. Multi-GPU VM: VF #0 bound to NVIDIA ($CLASS\0000), VF #1 in Code 28 (DEVPKEY_Device_Driver=$null, Enum\...\Driver=$null)
+function Get-PnpDevice {
+	param([string]$Class, [switch]$PresentOnly)
+	$all = @(
+		[pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; FriendlyName = 'NVIDIA RTX PRO 6000 Blackwell'; Status = 'OK'; Class = 'Display'; ConfigManagerErrorCode = 0 }
+		[pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\1'; FriendlyName = '3D Video Controller'; Status = 'Error'; Class = 'Unknown'; ConfigManagerErrorCode = 28 }
+	)
+	if ($Class) { $all | Where-Object { $_.Class -eq $Class } } else { $all }
+}
+function Get-PnpDeviceProperty {
+	param($InstanceId, $KeyName)
+	if ($KeyName -eq 'DEVPKEY_Device_Driver') {
+		if ($InstanceId -like '*\0') { return [pscustomobject]@{ Data = '{4d36e968-e325-11ce-bfc1-08002be10318}\0000' } }
+		return [pscustomobject]@{ Data = $null }
+	}
+	if ($KeyName -eq 'DEVPKEY_Device_HardwareIds') { return [pscustomobject]@{ Data = @('PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1', 'PCI\VEN_10DE&DEV_2BB5') } }
+	[pscustomobject]@{ Data = $null }
+}
+Reset; $doYes = $true; $global:hasDriver = $true; $global:ver = '621.40'
+$global:reg["$CLASS\0000|MatchingDeviceId"] = 'pci\ven_10de&dev_2bb5&subsys_204e10de'
+$global:reg["$CLASS\0000|InfPath"] = 'oem7.inf'
+$global:reg["$CLASS\0000|DriverVersion"] = '32.0.16.2140'
+Add-DriverBlock @('PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1')
+$devs12a = @(Get-NvDisplayDevices -IncludeUnbound)
+$dev1 = $devs12a | Where-Object { $_.InstanceId -like '*\1' } | Select-Object -First 1
+Check ($devs12a.Count -eq 2 -and $null -ne $dev1 -and $null -eq $dev1.ClassKey) "Audit #6 P2-1 multi-GPU Code 28 VF borrowed sibling class key: dev1=$($dev1.ClassKey)"
+Check (Test-NvDeviceWithoutDriver) "Audit #6 P2-1 multi-GPU Test-NvDeviceWithoutDriver returned false for Code 28 VF"
+function Get-ActivePackage { [pscustomobject]@{ Folder = $pkgDir; Version = '32.0.16.2140'; Device = 'RTX'; Inf = 'oem7.inf' } }
+$o = Text { Invoke-Install } @()
+Check ($global:scans -eq 1 -and $null -eq $global:reg[$BLK] -and -not (Test-Path -LiteralPath $DRIVER_BLOCK_RECORD) -and $o -like "*Lifted the tools' block*new NVIDIA device*" -and $o -like '*does not have the NVIDIA driver bound yet*') "Audit #6 P2-1 multi-GPU Code 28 VF lifted and immediately re-applied DenyDeviceIDs=1: scans=$global:scans blk=$($global:reg[$BLK]) out=$o"
+
+# 12b. Single-GPU VM: Code 28 with stale $CLASS\0000 on pending-reboot 3010 install
+function Get-PnpDevice {
+	param([string]$Class, [switch]$PresentOnly)
+	$all = @(
+		[pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\9'; FriendlyName = '3D Video Controller'; Status = 'Error'; Class = 'Display'; ConfigManagerErrorCode = 28 }
+	)
+	if ($Class) { $all | Where-Object { $_.Class -eq $Class } } else { $all }
+}
+function Get-PnpDeviceProperty {
+	param($InstanceId, $KeyName)
+	if ($KeyName -eq 'DEVPKEY_Device_Driver') { return [pscustomobject]@{ Data = $null } }
+	if ($KeyName -eq 'DEVPKEY_Device_HardwareIds') { return [pscustomobject]@{ Data = @('PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1', 'PCI\VEN_10DE&DEV_2BB5') } }
+	[pscustomobject]@{ Data = $null }
+}
+function Get-ActivePackage { $null }
+FastStartup 1 $null 1; $global:hasDriver = $false; $doYes = $true; $global:runRc = 3010
+$global:reg["$CLASS\0000|MatchingDeviceId"] = 'pci\ven_10de&dev_2bb5&subsys_204e10de'
+Check (-not @(Get-NvHardwareIds).Count) "Audit #6 P2-1 single-GPU Code 28 with stale class key returned HWIDs"
+$exe = MkDisc '621.40'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $null -eq $global:reg[$BLK] -and -not (Test-Path -LiteralPath $DRIVER_BLOCK_RECORD) -and $o -like '*deferring the driver-install block*' -and $o -like '*has not created the display adapter class key yet*') "Audit #6 P2-1 single-GPU Code 28 + stale class key wrote DenyDeviceIDs or claimed single reboot: rc=$script:rc blk=$($global:reg[$BLK]) out=$o"
+
+# ---- Audit #8 P1: legacy v0.6.0 hags.xml (no Target property) ----
+function Get-NvDisplayDevices {
+	param([switch]$IncludeUnbound)
+	[pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; Name = 'NVIDIA RTX PRO 6000 Blackwell DC-4Q'; Status = 'OK'; ClassKey = 'HKLM:\Example\Class\0001' }
+}
+function Get-ActivePackage { [pscustomobject]@{ Folder = $pkgDir; Version = '32.0.16.2140'; Device = 'RTX'; Inf = 'oem7.inf' } }
+
+# 13a. Legacy v0.6.0 hags.xml (no Target property) with HwSchMode=1 currently set:
+#      Get-HagsStatus recognizes it as tools-managed + emits $HAGS_OFF_SENTENCE,
+#      and direct Invoke-HagsRestore restores original HwSchMode=2 cleanly.
+Reset; $doYes = $true
+$global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
+$global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
+$global:reg[$MODEKEY] = 1
+$global:reg[$HWSKEY] = 1
+$recPath = Get-HagsRecord
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $recPath) | Out-Null
+@(
+	[pscustomobject]@{ Name = 'HwSchMode'; Kind = 'DWord'; Value = 2 }
+	[pscustomobject]@{ Name = 'RmDisableVgpuHwsBypass'; Kind = 'Absent' }
+) | Export-Clixml -LiteralPath $recPath
+$st13 = (Get-HagsStatus) -join "`n"
+Check ($st13 -like '*HwSchMode: DWORD 1; set by the tools, previous value saved*' -and $st13 -like '*RmDisableVgpuHwsBypass: DWORD 1; set by the tools, previous value saved*' -and $st13 -like "*$HAGS_OFF_SENTENCE*") "Audit #8 P1 legacy no-Target hags.xml Get-HagsStatus failed: $st13"
+$res13 = Invoke-HagsRestore $recPath
+Check ($res13.Restored -contains 'HwSchMode' -and $res13.Restored -contains 'RmDisableVgpuHwsBypass' -and -not $res13.Kept.Count -and -not $res13.Failed.Count -and $global:reg[$MODEKEY] -eq 2 -and -not $global:reg.ContainsKey($HWSKEY) -and -not (Test-Path -LiteralPath $recPath)) "Audit #8 P1 legacy no-Target hags.xml direct Invoke-HagsRestore failed: restored=$($res13.Restored -join ',') kept=$($res13.Kept -join ',') mode=$($global:reg[$MODEKEY])"
+
+# 13b. Legacy v0.6.0 hags.xml (no Target property) upgraded via Invoke-HagsApply:
+#      Update-HagsRecordTargets rewrites Target=2/1 while preserving original Value=2/Absent,
+#      and subsequent Invoke-HagsRestore restores original Value=2 cleanly.
+Reset; $doYes = $true
+$global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
+$global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
+$global:reg[$MODEKEY] = 1
+$global:reg[$HWSKEY] = 1
+$recPath = Get-HagsRecord
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $recPath) | Out-Null
+@(
+	[pscustomobject]@{ Name = 'HwSchMode'; Kind = 'DWord'; Value = 2 }
+	[pscustomobject]@{ Name = 'RmDisableVgpuHwsBypass'; Kind = 'Absent' }
+) | Export-Clixml -LiteralPath $recPath
+$failed13b = @(Invoke-HagsApply $recPath $true (Get-HagsCurrent) $HAGS_VALUES)
+$migrated = @(Import-Clixml -LiteralPath $recPath)
+$migHw = $migrated | Where-Object Name -eq 'HwSchMode'
+$migHws = $migrated | Where-Object Name -eq 'RmDisableVgpuHwsBypass'
+Check (-not $failed13b.Count -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$HWSKEY] -eq 1 -and $migHw.Target -eq 2 -and $migHw.Value -eq 2 -and $migHws.Target -eq 1 -and $migHws.Kind -eq 'Absent') "Audit #8 P1 legacy no-Target hags.xml Update-HagsRecordTargets failed: hwTarget=$($migHw.Target) hwVal=$($migHw.Value) hwsTarget=$($migHws.Target)"
+$res13b = Invoke-HagsRestore $recPath
+Check (-not $res13b.Kept.Count -and -not $res13b.Failed.Count -and $global:reg[$MODEKEY] -eq 2 -and -not $global:reg.ContainsKey($HWSKEY) -and -not (Test-Path -LiteralPath $recPath)) "Audit #8 P1 post-upgrade Invoke-HagsRestore failed: restored=$($res13b.Restored -join ',') kept=$($res13b.Kept -join ',')"
 
 exit $fail
 EOF2

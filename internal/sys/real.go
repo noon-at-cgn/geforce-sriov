@@ -102,7 +102,13 @@ func (r *RealHost) Rename(oldpath, newpath string) error {
 }
 
 func (r *RealHost) Chmod(path string, perm fs.FileMode) error {
-	return os.Chmod(path, perm)
+	if err := os.Chmod(path, perm); err != nil {
+		if shouldIgnoreChmodErr(filepath.Dir(path), err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *RealHost) Realpath(path string) (string, error) {

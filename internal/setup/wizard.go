@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -17,27 +18,38 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/devices"
 	"github.com/noon-at-cgn/geforce-sriov/internal/driver"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
+	"github.com/noon-at-cgn/geforce-sriov/internal/unraid"
 	"github.com/noon-at-cgn/geforce-sriov/internal/vm"
 )
 
 // HostSnapshot captures live host hardware, hypervisor, and installation state.
 type HostSnapshot struct {
-	Cards              []activate.CardInfo
-	CardsByBDF         map[devices.BDF]activate.CardInfo
-	CardFBTotalMiB     map[devices.BDF]int
-	Hypervisor         vm.HypervisorKind
-	HypervisorName     string
-	KernelRelease      string
-	ExistingConfig     bool
-	ExistingCfgRaw     []byte
-	ExistingCfg        config.Config
-	ConfigWarnings     []string
-	InstalledDriver    string
-	ExistingBuild      *config.BuildRecord
-	Discovered         []*bundle.Bundle
-	PVESRIOVUnits      []string
-	ProxmoxISOStorages []string
-	RollingHeaderTip   string
+	Cards                 []activate.CardInfo
+	CardsByBDF            map[devices.BDF]activate.CardInfo
+	CardFBTotalMiB        map[devices.BDF]int
+	Hypervisor            vm.HypervisorKind
+	HypervisorName        string
+	KernelRelease         string
+	ExistingConfig        bool
+	ExistingCfgRaw        []byte
+	ExistingCfg           config.Config
+	ConfigWarnings        []string
+	InstalledDriver       string
+	InitialNvidiaLoaded   bool
+	InitialNvidiaVersion  string
+	ExistingBuild         *config.BuildRecord
+	Discovered            []*bundle.Bundle
+	PVESRIOVUnits         []string
+	ProxmoxISOStorages    []string
+	RollingHeaderTip      string
+	IsUnraid              bool
+	UnraidRescueHint      string
+	ConflictingNvidiaPkgs []string
+	DistroRemoveHint      string
+	SecureBoot            driver.SecureBootStatus
+	EarlyKMS              *driver.EarlyKMSScanResult
+	IOMMUDisabled         bool
+	SharedVFIOMMU         map[devices.BDF][]string
 }
 
 // SetupPlan holds the validated target configuration and driver inputs for apply.
@@ -46,6 +58,8 @@ type SetupPlan struct {
 	BundlePath       string
 	Bundle           *bundle.Bundle
 	NVKMSSource      string
+	BooterSource     string
+	Proxy            string
 	Download         bool
 	SkipDriver       bool
 	DryRun           bool
@@ -71,23 +85,22 @@ func detectHost(ctx context.Context, h sys.Host, flags Flags) HostSnapshot {
 		snap.CardsByBDF[c.BDF] = c
 	}
 
-	// Best-effort VRAM sizing (live nvidia-smi, then persisted type-table record)
-	// for BAR1 <= VRAM static-BAR1 reservation math when P2P is enabled.
-	if ttData, err := h.ReadFile(hostPath(h, config.TypeTableRecordPath)); err == nil {
-		if ttRec, err := config.ParseTypeTableRecord(ttData); err == nil {
-			for bdf, gib := range ttRec.CardMemoryGiB {
-				if gib > 0 {
-					snap.CardFBTotalMiB[bdf] = gib * 1024
-				}
+	// Best-effort VRAM sizing (live nvidia-smi, persisted type-table / vgpud.env,
+	// then catalog VRAM) for BAR1 <= VRAM static-BAR1 reservation math when P2P is enabled.
+	if len(snap.Cards) > 0 {
+		probeCards := make([]driver.CardInfo, len(snap.Cards))
+		for i, c := range snap.Cards {
+			probeCards[i] = driver.CardInfo{
+				BDF:        c.BDF,
+				Device:     c.Device,
+				FBTotalMiB: c.FBTotalMiB,
+				BAR1Size:   c.BAR1Size,
 			}
 		}
-	}
-	if len(snap.Cards) > 0 {
-		if res, err := h.Run(ctx, "nvidia-smi", "--query-gpu=pci.bus_id,memory.total", "--format=csv,noheader,nounits"); err == nil && res.ExitCode == 0 {
-			for bdf, mib := range driver.ParseNvidiaSMIMemory(res.Stdout) {
-				if mib > 0 {
-					snap.CardFBTotalMiB[bdf] = mib
-				}
+		driver.PopulateCardsFBTotalMiB(ctx, h, probeCards)
+		for _, c := range probeCards {
+			if c.FBTotalMiB > 0 {
+				snap.CardFBTotalMiB[c.BDF] = c.FBTotalMiB
 			}
 		}
 	}
@@ -116,6 +129,10 @@ func detectHost(ctx context.Context, h sys.Host, flags Flags) HostSnapshot {
 		snap.ExistingCfg = config.Default()
 	}
 
+	initNV := snapshotInitialNvidiaState(h)
+	snap.InitialNvidiaLoaded = initNV.Loaded
+	snap.InitialNvidiaVersion = initNV.Version
+
 	if ver, err := driver.DetectInstalledDriverVersion(h); err == nil {
 		snap.InstalledDriver = ver
 	}
@@ -123,6 +140,11 @@ func detectHost(ctx context.Context, h sys.Host, flags Flags) HostSnapshot {
 	if bdata, err := h.ReadFile(hostPath(h, config.DriverBuildPath)); err == nil {
 		if rec, rerr := config.ParseBuildRecord(bdata); rerr == nil {
 			snap.ExistingBuild = &rec
+			if snap.InstalledDriver == "" && rec.DriverVersion != "" {
+				if modPath, _ := driver.FindInstalledModule(h, snap.KernelRelease, "nvidia"); modPath != "" {
+					snap.InstalledDriver = rec.DriverVersion
+				}
+			}
 		}
 	}
 
@@ -136,7 +158,20 @@ func detectHost(ctx context.Context, h sys.Host, flags Flags) HostSnapshot {
 		snap.ProxmoxISOStorages = vm.ListProxmoxISOStorages(ctx, h)
 	}
 
+	snap.IsUnraid = sys.IsUnraid(h)
+	if snap.IsUnraid {
+		snap.UnraidRescueHint = unraid.InspectSyslinuxRescueHint(h)
+	}
 	snap.RollingHeaderTip = checkRollingHeadersMeta(ctx, h, snap.Hypervisor, snap.KernelRelease)
+	snap.IOMMUDisabled, snap.SharedVFIOMMU = probeIOMMUAndVFACS(h, snap.Cards)
+	if !snap.IsUnraid {
+		snap.ConflictingNvidiaPkgs = driver.DetectConflictingDistroNvidiaPackages(h)
+		if len(snap.ConflictingNvidiaPkgs) > 0 {
+			snap.DistroRemoveHint = driver.DistroNvidiaRemoveHint(h, snap.ConflictingNvidiaPkgs)
+		}
+		snap.SecureBoot = driver.CheckSecureBootAndLockdown(h)
+		snap.EarlyKMS = driver.ScanEarlyKMS(h)
+	}
 
 	return snap
 }
@@ -144,6 +179,9 @@ func detectHost(ctx context.Context, h sys.Host, flags Flags) HostSnapshot {
 // checkRollingHeadersMeta checks whether the host distro's rolling kernel headers
 // meta-package is installed so future kernel upgrades keep building modules cleanly.
 func checkRollingHeadersMeta(ctx context.Context, h sys.Host, hv vm.HypervisorKind, kernelRel string) string {
+	if sys.IsUnraid(h) {
+		return ""
+	}
 	type distroMeta struct {
 		pkg        string
 		installCmd string
@@ -153,12 +191,18 @@ func checkRollingHeadersMeta(ctx context.Context, h sys.Host, hv vm.HypervisorKi
 	}
 
 	osID := ""
+	osIDLike := ""
 	if b, err := h.ReadFile(hostPath(h, "/etc/os-release")); err == nil {
 		for _, raw := range strings.Split(string(b), "\n") {
 			line := strings.TrimSpace(raw)
-			if k, v, ok := strings.Cut(line, "="); ok && k == "ID" {
-				osID = strings.ToLower(strings.Trim(strings.TrimSpace(v), `"'`))
-				break
+			if k, v, ok := strings.Cut(line, "="); ok {
+				val := strings.ToLower(strings.Trim(strings.TrimSpace(v), `"'`))
+				switch k {
+				case "ID":
+					osID = val
+				case "ID_LIKE":
+					osIDLike = val
+				}
 			}
 		}
 	}
@@ -168,6 +212,15 @@ func checkRollingHeadersMeta(ctx context.Context, h sys.Host, hv vm.HypervisorKi
 		if _, err := h.Stat(hostPath(h, "/etc/pve")); err == nil {
 			isPVE = true
 		}
+	}
+
+	hasLike := func(tok string) bool {
+		for _, f := range strings.Fields(osIDLike) {
+			if f == tok {
+				return true
+			}
+		}
+		return false
 	}
 
 	var target distroMeta
@@ -180,7 +233,7 @@ func checkRollingHeadersMeta(ctx context.Context, h sys.Host, hv vm.HypervisorKi
 			checkArgs:  []string{"-W", "-f=${Status}", "proxmox-default-headers"},
 			wantSubstr: "install ok installed",
 		}
-	case osID == "ubuntu":
+	case osID == "ubuntu" || hasLike("ubuntu"):
 		target = distroMeta{
 			pkg:        "linux-headers-generic",
 			installCmd: "apt install linux-headers-generic",
@@ -188,7 +241,7 @@ func checkRollingHeadersMeta(ctx context.Context, h sys.Host, hv vm.HypervisorKi
 			checkArgs:  []string{"-W", "-f=${Status}", "linux-headers-generic"},
 			wantSubstr: "install ok installed",
 		}
-	case osID == "debian":
+	case osID == "debian" || hasLike("debian"):
 		target = distroMeta{
 			pkg:        "linux-headers-amd64",
 			installCmd: "apt install linux-headers-amd64",
@@ -196,19 +249,28 @@ func checkRollingHeadersMeta(ctx context.Context, h sys.Host, hv vm.HypervisorKi
 			checkArgs:  []string{"-W", "-f=${Status}", "linux-headers-amd64"},
 			wantSubstr: "install ok installed",
 		}
-	case osID == "fedora":
+	case sys.IsOpenSUSE(h):
+		pkg := sys.OpenSUSEHeaderPackage(kernelRel)
+		target = distroMeta{
+			pkg:        pkg,
+			installCmd: "zypper install " + pkg,
+			tool:       "rpm",
+			checkArgs:  []string{"-q", pkg},
+		}
+	case osID == "fedora" || osID == "ultramarine" || osID == "rhel" || osID == "rocky" || osID == "almalinux" || osID == "centos" || hasLike("fedora") || hasLike("rhel"):
 		target = distroMeta{
 			pkg:        "kernel-devel",
 			installCmd: "dnf install kernel-devel",
 			tool:       "rpm",
 			checkArgs:  []string{"-q", "kernel-devel"},
 		}
-	case osID == "arch":
+	case osID == "cachyos" || osID == "arch" || osID == "endeavouros" || osID == "manjaro" || hasLike("arch"):
+		pkg := archHeaderPackage(h, osID, kernelRel)
 		target = distroMeta{
-			pkg:        "linux-headers",
-			installCmd: "pacman -S linux-headers",
+			pkg:        pkg,
+			installCmd: "pacman -S " + pkg,
 			tool:       "pacman",
-			checkArgs:  []string{"-Q", "linux-headers"},
+			checkArgs:  []string{"-Q", pkg},
 		}
 	default:
 		if _, err := h.Stat(hostPath(h, "/etc/debian_version")); err == nil {
@@ -237,6 +299,77 @@ func checkRollingHeadersMeta(ctx context.Context, h sys.Host, hv vm.HypervisorKi
 		return ""
 	}
 	return fmt.Sprintf("Tip: install %s (%s) so future kernel updates keep matching headers.", target.pkg, target.installCmd)
+}
+
+func archHeaderPackage(h sys.Host, osID, kernelRel string) string {
+	if h != nil && kernelRel != "" {
+		if raw, err := h.ReadFile(hostPath(h, filepath.Join("/lib/modules", kernelRel, "pkgbase"))); err == nil {
+			if base := strings.TrimSpace(string(raw)); base != "" && !strings.ContainsAny(base, " \t\r\n/") {
+				if strings.HasSuffix(base, "-headers") {
+					return base
+				}
+				return base + "-headers"
+			}
+		}
+	}
+	low := strings.ToLower(kernelRel)
+	switch {
+	case strings.Contains(low, "-cachyos-lts"):
+		return "linux-cachyos-lts-headers"
+	case strings.Contains(low, "-cachyos"):
+		return "linux-cachyos-headers"
+	case strings.Contains(low, "-zen"):
+		return "linux-zen-headers"
+	case strings.Contains(low, "-lts"):
+		return "linux-lts-headers"
+	case strings.Contains(low, "-hardened"):
+		return "linux-hardened-headers"
+	case osID == "cachyos":
+		return "linux-cachyos-headers"
+	default:
+		return "linux-headers"
+	}
+}
+
+func probeIOMMUAndVFACS(h sys.Host, cards []activate.CardInfo) (bool, map[devices.BDF][]string) {
+	if h == nil {
+		return false, nil
+	}
+	groups, err := h.ReadDir(h.SysfsPath("kernel", "iommu_groups"))
+	if err != nil {
+		if _, isFake := h.(*sys.FakeHost); !isFake {
+			return true, nil
+		}
+		return false, nil
+	}
+	if len(groups) == 0 {
+		return true, nil
+	}
+	var shared map[devices.BDF][]string
+	for _, c := range cards {
+		for _, vf := range activate.ListVFs(h, c.BDF) {
+			vfAddr := vf.String()
+			devEntries, derr := h.ReadDir(h.SysfsPath("bus", "pci", "devices", vfAddr, "iommu_group", "devices"))
+			if derr != nil || len(devEntries) <= 1 {
+				continue
+			}
+			var peers []string
+			for _, de := range devEntries {
+				if de.Name() != vfAddr {
+					peers = append(peers, de.Name())
+				}
+			}
+			if len(peers) == 0 {
+				continue
+			}
+			sort.Strings(peers)
+			if shared == nil {
+				shared = make(map[devices.BDF][]string)
+			}
+			shared[c.BDF] = append(shared[c.BDF], fmt.Sprintf("VF %s shares its IOMMU group with %s", vfAddr, strings.Join(peers, ", ")))
+		}
+	}
+	return false, shared
 }
 
 func detectPVENvidiaSRIOVUnits(ctx context.Context, h sys.Host, cards []activate.CardInfo) []string {
@@ -282,6 +415,8 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 		Config:        cfg,
 		BundlePath:    flags.VGPUBundle,
 		NVKMSSource:   flags.NVKMSSource,
+		BooterSource:  flags.BooterSource,
+		Proxy:         flags.Proxy,
 		Download:      true,
 		SkipDriver:    flags.SkipDriver,
 		DryRun:        flags.DryRun,
@@ -299,9 +434,10 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 	// Select GPUs.
 	if flags.DevicesSet {
 		for _, bdf := range flags.Devices {
-			if _, ok := snap.CardsByBDF[bdf]; !ok {
+			ci, ok := snap.CardsByBDF[bdf]
+			if !ok {
 				// Also probe directly in case of non-standard class or non-NVIDIA device.
-				ci := activate.InspectCard(h, bdf)
+				ci = activate.InspectCard(h, bdf)
 				if !ci.Present {
 					return nil, fmt.Errorf("GPU %s was not found in sysfs", bdf)
 				}
@@ -312,10 +448,17 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 					return nil, fmt.Errorf("device %s is a virtual function (VF); pass the physical GPU address instead", bdf)
 				}
 			}
+			if ci.DeviceID != 0 && !devices.IsSupported(ci.DeviceID) && !flags.Force {
+				return nil, fmt.Errorf("GPU %s (10de:%04x) is not a supported Ampere, Ada, or Blackwell GPU (pass --force to override)", bdf, ci.DeviceID)
+			}
 		}
 		plan.Config.BDFs = append([]devices.BDF(nil), flags.Devices...)
 	} else if len(plan.Config.BDFs) == 0 {
 		for _, c := range snap.Cards {
+			if c.DeviceID != 0 && !devices.IsSupported(c.DeviceID) {
+				plan.Warnings = append(plan.Warnings, fmt.Sprintf("skipping unsupported NVIDIA GPU %s (10de:%04x); leaving it untouched", c.BDF, c.DeviceID))
+				continue
+			}
 			plan.Config.BDFs = append(plan.Config.BDFs, c.BDF)
 		}
 	}
@@ -389,7 +532,16 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 	for bdf, mode := range flags.FRLPerCard {
 		effGlobal := plan.Config.FRL
 		if effGlobal == "" {
+			if plan.Config.SchedulerFor(bdf) == config.SchedBestEffort {
+				effGlobal = config.FRLOff
+			} else {
+				effGlobal = config.FRLDefault
+			}
+		} else if effGlobal == config.FRLOn {
 			effGlobal = config.FRLDefault
+		}
+		if mode == config.FRLOn {
+			mode = config.FRLDefault
 		}
 		if mode == effGlobal {
 			delete(plan.Config.FRLPerCard, bdf)
@@ -409,8 +561,35 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 	if flags.HostDisplay != nil {
 		plan.Config.HostDisplay = *flags.HostDisplay
 	}
+	if flags.HostDisplayGPUSet {
+		if flags.HostDisplayGPUAuto {
+			plan.Config.HostDisplayGPU = nil
+		} else {
+			for _, bdf := range flags.HostDisplayGPU {
+				if _, ok := snap.CardsByBDF[bdf]; !ok {
+					ci := activate.InspectCard(h, bdf)
+					if ci.Present {
+						if ci.Vendor != devices.VendorNVIDIA {
+							return nil, fmt.Errorf("--host-display-gpu %s (vendor 0x%04x) is not an NVIDIA GPU", bdf, ci.Vendor)
+						}
+						if ci.IsVF {
+							return nil, fmt.Errorf("--host-display-gpu %s is a virtual function (VF); pass the physical GPU address instead", bdf)
+						}
+					}
+				}
+			}
+			plan.Config.HostDisplayGPU = append([]devices.BDF(nil), flags.HostDisplayGPU...)
+		}
+	}
+	if flags.HostFBDev != nil {
+		plan.Config.HostFBDev = *flags.HostFBDev
+	}
 	if flags.HostCUDA != nil {
 		plan.Config.HostCUDA = *flags.HostCUDA
+	} else if plan.Config.HostDisplay == config.HostDisplayDesktop &&
+		!(snap.ExistingConfig && snap.ExistingCfg.HostDisplay == config.HostDisplayDesktop && !snap.ExistingCfg.HostCUDA) &&
+		!hasAnyMixedVFTypes(plan.Config) {
+		plan.Config.HostCUDA = true
 	}
 	if flags.P2P != nil {
 		plan.Config.P2P = *flags.P2P
@@ -419,10 +598,9 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 		plan.Config.ARI = flags.ARI
 	}
 
-	// If any selected card requesting >4 VFs requires ARI (non-Pro Ampere/Ada or
-	// cards without >4 native hardware VFs), refuse an explicit --ari off and
-	// auto-enable ari=on with a notice when ari=off was only inherited from an
-	// existing config file.
+	// If any selected card requesting >4 VFs requires ARI (consumer Ampere/Ada
+	// with hidden SR-IOV/ARI caps), refuse an explicit --ari off and auto-enable
+	// ari=on with a notice when ari=off was only inherited from an existing config.
 	if !plan.Config.ARI {
 		var needARICards []string
 		for _, bdf := range plan.Config.BDFs {
@@ -432,9 +610,7 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 			}
 			needsARI := true
 			if c, ok := snap.CardsByBDF[bdf]; ok {
-				if !c.Device.Generation.HiddenCaps() || c.TotalVFs > devices.VFsCeilingHidden || int(c.Device.TotalVFs) > devices.VFsCeilingHidden {
-					needsARI = false
-				}
+				needsARI = cardNeedsARIForManyVFs(c)
 			}
 			if needsARI {
 				needARICards = append(needARICards, fmt.Sprintf("%s (%d VFs)", bdf, wantVFs))
@@ -633,7 +809,7 @@ func p2pSetupWarnings(cfg config.Config, cardsByBDF map[devices.BDF]activate.Car
 			return nil
 		}
 		warns = append(warns, fmt.Sprintf(
-			"%s p2p=%s is enabled, but only %d GPU is selected; P2P requires at least 2 GPUs.",
+			"%s p2p=%s is enabled, but only %d GPU is selected; P2P requires at least 2 GPUs (P2P kernel and libcuda edits are skipped until 2 or more GPUs are selected).",
 			p2pWarnMarker, cfg.P2PMode(), len(cfg.BDFs)))
 	}
 	for _, bdf := range cfg.BDFs {
@@ -650,8 +826,8 @@ func p2pSetupWarnings(cfg config.Config, cardsByBDF map[devices.BDF]activate.Car
 	return warns
 }
 
-func p2pACSNotes(cfg config.Config, cardsByBDF map[devices.BDF]activate.CardInfo, p2pExplicit bool) []string {
-	if !p2pExplicit || !cfg.P2PEnabled() {
+func p2pACSNotes(cfg config.Config, cardsByBDF map[devices.BDF]activate.CardInfo, p2pExplicit bool, targetMajor int) []string {
+	if !p2pExplicit || driver.EffectiveP2PMode(targetMajor, cfg) == config.P2POff {
 		return nil
 	}
 	var notes []string
@@ -703,6 +879,7 @@ func updateHostInstallNeed(snap HostSnapshot, plan *SetupPlan) {
 func cloneConfig(src config.Config) config.Config {
 	out := src
 	out.BDFs = append([]devices.BDF(nil), src.BDFs...)
+	out.HostDisplayGPU = append([]devices.BDF(nil), src.HostDisplayGPU...)
 	out.VFsPerCard = make(map[devices.BDF]int, len(src.VFsPerCard))
 	for k, v := range src.VFsPerCard {
 		out.VFsPerCard[k] = v
@@ -778,6 +955,9 @@ func printPlan(w io.Writer, snap HostSnapshot, plan *SetupPlan) {
 			}
 
 			var notes []string
+			if c.DeviceID != 0 && !devices.IsSupported(c.DeviceID) {
+				notes = append(notes, "unsupported")
+			}
 			if !selected {
 				notes = append(notes, "not selected")
 			}
@@ -787,7 +967,7 @@ func printPlan(w io.Writer, snap HostSnapshot, plan *SetupPlan) {
 			if c.Device.Laptop {
 				notes = append(notes, "laptop")
 			}
-			if !c.Device.Listed {
+			if !c.Device.Listed && (c.DeviceID == 0 || devices.IsSupported(c.DeviceID)) {
 				notes = append(notes, "unlisted")
 			}
 			fmt.Fprintf(w, "  %-14s  %-24s  %-10s  %-6s  %-10s  %-12s  %-10s  %s\n",
@@ -801,8 +981,19 @@ func printPlan(w io.Writer, snap HostSnapshot, plan *SetupPlan) {
 	if hd == "" {
 		hd = config.HostDisplayOff
 	}
-	fmt.Fprintf(w, "Host GPU use: display=%s, CUDA=%s\n",
-		hd, onOffWord(plan.Config.HostCUDA))
+	hostUseExtras := ""
+	if len(plan.Config.HostDisplayGPU) > 0 {
+		dispParts := make([]string, len(plan.Config.HostDisplayGPU))
+		for i, bdf := range plan.Config.HostDisplayGPU {
+			dispParts[i] = bdf.String()
+		}
+		hostUseExtras += ", display-gpu=" + strings.Join(dispParts, ",")
+	}
+	if plan.Config.HostFBDev != "" && plan.Config.HostFBDev != config.HostFBDevAuto {
+		hostUseExtras += ", fbdev=" + string(plan.Config.HostFBDev)
+	}
+	fmt.Fprintf(w, "Host GPU use: display=%s, CUDA=%s%s\n",
+		hd, onOffWord(plan.Config.HostCUDA), hostUseExtras)
 	hasBlackwell := false
 	for _, c := range snap.Cards {
 		if plan.Config.HasCard(c.BDF) && c.Device.Generation == devices.GenBlackwell {
@@ -810,7 +1001,13 @@ func printPlan(w io.Writer, snap HostSnapshot, plan *SetupPlan) {
 			break
 		}
 	}
-	fmt.Fprintf(w, "Features: %s\n", formatFeaturesSummary(plan.Config, hasBlackwell))
+	targetMajor := 0
+	if plan.Bundle != nil {
+		targetMajor = devices.VersionMajor(plan.Bundle.Host.Version)
+	} else if snap.InstalledDriver != "" {
+		targetMajor = devices.VersionMajor(snap.InstalledDriver)
+	}
+	fmt.Fprintf(w, "Features: %s\n", formatFeaturesSummary(plan.Config, hasBlackwell, targetMajor))
 
 	switch {
 	case plan.SkipDriver:
@@ -843,8 +1040,42 @@ func printPlan(w io.Writer, snap HostSnapshot, plan *SetupPlan) {
 	for _, warn := range plan.Warnings {
 		fmt.Fprintf(w, "Warning: %s\n", warn)
 	}
-	for _, note := range p2pACSNotes(plan.Config, snap.CardsByBDF, plan.P2PExplicit) {
+	if !plan.SkipDriver && len(snap.ConflictingNvidiaPkgs) > 0 {
+		fmt.Fprintf(w, "Warning: conflicting distro NVIDIA package(s) detected (%s); remove them before installing the vGPU host driver (%s).\n",
+			strings.Join(snap.ConflictingNvidiaPkgs, ", "), snap.DistroRemoveHint)
+	}
+	if !plan.SkipDriver {
+		if diag := snap.SecureBoot.Diagnostic(); diag != "" {
+			fmt.Fprintf(w, "Warning: %s\n", diag)
+		} else if snap.SecureBoot.SecureBootEnabled && snap.SecureBoot.HasMOKKeys {
+			fmt.Fprintf(w, "Note: UEFI Secure Boot is enabled; kernel modules will be signed with local MOK key (%s).\n", snap.SecureBoot.MOKPrivKey)
+		}
+		if snap.EarlyKMS != nil {
+			for _, fw := range snap.EarlyKMS.ForceDriversWarnings {
+				fmt.Fprintf(w, "Warning: %s\n", fw)
+			}
+		}
+	}
+	for _, note := range p2pACSNotes(plan.Config, snap.CardsByBDF, plan.P2PExplicit, targetMajor) {
 		fmt.Fprintf(w, "Note: %s\n", note)
+	}
+	if snap.IOMMUDisabled {
+		fmt.Fprintln(w, "Warning: IOMMU is not active (/sys/kernel/iommu_groups is unavailable or empty); enable VT-d (Intel) or AMD-Vi / SVM (AMD) in BIOS and boot with intel_iommu=on iommu=pt or amd_iommu=on iommu=pt.")
+	}
+	for _, bdf := range plan.Config.BDFs {
+		for _, msg := range snap.SharedVFIOMMU[bdf] {
+			fmt.Fprintf(w, "Warning: %s (PCIe slot lacks ACS isolation; VFIO may refuse VM startup).\n", msg)
+		}
+	}
+	p2pAlreadyWarnsBAR1 := plan.Config.P2PEnabled() && (len(plan.Config.BDFs) >= 2 || plan.Config.P2PMode() == config.P2PCross || plan.P2PExplicit)
+	if !p2pAlreadyWarnsBAR1 {
+		const minReBARBytes = uint64(256) << 20
+		for _, bdf := range plan.Config.BDFs {
+			if c, ok := snap.CardsByBDF[bdf]; ok && c.Present && c.BAR1Known && c.BAR1Size <= minReBARBytes {
+				fmt.Fprintf(w, "Note: GPU %s has BAR1 %d MiB (Resizable BAR / Above 4G Decoding appears disabled in BIOS); enable Above 4G Decoding and Resizable BAR in UEFI BIOS.\n",
+					bdf, c.BAR1Size/(1024*1024))
+			}
+		}
 	}
 	if snap.RollingHeaderTip != "" {
 		fmt.Fprintln(w, snap.RollingHeaderTip)
@@ -857,7 +1088,7 @@ func printPlan(w io.Writer, snap HostSnapshot, plan *SetupPlan) {
 	}
 }
 
-func formatFeaturesSummary(cfg config.Config, hasBlackwell bool) string {
+func formatFeaturesSummary(cfg config.Config, hasBlackwell bool, targetMajor int) string {
 	vfbar1 := cfg.VFBAR1
 	if vfbar1 == "" {
 		vfbar1 = config.VFBAR1Auto
@@ -865,11 +1096,16 @@ func formatFeaturesSummary(cfg config.Config, hasBlackwell bool) string {
 	if len(cfg.VFBAR1PerCard) > 0 {
 		parts := make([]string, 0, len(cfg.VFBAR1PerCard))
 		for _, bdf := range sortedBDFKeys(cfg.VFBAR1PerCard) {
+			if len(cfg.BDFs) > 0 && !cfg.HasCard(bdf) {
+				continue
+			}
 			parts = append(parts, fmt.Sprintf("%s=%s", bdf, cfg.VFBAR1For(bdf)))
 		}
-		vfbar1 = fmt.Sprintf("%s (%s)", vfbar1, strings.Join(parts, ", "))
+		if len(parts) > 0 {
+			vfbar1 = fmt.Sprintf("%s (%s)", vfbar1, strings.Join(parts, ", "))
+		}
 	}
-	summary := fmt.Sprintf("ARI=%s, VF-BAR1=%s, LiveMig=%s, P2P=%s, DC-unlocks=%s, Tensor-FP32=%s",
+	summary := fmt.Sprintf("ARI=%s, VF-BAR1=%s, LiveMig=%s, P2P=%s, DC-features=%s, Tensor-FP32=%s",
 		onOffWord(cfg.ARI),
 		vfbar1,
 		onOffWord(cfg.LiveMigration),
@@ -878,7 +1114,11 @@ func formatFeaturesSummary(cfg config.Config, hasBlackwell bool) string {
 		onOffWord(cfg.TensorFP32),
 	)
 	if hasBlackwell {
-		summary += ", MIG=" + onOffWord(cfg.BlackwellMIG)
+		if cfg.BlackwellMIG && targetMajor > 0 && targetMajor < 620 {
+			summary += ", MIG=n/a (R620+)"
+		} else {
+			summary += ", MIG=" + onOffWord(cfg.BlackwellMIG)
+		}
 	}
 	return summary
 }
@@ -1144,13 +1384,18 @@ func runCustomize(h sys.Host, snap HostSnapshot, plan *SetupPlan, in *bufio.Read
 	if err != nil {
 		return err
 	}
+	prevDisplay := plan.Config.HostDisplay
 	plan.Config.HostDisplay = []config.HostDisplayMode{
 		config.HostDisplayOff,
 		config.HostDisplayConsole,
 		config.HostDisplayDesktop,
 	}[hdChoice]
 
-	cudaOn, err := askBool(in, out, "Enable host CUDA (nvidia-uvm and CUDA libraries)?", plan.Config.HostCUDA)
+	cudaDefault := plan.Config.HostCUDA
+	if plan.Config.HostDisplay == config.HostDisplayDesktop && prevDisplay != config.HostDisplayDesktop && !hasAnyMixedVFTypes(plan.Config) {
+		cudaDefault = true
+	}
+	cudaOn, err := askBool(in, out, "Enable host CUDA (nvidia-uvm and CUDA libraries)?", cudaDefault)
 	if err != nil {
 		return err
 	}
@@ -1168,7 +1413,7 @@ func runCustomize(h sys.Host, snap HostSnapshot, plan *SetupPlan, in *bufio.Read
 		case config.P2PCross:
 			p2pDefault = 2
 		}
-		p2pChoice, err := askMenu(in, out, "Host GPU-to-GPU BAR1 P2P (R620+, requires ReBAR):", []menuOption{
+		p2pChoice, err := askMenu(in, out, "Host GPU-to-GPU BAR1 P2P (R580+/R620+, requires ReBAR):", []menuOption{
 			{Label: "Off (stock behavior)", Aliases: "off,o,none"},
 			{Label: "On (default, same-generation Type 2 BAR1 P2P kernel patches)", Aliases: "on,same,same-gen"},
 			{Label: "Cross (cross-generation BAR1 P2P + host libcuda patch with backup)", Aliases: "cross,cross-gen,mixed"},
@@ -1190,7 +1435,7 @@ func runCustomize(h sys.Host, snap HostSnapshot, plan *SetupPlan, in *bufio.Read
 		}
 	}
 
-	// 3c. Optional workstation/datacenter advanced features (ARI, VF ReBAR, Live Migration, DC unlocks, Tensor-FP32, MIG).
+	// 3c. Optional workstation/datacenter advanced features (ARI, VF ReBAR, Live Migration, DC features, Tensor-FP32, MIG).
 	hasBlackwell := false
 	hasAmpereOrAda := false
 	for _, bdf := range plan.Config.BDFs {
@@ -1207,7 +1452,7 @@ func runCustomize(h sys.Host, snap HostSnapshot, plan *SetupPlan, in *bufio.Read
 	if hasAmpereOrAda {
 		advNames = append(advNames, "ARI")
 	}
-	advNames = append(advNames, "VF ReBAR", "Live Migration", "DC unlocks")
+	advNames = append(advNames, "VF ReBAR", "Live Migration", "DC features")
 	if hasAmpereOrAda {
 		advNames = append(advNames, "Tensor-FP32")
 	}
@@ -1260,14 +1505,14 @@ func runCustomize(h sys.Host, snap HostSnapshot, plan *SetupPlan, in *bufio.Read
 		}
 		plan.Config.LiveMigration = migLiveOn
 
-		dcOn, err := askBool(in, out, "Enable bare-metal DC unlocks (NVENC, RDMA, Green Contexts, MPS, Quadro brand)?", plan.Config.DCUnlocks)
+		dcOn, err := askBool(in, out, "Enable bare-metal DC features (NVENC, RDMA, Green Contexts, MPS, Quadro brand)?", plan.Config.DCUnlocks)
 		if err != nil {
 			return err
 		}
 		plan.Config.DCUnlocks = dcOn
 
 		if hasAmpereOrAda {
-			tensorOn, err := askBool(in, out, "Unlock 2x FP32-accumulate Tensor Core rate on Ampere/Ada?", plan.Config.TensorFP32)
+			tensorOn, err := askBool(in, out, "Enable 2x FP32-accumulate Tensor Core rate on Ampere/Ada?", plan.Config.TensorFP32)
 			if err != nil {
 				return err
 			}
@@ -1441,7 +1686,12 @@ func editGPUConfig(h sys.Host, snap HostSnapshot, plan *SetupPlan, bdf devices.B
 		if c.Device.Name != "" {
 			label = fmt.Sprintf("%s (%s)", bdf, c.Device.Name)
 		}
-		mp := devices.PlanMechs(c.CardCaps(), plan.Config.VFsFor(bdf), plan.Config.ForceFor(bdf))
+		caps := c.CardCaps()
+		wantARI := plan.Config.ARI && c.Device.Generation.HiddenCaps() && !plan.Config.ForceFor(bdf).Has(devices.MechLivepatch)
+		if wantARI && c.ARICapable {
+			caps.ARIActive = true
+		}
+		mp := devices.PlanMechs(caps, plan.Config.VFsFor(bdf), plan.Config.ForceFor(bdf))
 		if mp.MaxVFs > 0 {
 			maxVFs = mp.MaxVFs
 		}
@@ -1507,12 +1757,28 @@ func editGPUConfig(h sys.Host, snap HostSnapshot, plan *SetupPlan, bdf devices.B
 		if strings.EqualFold(s, "auto") || strings.EqualFold(s, "default") {
 			delete(plan.Config.TypePerCard, bdf)
 			delete(plan.Config.VFTypesPerCard, bdf)
+			if plan.Config.Type != 0 {
+				if plan.Config.Type > 0 {
+					if plan.Config.TypePerCard == nil {
+						plan.Config.TypePerCard = make(map[devices.BDF]int)
+					}
+					for _, other := range plan.Config.BDFs {
+						if other == bdf {
+							continue
+						}
+						if _, hasType := plan.Config.TypePerCard[other]; !hasType && len(plan.Config.VFTypesPerCard[other]) == 0 {
+							plan.Config.TypePerCard[other] = plan.Config.Type
+						}
+					}
+				}
+				plan.Config.Type = 0
+			}
 			break
 		}
 		if strings.Contains(s, ",") {
 			parts := strings.Split(s, ",")
-			if len(parts) > devices.VFsMax {
-				fmt.Fprintf(out, "At most %d VF types are supported.\n", devices.VFsMax)
+			if len(parts) > maxVFs {
+				fmt.Fprintf(out, "At most %d VF types are supported for %s.\n", maxVFs, label)
 				continue
 			}
 			ids := make([]int, 0, len(parts))
@@ -1580,6 +1846,8 @@ func editGPUConfig(h sys.Host, snap HostSnapshot, plan *SetupPlan, bdf devices.B
 		}
 		effGlobalFRL := plan.Config.FRL
 		if effGlobalFRL == "" {
+			effGlobalFRL = config.FRLOff
+		} else if effGlobalFRL == config.FRLOn {
 			effGlobalFRL = config.FRLDefault
 		}
 		newFRL := config.FRLDefault
@@ -1592,7 +1860,36 @@ func editGPUConfig(h sys.Host, snap HostSnapshot, plan *SetupPlan, bdf devices.B
 			plan.Config.FRLPerCard[bdf] = newFRL
 		}
 	} else {
-		delete(plan.Config.FRLPerCard, bdf)
+		if plan.Config.FRL == config.FRLOff {
+			otherBestEffortNeedsGlobalOff := false
+			for _, other := range plan.Config.BDFs {
+				if other == bdf {
+					continue
+				}
+				if plan.Config.SchedulerFor(other) == config.SchedBestEffort {
+					if _, hasPerCard := plan.Config.FRLPerCard[other]; !hasPerCard {
+						otherBestEffortNeedsGlobalOff = true
+						break
+					}
+				}
+			}
+			if otherBestEffortNeedsGlobalOff {
+				if plan.Config.FRLPerCard == nil {
+					plan.Config.FRLPerCard = make(map[devices.BDF]config.FRLMode)
+				}
+				plan.Config.FRLPerCard[bdf] = config.FRLDefault
+			} else {
+				plan.Config.FRL = config.FRLDefault
+				delete(plan.Config.FRLPerCard, bdf)
+				for other, mode := range plan.Config.FRLPerCard {
+					if mode == config.FRLDefault {
+						delete(plan.Config.FRLPerCard, other)
+					}
+				}
+			}
+		} else {
+			delete(plan.Config.FRLPerCard, bdf)
+		}
 	}
 
 	return nil
@@ -1647,6 +1944,30 @@ func formatInlineTypeHints(offers []vm.VGPUOffer) string {
 
 // validatePlanPreApply checks config validity, mixed-size feasibility, and
 // D177 boot-display scheduler rules before applying.
+// cardNeedsARIForManyVFs reports whether card c requires hardware ARI (ari=on)
+// to expose more than 4 VFs.
+//
+// Blackwell exposes native standard-chain SR-IOV and ARI (!HiddenCaps()).
+// Native Pro/datacenter Ampere (stock vgpuConfig.xml IDs: 0x2230, 0x2231,
+// 0x2233, 0x2235, 0x2236, 0x2238, 0x25b6) and desktop Ada (table TotalVFs > 4)
+// expose standard-chain SR-IOV natively without booter ARI. Consumer GeForce
+// Ampere/Ada and hidden-cap workstation Ampere *GL SKUs (such as RTX A4500
+// 0x2232, RTX A4000H 0x24b1, RTX A1000 0x25b0, RTX A400 0x25b2, 0x223f) hide
+// SR-IOV and ARI, so >4 VFs requires ari=on unless live hardware already
+// exposes >4 standard-chain VFs.
+func cardNeedsARIForManyVFs(c activate.CardInfo) bool {
+	if !c.Device.Generation.HiddenCaps() {
+		return false
+	}
+	if c.HWTotalVFs > devices.VFsCeilingHidden && !c.LegacyHiddenSplice && !c.ARIEnabled {
+		return false
+	}
+	if c.Device.NativeStandardSRIOV() {
+		return false
+	}
+	return true
+}
+
 func validatePlanPreApply(h sys.Host, snap HostSnapshot, plan *SetupPlan) error {
 	if len(plan.Config.BDFs) == 0 {
 		return fmt.Errorf("no NVIDIA GPUs selected; pass --gpu ADDR or connect a supported GPU")
@@ -1657,18 +1978,44 @@ func validatePlanPreApply(h sys.Host, snap HostSnapshot, plan *SetupPlan) error 
 	if err := validateMixedTypesForPlan(h, snap, plan); err != nil {
 		return err
 	}
-	// D177: refuse equal-share/fixed-share on the boot display GPU unless --force.
+	if !plan.Config.ARI {
+		var needARICards []string
+		for _, bdf := range plan.Config.BDFs {
+			wantVFs := plan.Config.VFsFor(bdf)
+			if wantVFs <= devices.VFsCeilingHidden {
+				continue
+			}
+			needsARI := true
+			if c, ok := snap.CardsByBDF[bdf]; ok {
+				needsARI = cardNeedsARIForManyVFs(c)
+			}
+			if needsARI {
+				needARICards = append(needARICards, fmt.Sprintf("%s (%d VFs)", bdf, wantVFs))
+			}
+		}
+		if len(needARICards) > 0 {
+			return fmt.Errorf("ari=off cannot be combined with >4 VFs on %s; enable ARI or request 4 VFs or fewer", strings.Join(needARICards, ", "))
+		}
+	}
+	// D177: refuse equal-share/fixed-share on any host display GPU unless --force.
 	if plan.Config.KeepBootDisplay() && !plan.Force {
 		for _, bdf := range plan.Config.BDFs {
-			c, ok := snap.CardsByBDF[bdf]
-			if !ok || !c.BootVGA {
+			isBoot := false
+			if c, ok := snap.CardsByBDF[bdf]; ok {
+				isBoot = c.BootVGA
+			}
+			if !plan.Config.HostDisplayOn(bdf, isBoot) {
 				continue
 			}
 			pol := plan.Config.SchedulerFor(bdf)
 			if pol == config.SchedEqualShare || pol == config.SchedFixedShare {
+				role := "boot display GPU"
+				if !isBoot {
+					role = "host display GPU"
+				}
 				return fmt.Errorf(
-					"Refusing %s scheduler on boot display GPU %s with host_display=%s (NVIDIA display channels fail to schedule under equal-share/fixed-share). Pass --scheduler %s=best-effort, or --force to override.",
-					pol, bdf, plan.Config.HostDisplay, bdf)
+					"Refusing %s scheduler on %s %s with host_display=%s (NVIDIA display channels fail to schedule under equal-share/fixed-share). Pass --scheduler %s=best-effort, or --force to override.",
+					pol, role, bdf, plan.Config.HostDisplay, bdf)
 			}
 		}
 	}
@@ -1683,12 +2030,40 @@ func finalizePreApplySteps(h sys.Host, snap HostSnapshot, plan *SetupPlan, in *b
 		return false, ExitRefused
 	}
 
-	// Bundle resolution when host driver is needed (or display/CUDA/guest-tools needs companion files).
-	needBundle := !plan.SkipDriver && (plan.NeedsHostInstall ||
-		((plan.Config.KeepBootDisplay() || plan.Config.HostCUDA) && snap.InstalledDriver == ""))
+	if !plan.SkipDriver && !plan.Force {
+		if plan.NeedsHostInstall && len(snap.ConflictingNvidiaPkgs) > 0 {
+			fmt.Fprintf(errOut, "geforce-sriov setup: conflicting distro NVIDIA package(s) installed (%s); remove them first (%s) or pass --force to override\n",
+				strings.Join(snap.ConflictingNvidiaPkgs, ", "), snap.DistroRemoveHint)
+			return false, ExitRefused
+		}
+		if snap.SecureBoot.SecureBootEnabled && !snap.SecureBoot.HasMOKKeys {
+			fmt.Fprintf(errOut, "geforce-sriov setup: %s\n", snap.SecureBoot.Diagnostic())
+			return false, ExitRefused
+		}
+	}
+
+	// Bundle resolution when host driver is needed, or when host display/CUDA is
+	// enabled and no matching cached Linux guest *-grid.run package exists yet
+	// (except on Unraid headerless imports where companion modules and host libs
+	// are already staged from the Unraid flash bundle).
+	needCompanionBundle := false
+	if plan.Config.KeepBootDisplay() || plan.Config.HostCUDA {
+		if snap.InstalledDriver == "" {
+			needCompanionBundle = true
+		} else if p, _ := driver.DiscoverLinuxGuestRun(h, devices.VersionMajor(snap.InstalledDriver)); p == "" {
+			if !hasPrebundledUnraidCompanion(h, snap, plan.Config) {
+				needCompanionBundle = true
+			}
+		}
+	}
+	needBundle := !plan.SkipDriver && (plan.NeedsHostInstall || needCompanionBundle)
 
 	if !plan.SkipDriver && plan.Bundle == nil && needBundle {
 		if plan.Yes {
+			if sys.IsUnraid(h) && !plan.NeedsHostInstall && needCompanionBundle {
+				fmt.Fprintln(errOut, "Host CUDA/desktop companion files are not present in this Unraid bundle; rebuild with 'geforce-sriov unraid build --bundle PATH --host-cuda on' or pass --bundle PATH to setup.")
+				return false, ExitRefused
+			}
 			fmt.Fprintln(errOut, "No NVIDIA vGPU bundle found. Pass --bundle PATH.")
 			printPortalBundleHint(errOut)
 			return false, ExitRefused
@@ -1717,24 +2092,23 @@ func finalizePreApplySteps(h sys.Host, snap HostSnapshot, plan *SetupPlan, in *b
 		}
 	}
 
-	// Handle R580 + P2P: if user explicitly requested --p2p on|cross (or configured
-	// p2p=cross), refuse cleanly explaining R620+ requirement; if it is merely the
-	// D-DEFAULT-DC-WS default p2p=on, disable P2P automatically with an info note
-	// so R580 setup works seamlessly out of the box.
+	// Handle pre-R580 + P2P: if user explicitly requested --p2p on|cross (or configured
+	// p2p=cross), refuse cleanly explaining R580+ requirement; if it is merely the
+	// default p2p=on, disable P2P automatically with an info note so setup works cleanly.
 	if !plan.SkipDriver && plan.Config.P2PEnabled() {
 		targetVer := snap.InstalledDriver
 		if plan.Bundle != nil && plan.Bundle.Host.Version != "" {
 			targetVer = plan.Bundle.Host.Version
 		}
-		if major := devices.VersionMajor(targetVer); major > 0 && major < 620 {
+		if major := devices.VersionMajor(targetVer); major > 0 && major < 580 {
 			if plan.P2PExplicit || plan.Config.P2PMode() == config.P2PCross {
-				fmt.Fprintf(errOut, "geforce-sriov setup: --p2p %s currently requires host driver R620+ (620.x); target driver is %s (upgrade to an R620+ bundle or pass --p2p off)\n",
+				fmt.Fprintf(errOut, "geforce-sriov setup: --p2p %s requires host driver R580+ (580.x or 620.x); target driver is %s (upgrade to an R580+ bundle or pass --p2p off)\n",
 					plan.Config.P2PMode(), targetVer)
 				return false, ExitRefused
 			}
 			plan.Config.P2P = config.P2POff
 			syncP2PWarnings(snap, plan)
-			fmt.Fprintf(out, "Note: host driver %s is R580; disabling default P2P (P2P requires R620+).\n", targetVer)
+			fmt.Fprintf(out, "Note: host driver %s is R%d; disabling default P2P (P2P requires R580+).\n", targetVer, major)
 		}
 	}
 
@@ -1954,6 +2328,15 @@ func loadCardOptionsFromScaledXML(xmlData []byte, cards []driver.CardInfo) map[d
 		}
 	}
 	return out
+}
+
+func hasAnyMixedVFTypes(cfg config.Config) bool {
+	for _, bdf := range cfg.BDFs {
+		if len(cfg.VFTypesFor(bdf)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func hostPath(h sys.Host, logical string) string {

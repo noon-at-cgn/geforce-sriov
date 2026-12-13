@@ -74,6 +74,23 @@ func TypeTableRowsForMajor(major int) []string {
 	return []string{"type-table-accept"}
 }
 
+// EffectiveP2PMode resolves the effective P2P mode for host driver major and
+// cfg so BuildPatchPlan and SyncModprobe share a single source of truth.
+// Single-GPU hosts (< 2 selected GPUs) always resolve to p2p=off.
+// Multi-GPU hosts on R580+ (major == 0 or major >= 580) preserve cfg.P2PMode()
+// ("off", "on", or "cross"); older unsupported majors (< 580) gracefully
+// degrade default p2p=on to p2p=off while preserving explicit p2p=cross so
+// Prepare refuses it cleanly.
+func EffectiveP2PMode(major int, cfg config.Config) string {
+	if len(cfg.BDFs) < 2 {
+		return config.P2POff
+	}
+	if major > 0 && major < 580 && cfg.P2PMode() == config.P2POn {
+		return config.P2POff
+	}
+	return cfg.P2PMode()
+}
+
 // BuildPatchPlan derives the exact PatchPlan from host driver major, detected
 // cards, and /etc/geforce-sriov/config.
 //
@@ -97,13 +114,11 @@ func TypeTableRowsForMajor(major int) []string {
 // BlackwellMIG is gated strictly to R620+ (major >= 620) hosts with
 // cfg.BlackwellMIG enabled AND at least one selected Blackwell card (zero MIG
 // rows on R580 or Ampere/Ada-only hosts).
-// On R580 (major < 620), p2p=on gracefully degrades to p2p=off while p2p=cross
-// is preserved so Prepare refuses cross-gen P2P explicitly.
+// P2P mode is resolved via EffectiveP2PMode(major, cfg): single-GPU hosts
+// (< 2 selected GPUs) always get p2p=off, and multi-GPU R580+/R620+ hosts
+// preserve p2p=off|on|cross identically.
 func BuildPatchPlan(major int, cards []CardInfo, cfg config.Config) PatchPlan {
-	p2pMode := cfg.P2PMode()
-	if major < 620 && p2pMode == config.P2POn {
-		p2pMode = config.P2POff
-	}
+	p2pMode := EffectiveP2PMode(major, cfg)
 
 	plan := PatchPlan{
 		Major:               major,
@@ -193,16 +208,9 @@ func isNativeProTU102Card(c CardInfo) bool {
 	if c.HWTotalVFs > 0 {
 		return c.HWTotalVFs > devices.VFsCeilingHidden
 	}
-	// Offline / no PCI config bytes:
-	// - Ada: only native Pro/datacenter cards carry TotalVFs > 4 in the table
-	//   (AD102GL, AD104GL, RTX 2000 Ada 0x28b0); all GeForce Ada have TotalVFs=1.
-	if c.Device.Generation == devices.GenAda {
-		return !c.Device.Laptop && int(c.Device.TotalVFs) > devices.VFsCeilingHidden
-	}
-	// - Ampere: native Pro/datacenter vGPU cards use desktop *GL dies
-	//   (e.g. GA102GL 2230/2235/2236, GA104GL 24b1, GA107GL 25b0/25b2/25b6);
-	//   GeForce Ampere cards hide SR-IOV and need hidden-cap reveal.
-	return !c.Device.Laptop && strings.HasSuffix(c.Device.Die, "GL") && int(c.Device.TotalVFs) > devices.VFsCeilingHidden
+	// Offline / no PCI config bytes: delegate to the single-source-of-truth
+	// native standard-chain SR-IOV classification in internal/devices.
+	return c.Device.NativeStandardSRIOV()
 }
 
 // VFCountClampWarnMarker is a stable substring in warnings emitted by

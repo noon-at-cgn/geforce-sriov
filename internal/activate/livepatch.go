@@ -2,6 +2,7 @@ package activate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -79,6 +80,15 @@ func PlanLivepatch(cfg config.Config, cards []CardInfo) LivepatchPlan {
 	return lp
 }
 
+// NeedsVGPUDHook reports whether nvidia-vgpud requires LD_PRELOAD=libgeforce_sriov.so:
+// either because at least one selected card needs PCI device-ID spoofing (AnyIdentity),
+// or because the scaled vgpuConfig.xml / vgpud-type-table.env uses synthetic subsystem
+// ID overrides (GEFORCE_SRIOV_SUBSYSTEM_<addr>) that hook/gs_hook.c presents even for
+// native target PCI ID cards (0x2230, 0x26b1, 0x2bb5).
+func (p LivepatchPlan) NeedsVGPUDHook(host sys.Host) bool {
+	return p.AnyIdentity || vgpudTypeTableNeedsHook(host)
+}
+
 // ModprobeArgs formats the exact kernel parameter list for `modprobe geforce_sriov`.
 // Standard-chain VF-count PFs are emitted via vfcount_bdfs=/vfcount_vfs= (never
 // alongside the legacy blackwell_* aliases, which geforce_sriov.c rejects with -EINVAL).
@@ -114,6 +124,29 @@ func RunLivepatch(ctx context.Context, host sys.Host, cfg config.Config, opts Op
 		return exitErr(ExitRefused, "no GPUs selected in configuration")
 	}
 
+	if !opts.DryRun {
+		release, err := sys.RunLock(host)
+		if err != nil {
+			if errors.Is(err, sys.ErrBusy) {
+				return &ExitError{Code: ExitBusy, Msg: "another geforce-sriov process is running", Err: err}
+			}
+			return &ExitError{Code: ExitFail, Msg: "failed to acquire lock", Err: err}
+		}
+		defer release()
+	}
+
+	prevAttemptReason, err := checkPrepareAttempt(host, opts)
+	if err != nil {
+		return err
+	}
+	if err := checkPinnedPLMModule(ctx, host, prevAttemptReason, opts); err != nil {
+		return err
+	}
+
+	if opts.LoadDriver && !opts.DryRun && opts.BeforeLoadDriver != nil {
+		opts.BeforeLoadDriver(ctx)
+	}
+
 	cards := make([]CardInfo, len(cfg.BDFs))
 	for i, bdf := range cfg.BDFs {
 		cards[i] = InspectCard(host, bdf)
@@ -125,10 +158,10 @@ func RunLivepatch(ctx context.Context, host sys.Host, cfg config.Config, opts Op
 	}
 
 	if opts.LoadDriver {
-		if err := checkGSPOff(host); err != nil {
+		if err := loadKernelModule(ctx, host, "nvidia", nil, opts); err != nil {
 			return err
 		}
-		if err := loadKernelModule(ctx, host, "nvidia", nil, opts); err != nil {
+		if err := checkGSPOff(host); err != nil {
 			return err
 		}
 		if err := loadKernelModule(ctx, host, "nvidia_vgpu_vfio", nil, opts); err != nil {
@@ -143,15 +176,71 @@ func RunLivepatch(ctx context.Context, host sys.Host, cfg config.Config, opts Op
 	return nil
 }
 
-func allSelectedPFsZeroVFs(host sys.Host, cards []CardInfo) (bool, devices.BDF, int) {
-	for _, c := range cards {
-		if c.NumVFs > 0 {
-			return false, c.BDF, c.NumVFs
+// AnyHostPFHasActiveVFs reports whether ANY NVIDIA PF on the host — across
+// extraCards, extraBDFs, all PCI GPUs discovered via ScanNVIDIAGPUs, and any
+// BDF currently listed in /sys/module/geforce_sriov/parameters/{bdfs,vfcount_bdfs,
+// blackwell_bdfs,vf_bdfs} — currently has sriov_numvfs > 0.
+// Unloading or reloading geforce_sriov while any GPU has active VFs would strip
+// PCI config-space virtualization out from under live VFs even when that GPU is
+// no longer selected in config.
+func AnyHostPFHasActiveVFs(host sys.Host, extraCards []CardInfo, extraBDFs ...devices.BDF) (bool, devices.BDF, int) {
+	seen := make(map[devices.BDF]bool)
+	knownNumVFs := make(map[devices.BDF]int)
+	var bdfs []devices.BDF
+	addBDF := func(b devices.BDF, numVFs int) {
+		if b == (devices.BDF{}) {
+			return
 		}
-		devDir := host.SysfsPath("bus", "pci", "devices", c.BDF.String())
+		if numVFs > knownNumVFs[b] {
+			knownNumVFs[b] = numVFs
+		}
+		if !seen[b] {
+			seen[b] = true
+			bdfs = append(bdfs, b)
+		}
+	}
+
+	for _, c := range extraCards {
+		addBDF(c.BDF, c.NumVFs)
+	}
+	for _, b := range extraBDFs {
+		addBDF(b, 0)
+	}
+	for _, c := range ScanNVIDIAGPUs(host) {
+		addBDF(c.BDF, c.NumVFs)
+	}
+	for _, param := range []string{"bdfs", "vfcount_bdfs", "blackwell_bdfs", "vf_bdfs"} {
+		raw, err := sys.ReadTrimmed(host, host.SysfsPath("module", "geforce_sriov", "parameters", param))
+		if err != nil || raw == "" {
+			continue
+		}
+		for _, tok := range strings.Split(raw, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if b, err := devices.ParseBDF(tok); err == nil {
+				addBDF(b, 0)
+			}
+		}
+	}
+
+	sort.Slice(bdfs, func(i, j int) bool { return bdfs[i].Compare(bdfs[j]) < 0 })
+	for _, b := range bdfs {
+		if n := knownNumVFs[b]; n > 0 {
+			return true, b, n
+		}
+		devDir := host.SysfsPath("bus", "pci", "devices", b.String())
 		if nv, ok := readUintAttr(host, devDir, "sriov_numvfs"); ok && nv > 0 {
-			return false, c.BDF, int(nv)
+			return true, b, int(nv)
 		}
+	}
+	return false, devices.BDF{}, 0
+}
+
+func allHostPFsZeroVFs(host sys.Host, cards []CardInfo) (bool, devices.BDF, int) {
+	if busy, bdf, n := AnyHostPFHasActiveVFs(host, cards); busy {
+		return false, bdf, n
 	}
 	return true, devices.BDF{}, 0
 }
@@ -162,7 +251,7 @@ func ensureLivepatch(ctx context.Context, host sys.Host, cards []CardInfo, plan 
 			opts.logf("no selected GPU needs the geforce_sriov helper; skipping modprobe")
 			return false, nil
 		}
-		if idle, busyBDF, numVFs := allSelectedPFsZeroVFs(host, cards); !idle {
+		if idle, busyBDF, numVFs := allHostPFsZeroVFs(host, cards); !idle {
 			opts.warnf("geforce_sriov is loaded while no longer needed, but %s has %d active VF(s); unload applies at the next reboot", busyBDF, numVFs)
 			return false, nil
 		}
@@ -187,7 +276,7 @@ func ensureLivepatch(ctx context.Context, host sys.Host, cards []CardInfo, plan 
 			opts.logf("geforce_sriov helper already loaded with matching parameters")
 			return false, nil
 		} else {
-			idle, busyBDF, numVFs := allSelectedPFsZeroVFs(host, cards)
+			idle, busyBDF, numVFs := allHostPFsZeroVFs(host, cards)
 			if !idle {
 				opts.warnf("geforce_sriov is already loaded with different parameters (%s) while %s has %d VF(s) enabled; new settings apply at the next reboot",
 					diff, busyBDF, numVFs)
@@ -197,7 +286,7 @@ func ensureLivepatch(ctx context.Context, host sys.Host, cards []CardInfo, plan 
 				opts.logf("[dry-run] modprobe -r geforce_sriov && modprobe %s", strings.Join(plan.ModprobeArgs(), " "))
 				return false, nil
 			}
-			opts.logf("geforce_sriov parameters changed (%s); reloading cleanly (all selected PFs have sriov_numvfs=0)", diff)
+			opts.logf("geforce_sriov parameters changed (%s); reloading cleanly (all host NVIDIA PFs have sriov_numvfs=0)", diff)
 			res, err := host.Run(ctx, "modprobe", "-r", "geforce_sriov")
 			if err != nil || res.ExitCode != 0 {
 				opts.warnf("geforce_sriov is already loaded with different parameters (%s) and modprobe -r failed (exit %d: %s); new settings apply at the next reboot",

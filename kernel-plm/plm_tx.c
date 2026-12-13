@@ -2,7 +2,7 @@
 // Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
 // If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 /*
- * Pre-driver SEC2 Booter PLM unlock transaction for Ampere (GA102..GA107)
+ * Pre-driver SEC2 Booter PLM transaction for Ampere (GA102..GA107)
  * and Ada (AD102..AD107) GPUs.
  *
  * Opens the minimal 3-slot (WPR_CFG_PLM, XVE_PLM_SRIOV_ARI, XVE_PLM_VF_BAR1)
@@ -14,7 +14,7 @@
  * Adapted from Zagitta/gpu-unlock (GPL-2.0-only).
  */
 #include <linux/version.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0) || (defined(RHEL_MAJOR) && RHEL_MAJOR >= 9)
 #include <linux/aperture.h>
 #else
 #include <linux/fb.h>
@@ -34,7 +34,7 @@
 #include "prep.h"
 #include "recipes.h"
 #include "registers.h"
-#include "unlock.h"
+#include "plm_tx.h"
 #include "vbios.h"
 
 enum plm_lifecycle {
@@ -59,7 +59,7 @@ struct plm_dma_buf {
 struct plm_work {
 	struct pci_dev *pdev;
 	const struct plm_family *family;
-	struct plm_unlock_opts opts;
+	struct plm_tx_opts opts;
 	void __iomem *bar;
 	resource_size_t bar_len;
 	u16 original_cmd;
@@ -325,14 +325,15 @@ static int patch_booter(struct plm_work *work)
 	u32 fuse_raw, fuse_ver;
 	u32 index = hdr->ucode_id - 1;
 
-	if (read_bar(work, PLM_FUSE_SEC2_UCODE1 + index * 4, &fuse_raw))
+	if (read_bar(work, PLM_FUSE_SEC2_UCODE1 + index * 4, &fuse_raw) ||
+	    inaccessible(fuse_raw))
 		return PLM_RESULT(-EIO);
 	fuse_ver = plm_fuse_version(fuse_raw);
 	return PLM_RESULT(plm_booter_patch(work->booter_buf.cpu, image, hdr,
 					   data + 72 + image, hdr->sig_bytes, fuse_ver));
 }
 
-static int unlock_unwind(struct plm_work *work)
+static int plm_tx_unwind(struct plm_work *work)
 {
 	u16 now, want;
 	int ret = 0;
@@ -393,7 +394,7 @@ static int unlock_unwind(struct plm_work *work)
 	return PLM_RESULT(ret);
 }
 
-static int unlock_claim(struct plm_work *work)
+static int plm_tx_claim(struct plm_work *work)
 {
 	u16 command, pmcsr;
 	u32 cap;
@@ -448,7 +449,7 @@ static int unlock_claim(struct plm_work *work)
 	return 0;
 }
 
-static int unlock_gfw_and_check_plms(struct plm_work *work)
+static int plm_tx_gfw_and_check_plms(struct plm_work *work)
 {
 	ktime_t deadline = ktime_add_us(ktime_get(), PLM_GFW_TIMEOUT_US);
 	int assessed = -EAGAIN;
@@ -484,9 +485,9 @@ static int unlock_gfw_and_check_plms(struct plm_work *work)
 				 "geforce_sriov_plm: cold state ari_plm=%#x bar1_plm=%#x feat_plm=%#x wpr2_hi=%#x tensor_fp32=%u\n",
 				 ari_plm, bar1_plm, feat_plm, wpr_hi, work->opts.tensor_fp32);
 
-			if (ari_plm == PLM_UNLOCKED_VAL &&
-			    bar1_plm == PLM_UNLOCKED_VAL &&
-			    (!work->opts.tensor_fp32 || feat_plm == PLM_UNLOCKED_VAL))
+			if (ari_plm == PLM_OPEN_VAL &&
+			    bar1_plm == PLM_OPEN_VAL &&
+			    (!work->opts.tensor_fp32 || feat_plm == PLM_OPEN_VAL))
 				return -EALREADY;
 
 			if (wpr_hi >> 4) {
@@ -505,7 +506,7 @@ static int unlock_gfw_and_check_plms(struct plm_work *work)
 	}
 }
 
-static int unlock_layout(struct plm_work *work)
+static int plm_tx_layout(struct plm_work *work)
 {
 	struct plm_layout_in input = { };
 	struct plm_layout_in *in = &input;
@@ -560,7 +561,7 @@ static int unlock_layout(struct plm_work *work)
 	return 0;
 }
 
-static int unlock_radix(struct plm_work *work)
+static int plm_tx_radix(struct plm_work *work)
 {
 	const struct plm_radix_plan *r = &work->bundle->radix;
 	u64 *addresses;
@@ -615,7 +616,7 @@ out:
 	return PLM_RESULT(ret);
 }
 
-static int unlock_dma(struct plm_work *work)
+static int plm_tx_dma(struct plm_work *work)
 {
 	struct device *dev = &work->pdev->dev;
 	int ret;
@@ -625,11 +626,15 @@ static int unlock_dma(struct plm_work *work)
 	work->streaming_ptr = dev->dma_mask;
 	work->streaming_before = *dev->dma_mask;
 	work->coherent_before = dev->coherent_dma_mask;
-	if (PLM_DIAG(dma_set_mask(dev, DMA_BIT_MASK(32))))
-		return PLM_RESULT(-EIO);
 	work->coherent_set = true;
-	if (PLM_DIAG(dma_set_coherent_mask(dev, DMA_BIT_MASK(32))))
-		return PLM_RESULT(-EIO);
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(47));
+	if (ret) {
+		dev_info(dev,
+			 "geforce_sriov_plm: 47-bit DMA mask unavailable (%d); falling back to 32-bit DMA\n",
+			 ret);
+		if (PLM_DIAG(dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32))))
+			return PLM_RESULT(-EIO);
+	}
 	if (alloc_dma(work, "booter", &work->booter_buf, booter_image_bytes(&work->booter->hdr)))
 		return PLM_RESULT(-ENOMEM);
 	memcpy(work->booter_buf.cpu, work->booter->fw->data + 72, work->booter_buf.size);
@@ -647,11 +652,11 @@ static int unlock_dma(struct plm_work *work)
 	memcpy(work->boot.cpu, work->bundle->boot->data, work->boot.size);
 	ret = patch_booter(work);
 	if (!ret)
-		ret = unlock_radix(work);
+		ret = plm_tx_radix(work);
 	return PLM_RESULT(ret);
 }
 
-static int unlock_fwsec(struct plm_work *work)
+static int plm_tx_fwsec(struct plm_work *work)
 {
 	static const struct plm_falcon_engine gsp = {
 		.base = PLM_GSP_BASE,
@@ -697,7 +702,8 @@ static int unlock_fwsec(struct plm_work *work)
 	if (ret)
 		goto out;
 	if (!fw.ucode_id ||
-	    read_bar(work, PLM_FUSE_GSP_UCODE1 + (fw.ucode_id - 1) * 4, &fuse_raw)) {
+	    read_bar(work, PLM_FUSE_GSP_UCODE1 + (fw.ucode_id - 1) * 4, &fuse_raw) ||
+	    inaccessible(fuse_raw)) {
 		ret = -EIO;
 		goto out;
 	}
@@ -826,7 +832,7 @@ static int restore_frts(struct plm_work *work)
 	return PLM_RESULT(lo == work->frts_lo && hi == work->frts_hi ? 0 : -EIO);
 }
 
-static int unlock_sec2_boot(struct plm_work *work)
+static int plm_tx_sec2_boot(struct plm_work *work)
 {
 	static const struct plm_falcon_engine sec2 = {
 		.base = PLM_SEC2_BASE,
@@ -940,7 +946,7 @@ static int run_plm_writes(struct plm_work *work, const struct plm_write_table *t
 			put_le64((u8 *)work->meta.cpu + 80, work->program->size);
 			dma_wmb();
 
-			ret = unlock_sec2_boot(work);
+			ret = plm_tx_sec2_boot(work);
 			if (ret)
 				return PLM_RESULT(ret);
 
@@ -1025,14 +1031,26 @@ static int wait_post_flr_gfw(struct plm_work *work)
 	}
 }
 
+static int plm_tx_detach_framebuffers(struct plm_work *work)
+{
+	int ret;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0) || (defined(RHEL_MAJOR) && RHEL_MAJOR >= 9)
+	ret = aperture_remove_conflicting_pci_devices(work->pdev, "geforce_sriov_plm");
+#else
+	ret = remove_conflicting_pci_framebuffers(work->pdev, "geforce_sriov_plm");
+#endif
+	return PLM_RESULT(ret);
+}
+
 /*
  * PLM-only PF FLR handoff: skips pre/post-FLR SS0/SS1 selector checks so cold
  * boots with either 3-slot (tensor_fp32=0) or 4-slot (tensor_fp32=1) tables
  * always execute pcie_flr() cleanly and leave WPR2_HI == 0 and retained == 0.
  */
-static int unlock_flr_reset(struct plm_work *work)
+static int plm_tx_flr_reset(struct plm_work *work)
 {
-	u32 identity, bar, lo, hi, chip, cpuctl;
+	u32 identity, bar, lo, hi, chip, boot0, cpuctl;
 	u32 ari_plm = 0, bar1_plm = 0, feat_plm = 0;
 	u16 command, pending;
 	unsigned int i;
@@ -1047,14 +1065,6 @@ static int unlock_flr_reset(struct plm_work *work)
 		return PLM_RESULT(-EIO);
 	if (read_bar(work, PLM_PMC_BOOT_0_OFFSET, &chip) || !chip || inaccessible(chip))
 		return PLM_RESULT(-ENODEV);
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
-	ret = aperture_remove_conflicting_pci_devices(work->pdev, "geforce_sriov_plm");
-#else
-	ret = remove_conflicting_pci_framebuffers(work->pdev, "geforce_sriov_plm");
-#endif
-	if (ret)
-		return PLM_RESULT(ret);
 
 	ret = pcie_flr(work->pdev);
 	if (ret)
@@ -1106,14 +1116,18 @@ static int unlock_flr_reset(struct plm_work *work)
 	}
 	work->state = PLM_QUIESCED;
 
-	/* Verify requested PLMs persisted across PF FLR. */
+	/* Verify requested PLMs persisted across PF FLR, then re-read PMC_BOOT_0
+	 * so a dead-bus 0xffffffff read cannot masquerade as PLM_OPEN_VAL. */
 	if (read_bar(work, PLM_XVE_SRIOV_ARI_OFFSET, &ari_plm) ||
 	    read_bar(work, PLM_XVE_VF_BAR1_OFFSET, &bar1_plm))
 		return PLM_RESULT(-ENODEV);
 	if (work->opts.tensor_fp32 && read_bar(work, PLM_FEAT_OVR_OFFSET, &feat_plm))
 		return PLM_RESULT(-ENODEV);
-	if (ari_plm != PLM_UNLOCKED_VAL || bar1_plm != PLM_UNLOCKED_VAL ||
-	    (work->opts.tensor_fp32 && feat_plm != PLM_UNLOCKED_VAL)) {
+	if (read_bar(work, PLM_PMC_BOOT_0_OFFSET, &boot0) || inaccessible(boot0) ||
+	    boot0 != chip)
+		return PLM_RESULT(-ENODEV);
+	if (ari_plm != PLM_OPEN_VAL || bar1_plm != PLM_OPEN_VAL ||
+	    (work->opts.tensor_fp32 && feat_plm != PLM_OPEN_VAL)) {
 		dev_err(&work->pdev->dev,
 			"geforce_sriov_plm: post-FLR PLM verification failed ari=%#x bar1=%#x feat=%#x\n",
 			ari_plm, bar1_plm, feat_plm);
@@ -1125,9 +1139,9 @@ static int unlock_flr_reset(struct plm_work *work)
 	return 0;
 }
 
-int plm_unlock_card(const struct plm_device *device,
-		    const struct plm_shared_fw *shared,
-		    const struct plm_unlock_opts *opts,
+int plm_tx_card(const struct plm_device *device,
+		const struct plm_shared_fw *shared,
+		const struct plm_tx_opts *opts,
 		    bool *retained_out)
 {
 	struct pci_dev *pdev;
@@ -1166,7 +1180,7 @@ int plm_unlock_card(const struct plm_device *device,
 
 	ret = check_devres_empty(work, "entry");
 	if (!ret)
-		ret = unlock_claim(work);
+		ret = plm_tx_claim(work);
 	if (!ret) {
 		u32 pmc0, chip;
 
@@ -1196,13 +1210,15 @@ int plm_unlock_card(const struct plm_device *device,
 	}
 
 	if (!ret)
-		ret = unlock_gfw_and_check_plms(work);
+		ret = plm_tx_gfw_and_check_plms(work);
 	if (!ret)
-		ret = unlock_layout(work);
+		ret = plm_tx_layout(work);
 	if (!ret)
-		ret = unlock_dma(work);
+		ret = plm_tx_dma(work);
 	if (!ret)
-		ret = unlock_fwsec(work);
+		ret = plm_tx_detach_framebuffers(work);
+	if (!ret)
+		ret = plm_tx_fwsec(work);
 	if (!ret)
 		ret = publish_signature(work);
 	if (!ret)
@@ -1210,12 +1226,12 @@ int plm_unlock_card(const struct plm_device *device,
 	if (!ret)
 		ret = restore_stock_signature(work);
 	if (!ret)
-		ret = unlock_flr_reset(work);
+		ret = plm_tx_flr_reset(work);
 
 	if (ret && (work->state == PLM_PUBLISHED || work->state == PLM_ACTIVE))
 		restore_stock_signature(work);
 	work->error_reported = false;
-	cleanup = unlock_unwind(work);
+	cleanup = plm_tx_unwind(work);
 	if (!ret || (ret == -EALREADY && cleanup))
 		ret = cleanup;
 

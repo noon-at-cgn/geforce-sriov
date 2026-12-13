@@ -12,6 +12,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+if (-not ('PatternScan' -as [type])) {
 Add-Type -TypeDefinition @'
 public static class PatternScan {
     // True when a and b hold the same bytes.
@@ -40,6 +41,7 @@ public static class PatternScan {
     }
 }
 '@
+}
 
 function Fail([int]$code, [string]$msg) { [Console]::Error.WriteLine($msg); exit $code }
 

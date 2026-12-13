@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: R620+ CPU-RM VF BAR0 HWS compatibility responder.
+#
+# Excludes VF BAR0 page [0x2000..0x3000) from VFIO direct sparse mmap on SR-IOV
+# VFs (leaving the 3D/CUDA usermode doorbell and timer regions direct-mapped).
+# All non-HWS offsets in [0x2000..0x3000) pass through transparently to VF BAR0
+# hardware. On CPU-RM hosts (no GSP RPC doorbell activity), completes the guest
+# VF BAR0 HWS doorbell protocol on 0x2110 (SCRATCH(4)), 0x2114 (SCRATCH(5)), and
+# 0x2200 = 4 (VGPU_HWS handle) with STATUS=DONE and NV_OK so stock unmodified
+# R620+ Windows guests run HAGS cleanly without guest registry edits.
+--- a/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h
++++ b/nvidia-vgpu-vfio/nvidia-vgpu-vfio.h
+@@ -44,6 +44,7 @@
+ #include <linux/iommu.h>
+ #include <linux/mdev.h>
+ #include <linux/list.h>
++#include <linux/mutex.h>
+ #include <linux/pci.h>
+ #include <linux/sched.h>
+ #include <linux/eventfd.h>
+@@ -574,6 +575,14 @@
+     struct notifier_block nb;
+     struct mdev_device *mdev;
+     struct cdev cdev;
++    struct mutex vf_hws_lock;
++    void __iomem *vf_bar0_2k;
++    NvU32 vf_hws_reg4;
++    NvU32 vf_hws_reg5;
++    NvU64 vf_hws_acks;
++    NvBool vf_hws_trapped;
++    NvBool vf_hws_active;
++    NvBool vf_gsp_rpc_seen;
+ #endif
+     migration_info_t migration_info;
+     NvU8 config_params[VGPU_CONFIG_PARAMS_MAX_LENGTH];
+--- a/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c
++++ b/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c
+@@ -26,6 +26,7 @@
+ #include <linux/kvm_host.h>
+ #include <linux/err.h>
+ #include <linux/dmi.h>
++#include <linux/io.h>
+ #include "nvstatus.h"
+ #include "nv-linux.h"
+ #include "nv-vgpu-vfio-interface.h"
+@@ -52,6 +53,16 @@
+ #define VGPU_TYPE_NAME_SIZE 8
+ 
+ static unsigned int g_waitqueue_timeout_ms = DEFAULT_WAITQUEUE_TIMEOUT_MILLISECONDS;
++
++#if defined(NV_VGPU_KVM_BUILD)
++static bool vf_hws_bar0_compat = true;
++module_param(vf_hws_bar0_compat, bool, 0644);
++MODULE_PARM_DESC(vf_hws_bar0_compat,
++                 "Complete VF BAR0 HWS doorbell 0x2110/0x2114/0x2200=4 on CPU-RM hosts (default: 1)");
++
++static void gs_vf_hws_cleanup(vgpu_dev_t *vgpu_dev);
++static void gs_vf_hws_reset(vgpu_dev_t *vgpu_dev);
++#endif
+ 
+ static int waitqueue_timeout_ms_set(const char *val,
+                                     const struct kernel_param *kp)
+@@ -1346,6 +1357,7 @@
+     if (vgpu_dev->phys_dev && (vgpu_dev->phys_dev->is_unregister == NV_FALSE))
+         ret = nv_vgpu_vfio_vgpu_delete(vgpu_dev, vgpu_name, vgpu_dev->vgpu_id);
+ 
++    gs_vf_hws_cleanup(vgpu_dev);
+     up(&vgpu_dev->ops_lock);
+     NV_KFREE(vgpu_dev->vconfig, PCI_EXTENDED_CONFIG_SPACE_SIZE);
+ 
+@@ -1528,6 +1540,14 @@
+ 
+     NV_INIT_MUTEX(&vgpu_dev->ops_lock);
+     NV_INIT_MUTEX(&vgpu_dev->dev_lock);
++    mutex_init(&vgpu_dev->vf_hws_lock);
++    vgpu_dev->vf_bar0_2k = NULL;
++    vgpu_dev->vf_hws_reg4 = 0;
++    vgpu_dev->vf_hws_reg5 = 0;
++    vgpu_dev->vf_hws_acks = 0;
++    vgpu_dev->vf_hws_trapped = NV_FALSE;
++    vgpu_dev->vf_hws_active = NV_FALSE;
++    vgpu_dev->vf_gsp_rpc_seen = NV_FALSE;
+     vgpu_dev->vgpu_type_id = vgpu_type_id;
+     vgpu_dev->vgpu_id = vgpu_id;
+     vgpu_dev->gpu_pci_id  = gpu_pci_id;
+@@ -1673,6 +1693,285 @@
+     return ((is_vf && is_bar0_64b) ? PCI_BASE_ADDRESS_5 : PCI_BASE_ADDRESS_4);
+ }
+ 
++#define GS_VF_BAR0_HWS_PAGE_OFF         0x2000ULL
++#define GS_VF_BAR0_HWS_PAGE_END         0x3000ULL
++#define GS_VF_BAR0_HWS_REG4_OFF         0x2110ULL /* NV_VIRTUAL_FUNCTION_PRIV_MAILBOX_SCRATCH(4) */
++#define GS_VF_BAR0_HWS_REG5_OFF         0x2114ULL /* NV_VIRTUAL_FUNCTION_PRIV_MAILBOX_SCRATCH(5) */
++#define GS_VF_BAR0_DOORBELL_OFF         0x2200ULL /* NV_VIRTUAL_FUNCTION_PRIV_DOORBELL */
++#define GS_VF_DOORBELL_GSP_SETUP        0U
++#define GS_VF_DOORBELL_GSP_MSG          1U
++#define GS_VF_DOORBELL_VGPU_HWS         4U
++#define GS_VF_HWS_CMD_MASK              0x0fU
++#define GS_VF_HWS_CMD_CH_UPDATE         1U
++#define GS_VF_HWS_CMD_SUBMIT            2U
++#define GS_VF_HWS_STATUS_SHIFT          25U
++#define GS_VF_HWS_STATUS_MASK           (3U << GS_VF_HWS_STATUS_SHIFT)
++#define GS_VF_HWS_STATUS_PENDING        (1U << GS_VF_HWS_STATUS_SHIFT)
++#define GS_VF_HWS_STATUS_DONE           (2U << GS_VF_HWS_STATUS_SHIFT)
++
++static void gs_vf_hws_carve_bar0_page(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev)
++{
++    NvU64 new_off[NV_VGPU_MAX_SPARSE_REGION_COUNT];
++    NvU64 new_sz[NV_VGPU_MAX_SPARSE_REGION_COUNT];
++    NvU32 new_cnt = 0;
++    NvU32 i;
++    NvBool carved = NV_FALSE;
++
++    WRITE_ONCE(vgpu_dev->vf_hws_trapped, NV_FALSE);
++
++    if (!READ_ONCE(vf_hws_bar0_compat) || !pdev || !pdev->is_virtfn)
++        return;
++
++    if (vgpu_dev->sparse_count == 0 ||
++        vgpu_dev->sparse_count > NV_VGPU_MAX_SPARSE_REGION_COUNT)
++        return;
++
++    if (pci_resource_start(pdev, 0) == 0 ||
++        pci_resource_len(pdev, 0) < GS_VF_BAR0_HWS_PAGE_END)
++        return;
++
++    for (i = 0; i < vgpu_dev->sparse_count; i++)
++    {
++        NvU64 start = vgpu_dev->sparse_offsets[i];
++        NvU64 size  = vgpu_dev->sparse_sizes[i];
++        NvU64 end   = start + size;
++
++        if (size == 0 || end < start)
++            continue;
++
++        if (end <= GS_VF_BAR0_HWS_PAGE_OFF || start >= GS_VF_BAR0_HWS_PAGE_END)
++        {
++            if (new_cnt >= NV_VGPU_MAX_SPARSE_REGION_COUNT)
++                return;
++            new_off[new_cnt] = start;
++            new_sz[new_cnt]  = size;
++            new_cnt++;
++        }
++        else
++        {
++            carved = NV_TRUE;
++            if (start < GS_VF_BAR0_HWS_PAGE_OFF)
++            {
++                if (new_cnt >= NV_VGPU_MAX_SPARSE_REGION_COUNT)
++                    return;
++                new_off[new_cnt] = start;
++                new_sz[new_cnt]  = GS_VF_BAR0_HWS_PAGE_OFF - start;
++                new_cnt++;
++            }
++            if (end > GS_VF_BAR0_HWS_PAGE_END)
++            {
++                if (new_cnt >= NV_VGPU_MAX_SPARSE_REGION_COUNT)
++                    return;
++                new_off[new_cnt] = GS_VF_BAR0_HWS_PAGE_END;
++                new_sz[new_cnt]  = end - GS_VF_BAR0_HWS_PAGE_END;
++                new_cnt++;
++            }
++        }
++    }
++
++    if (!carved)
++        return;
++
++    for (i = 0; i < new_cnt; i++)
++    {
++        vgpu_dev->sparse_offsets[i] = new_off[i];
++        vgpu_dev->sparse_sizes[i]   = new_sz[i];
++    }
++    for (; i < NV_VGPU_MAX_SPARSE_REGION_COUNT; i++)
++    {
++        vgpu_dev->sparse_offsets[i] = 0;
++        vgpu_dev->sparse_sizes[i]   = 0;
++    }
++    vgpu_dev->sparse_count = new_cnt;
++    WRITE_ONCE(vgpu_dev->vf_hws_trapped, NV_TRUE);
++}
++
++static void gs_vf_hws_reset(vgpu_dev_t *vgpu_dev)
++{
++    if (!vgpu_dev)
++        return;
++
++    mutex_lock(&vgpu_dev->vf_hws_lock);
++    vgpu_dev->vf_hws_reg4     = 0;
++    vgpu_dev->vf_hws_reg5     = 0;
++    vgpu_dev->vf_hws_acks     = 0;
++    vgpu_dev->vf_hws_active   = NV_FALSE;
++    vgpu_dev->vf_gsp_rpc_seen = NV_FALSE;
++    mutex_unlock(&vgpu_dev->vf_hws_lock);
++}
++
++static void gs_vf_hws_cleanup(vgpu_dev_t *vgpu_dev)
++{
++    if (!vgpu_dev)
++        return;
++
++    mutex_lock(&vgpu_dev->vf_hws_lock);
++    if (vgpu_dev->vf_bar0_2k != NULL)
++    {
++        iounmap(vgpu_dev->vf_bar0_2k);
++        vgpu_dev->vf_bar0_2k = NULL;
++    }
++    vgpu_dev->vf_hws_reg4     = 0;
++    vgpu_dev->vf_hws_reg5     = 0;
++    vgpu_dev->vf_hws_acks     = 0;
++    vgpu_dev->vf_hws_active   = NV_FALSE;
++    vgpu_dev->vf_gsp_rpc_seen = NV_FALSE;
++    WRITE_ONCE(vgpu_dev->vf_hws_trapped, NV_FALSE);
++    mutex_unlock(&vgpu_dev->vf_hws_lock);
++}
++
++static ssize_t gs_vf_hws_bar0_access(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev,
++                                     char *buf, size_t count, NvU64 offset,
++                                     NvBool is_write)
++{
++    size_t io_size;
++    NvU32 reg_off;
++
++    if (count >= 4 && !(offset & 3ULL))
++        io_size = 4;
++    else if (count >= 2 && !(offset & 1ULL))
++        io_size = 2;
++    else
++        io_size = 1;
++
++    reg_off = (NvU32)(offset - GS_VF_BAR0_HWS_PAGE_OFF);
++    if (reg_off + io_size > PAGE_SIZE)
++        return -EINVAL;
++
++    mutex_lock(&vgpu_dev->vf_hws_lock);
++
++    if (!READ_ONCE(vgpu_dev->vf_hws_trapped))
++    {
++        mutex_unlock(&vgpu_dev->vf_hws_lock);
++        return -ENODEV;
++    }
++
++    if (vgpu_dev->vf_bar0_2k == NULL)
++    {
++        resource_size_t bar0_start = pci_resource_start(pdev, 0);
++        resource_size_t bar0_len   = pci_resource_len(pdev, 0);
++
++        if (bar0_start == 0 || bar0_len < GS_VF_BAR0_HWS_PAGE_END)
++        {
++            mutex_unlock(&vgpu_dev->vf_hws_lock);
++            return -EIO;
++        }
++
++        vgpu_dev->vf_bar0_2k = ioremap(bar0_start + GS_VF_BAR0_HWS_PAGE_OFF, PAGE_SIZE);
++        if (vgpu_dev->vf_bar0_2k == NULL)
++        {
++            mutex_unlock(&vgpu_dev->vf_hws_lock);
++            return -EIO;
++        }
++    }
++
++    if (!is_write)
++    {
++        if (io_size == 4 &&
++            vgpu_dev->vf_hws_active &&
++            !vgpu_dev->vf_gsp_rpc_seen &&
++            READ_ONCE(vf_hws_bar0_compat))
++        {
++            if (offset == GS_VF_BAR0_HWS_REG4_OFF)
++            {
++                *(NvU32 *)buf = vgpu_dev->vf_hws_reg4;
++                mutex_unlock(&vgpu_dev->vf_hws_lock);
++                return (ssize_t)io_size;
++            }
++            if (offset == GS_VF_BAR0_HWS_REG5_OFF)
++            {
++                *(NvU32 *)buf = vgpu_dev->vf_hws_reg5;
++                mutex_unlock(&vgpu_dev->vf_hws_lock);
++                return (ssize_t)io_size;
++            }
++        }
++
++        if (io_size == 4)
++            *(NvU32 *)buf = readl(vgpu_dev->vf_bar0_2k + reg_off);
++        else if (io_size == 2)
++            *(NvU16 *)buf = readw(vgpu_dev->vf_bar0_2k + reg_off);
++        else
++            *(NvU8 *)buf = readb(vgpu_dev->vf_bar0_2k + reg_off);
++    }
++    else if (io_size == 4)
++    {
++        NvU32 val = *(const NvU32 *)buf;
++
++        if (offset == GS_VF_BAR0_DOORBELL_OFF &&
++            (val == GS_VF_DOORBELL_GSP_SETUP || val == GS_VF_DOORBELL_GSP_MSG))
++        {
++            vgpu_dev->vf_gsp_rpc_seen = NV_TRUE;
++            vgpu_dev->vf_hws_active   = NV_FALSE;
++            writel(val, vgpu_dev->vf_bar0_2k + reg_off);
++        }
++        else if (offset == GS_VF_BAR0_HWS_REG5_OFF &&
++                 !vgpu_dev->vf_gsp_rpc_seen &&
++                 READ_ONCE(vf_hws_bar0_compat))
++        {
++            vgpu_dev->vf_hws_reg5 = val;
++            if (!vgpu_dev->vf_hws_active)
++                writel(val, vgpu_dev->vf_bar0_2k + reg_off);
++        }
++        else if (offset == GS_VF_BAR0_HWS_REG4_OFF &&
++                 !vgpu_dev->vf_gsp_rpc_seen &&
++                 READ_ONCE(vf_hws_bar0_compat))
++        {
++            NvU32 cmd = val & GS_VF_HWS_CMD_MASK;
++
++            vgpu_dev->vf_hws_reg4 = val;
++            if ((val & GS_VF_HWS_STATUS_MASK) == GS_VF_HWS_STATUS_PENDING &&
++                (cmd == GS_VF_HWS_CMD_CH_UPDATE || cmd == GS_VF_HWS_CMD_SUBMIT))
++            {
++                vgpu_dev->vf_hws_active = NV_TRUE;
++            }
++            else
++            {
++                vgpu_dev->vf_hws_active = NV_FALSE;
++                writel(val, vgpu_dev->vf_bar0_2k + reg_off);
++            }
++        }
++        else if (offset == GS_VF_BAR0_DOORBELL_OFF &&
++                 val == GS_VF_DOORBELL_VGPU_HWS &&
++                 vgpu_dev->vf_hws_active &&
++                 !vgpu_dev->vf_gsp_rpc_seen &&
++                 READ_ONCE(vf_hws_bar0_compat))
++        {
++            NvU32 hdr = vgpu_dev->vf_hws_reg4;
++            NvU32 cmd = hdr & GS_VF_HWS_CMD_MASK;
++
++            if ((hdr & GS_VF_HWS_STATUS_MASK) == GS_VF_HWS_STATUS_PENDING &&
++                (cmd == GS_VF_HWS_CMD_CH_UPDATE || cmd == GS_VF_HWS_CMD_SUBMIT))
++            {
++                vgpu_dev->vf_hws_reg5 = 0U; /* NV_OK */
++                vgpu_dev->vf_hws_reg4 = (hdr & ~GS_VF_HWS_STATUS_MASK) |
++                                        GS_VF_HWS_STATUS_DONE;
++                vgpu_dev->vf_hws_acks++;
++                if (vgpu_dev->vf_hws_acks == 1ULL)
++                {
++                    dev_info(&pdev->dev,
++                             "VF BAR0 HWS compat responder active (first cmd=%u eng=0x%x)\n",
++                             cmd, (hdr >> 4) & 0xffffU);
++                }
++            }
++        }
++        else
++        {
++            writel(val, vgpu_dev->vf_bar0_2k + reg_off);
++        }
++    }
++    else if (io_size == 2)
++    {
++        writew(*(const NvU16 *)buf, vgpu_dev->vf_bar0_2k + reg_off);
++    }
++    else
++    {
++        writeb(*(const NvU8 *)buf, vgpu_dev->vf_bar0_2k + reg_off);
++    }
++
++    mutex_unlock(&vgpu_dev->vf_hws_lock);
++    return (ssize_t)io_size;
++}
++
+ static int nv_get_vgpu_bar_info(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev)
+ {
+     NV_STATUS status = NV_ERR_GENERIC;
+@@ -1701,7 +2000,9 @@
+         return ret;
+     }
+ 
++    gs_vf_hws_carve_bar0_page(vgpu_dev, pdev);
++
+     return 0;
+ }
+ 
+ static NV_STATUS nv_update_sysfs_info(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, VGPU_SYSFS_OP update_mode, NvU32 *sysfs_val)
+@@ -2238,6 +2539,17 @@
+     index = DRF_VAL64(_VGPU_VFIO, _PGOFF, _PCI_INDEX, pos);
+     offset = DRF_VAL64(_VGPU_VFIO, _PGOFF, _PCI_OFFSET, pos);
+ 
+     down(&vgpu_dev->ops_lock);
+ 
++    if (pdev->is_virtfn &&
++        index == VFIO_PCI_BAR0_REGION_INDEX &&
++        offset >= GS_VF_BAR0_HWS_PAGE_OFF &&
++        offset < GS_VF_BAR0_HWS_PAGE_END &&
++        READ_ONCE(vgpu_dev->vf_hws_trapped))
++    {
++        ssize_t hws_ret = gs_vf_hws_bar0_access(vgpu_dev, pdev, buf, count, offset, is_write);
++        up(&vgpu_dev->ops_lock);
++        return hws_ret;
++    }
++
+     switch (index)
+@@ -2997,6 +3309,7 @@
+     free_msix_vectors_structures(vgpu_dev);
+     memset(&vgpu_dev->intr_info, 0, sizeof(intr_info_t));
+     atomic_set(&vgpu_dev->intr_info.ignore_interrupts, 0);
++    gs_vf_hws_cleanup(vgpu_dev);
+ 
+     if (vgpu_dev->migration_info.staging_buffer)
+     {
+@@ -3233,6 +3546,7 @@
+     
+     status = vgpu_dev->return_status;
+ reset_exit:
++    gs_vf_hws_reset(vgpu_dev);
+     nv_cleanup_guest_resources(vgpu_dev);
+ 
+ #if defined(NVCPU_AARCH64)
