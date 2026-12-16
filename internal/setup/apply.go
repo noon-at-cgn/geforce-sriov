@@ -743,6 +743,18 @@ func runDryPlan(ctx context.Context, h sys.Host, snap HostSnapshot, plan *SetupP
 		fmt.Fprintln(stdout, "[dry-run] Driver preparation skipped (--skip-driver); would sync /etc/modprobe.d.")
 	}
 
+	if regContent, regWarns := driver.PreviewRegistryModprobe(h, plan.Config, toDriverCards(snap, plan.Config)...); regContent != "" || len(regWarns) > 0 {
+		for _, ln := range strings.Split(strings.TrimSpace(regContent), "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln != "" {
+				fmt.Fprintf(stdout, "[dry-run] Would write %s: %s\n", driver.ModprobeRegistryPath, ln)
+			}
+		}
+		for _, w := range regWarns {
+			fmt.Fprintf(stdout, "[dry-run] Warning: %s\n", w)
+		}
+	}
+
 	if len(plan.Config.BDFs) >= 2 && plan.Config.P2PMode() == config.P2PCross {
 		fmt.Fprintln(stdout, "[dry-run] Would patch host libcuda.so.* for cross-generation P2P (with verified backup).")
 	} else if driver.HasActiveLibCUDACrossP2PBackup(h, "") {

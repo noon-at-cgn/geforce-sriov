@@ -72,6 +72,11 @@ func TestR2A_P0_2_HagsGB20xGfxpWfiValidationOrderAndAllowlist(t *testing.T) {
 		"gs_gb20x_gfxp_wfi: padded 0x20800a32",
 		"gs_gb20x_gfxp_wfi: real_gfxp",
 		"gs_gb20x_gfxp_wfi: wfi_fallback",
+		"GS_GFXP_CTX_BUF_INVALID_SIZE",
+		"s_sz_aligned >= 0xFFFFFFFFULL",
+		"off64 >= (0xFFFFFFFFULL - s_sz_aligned)",
+		"if (rmapi_op.control.status == NV_OK)",
+		"- retrying with WFI fallback",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("hags-gb20x-gfxp-wfi.patch missing Real-GFXP element %q", want)

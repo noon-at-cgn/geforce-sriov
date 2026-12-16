@@ -1285,6 +1285,18 @@ func loadVGPUConfigTypesForCard(h sys.Host, card CardVFs) map[int]VGPUOffer {
 	return out
 }
 
+// LookupVGPUMaxInstancesFromXML returns the maxVgpus / max_instance count for
+// typeID on pf from vgpuConfig.xml (/etc/geforce-sriov/vgpuConfig.xml,
+// /var/lib/geforce-sriov/vgpuConfig.xml, or /usr/share/nvidia/vgpu/vgpuConfig.xml),
+// or 0 if unavailable.
+func LookupVGPUMaxInstancesFromXML(h sys.Host, pf devices.BDF, dev devices.Device, typeID int) int {
+	xmlInfo := loadVGPUConfigTypesForCard(h, CardVFs{PF: pf, Device: dev})
+	if offer, ok := xmlInfo[typeID]; ok && offer.MaxPerCard > 0 {
+		return offer.MaxPerCard
+	}
+	return 0
+}
+
 // readCardPresentedSubsystem looks up GEFORCE_SRIOV_SUBSYSTEM_<pf> in
 // /var/lib/geforce-sriov/vgpud-type-table.env so mixed-VRAM cards of the same
 // generation select their own scaled <pgpu> section. Returns 0 if unavailable.

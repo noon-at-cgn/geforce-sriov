@@ -571,8 +571,10 @@ func buildFullSyntheticObject(major int) []byte {
 	if major >= 620 {
 		b.emitConfigAccept()
 		addSyntheticConsumerPF(b, layoutR62070, true)
+		addSyntheticV065CPURM(b, layoutR62070)
 	} else {
 		addSyntheticConsumerPF(b, layoutR580, true)
+		addSyntheticV065CPURM(b, layoutR580)
 	}
 	return b.build()
 }
@@ -931,9 +933,9 @@ func TestPatchObject580And620AndValidateBeforeMutate(t *testing.T) {
 	if !bytes.Equal(stock580, stock580Copy) {
 		t.Fatalf("PatchObject mutated caller input slice")
 	}
-	// 580 full plan: 7 core rows (8 sites incl ada-slot-heap) + 14 Consumer-PF baseline rows (19 sites incl swrl-overrun-guard-jae, host-scrub-on-free-gm107, host-scrub-on-free-blacklist-off & vgx-timeout-restore-long) + 3 Consumer-PF display rows (3 sites) = 30 sites
-	if len(res580.Sites) != 30 {
-		t.Fatalf("expected 30 sites for full 580 plan, got %d", len(res580.Sites))
+	// 580 full plan: 7 core rows (8 sites incl ada-slot-heap) + 14 Consumer-PF baseline rows (19 sites) + 3 Consumer-PF display rows (3 sites) + 11 v0.6.5 rows (21 sites) = 51 sites
+	if len(res580.Sites) != 51 {
+		t.Fatalf("expected 51 sites for full 580 plan, got %d", len(res580.Sites))
 	}
 	if len(res580.PatchsetHash) != 64 {
 		t.Fatalf("expected 64-char sha256 PatchsetHash, got %q", res580.PatchsetHash)
@@ -963,9 +965,9 @@ func TestPatchObject580And620AndValidateBeforeMutate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PatchObject 620: %v", err)
 	}
-	// 620 full plan: 8 core rows (9 sites incl ada-slot-heap) + 14 Consumer-PF baseline rows (18 sites incl host-scrub-on-free-gm107, host-scrub-on-free-blacklist-off & vgx-timeout-restore-long) + 3 Consumer-PF display rows (3 sites) = 30 sites
-	if len(res620.Sites) != 30 {
-		t.Fatalf("expected 30 sites for full 620 plan, got %d", len(res620.Sites))
+	// 620 full plan: 8 core rows (9 sites incl ada-slot-heap) + 14 Consumer-PF baseline rows (18 sites) + 3 Consumer-PF display rows (3 sites) + 12 v0.6.5 rows (25 sites) = 55 sites
+	if len(res620.Sites) != 55 {
+		t.Fatalf("expected 55 sites for full 620 plan, got %d", len(res620.Sites))
 	}
 	if res620.PatchsetHash == res580.PatchsetHash {
 		t.Fatalf("expected distinct PatchsetHash between 580 and 620 plans")
@@ -1137,6 +1139,7 @@ func TestCompareTextShiftedAndFailures(t *testing.T) {
 	bObj.emitConfigAccept()
 	bObj.emitDisplayIdx39()
 	addSyntheticConsumerPF(bObj, layoutR62070, true)
+	addSyntheticV065CPURM(bObj, layoutR62070)
 	objStock := bObj.build()
 
 	plan := PatchPlan{Major: 620, KeepBootDisplay: true}

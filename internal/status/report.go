@@ -638,7 +638,7 @@ var reportModuleParamSpecs = []moduleParamSpec{
 	},
 	{
 		module: "nvidia_vgpu_vfio",
-		params: []string{"default_vgpu_params"},
+		params: []string{"default_vgpu_params", "vf_hws_bar0_compat"},
 	},
 	{
 		module: "nvidia_drm",

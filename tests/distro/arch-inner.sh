@@ -29,7 +29,7 @@ rebuilds() { calls | grep -c '^geforce-sriov rebuild' || :; }
 S=/opt/gs
 state=/var/lib/geforce-sriov
 ver=$(sed -n 's/^VERSION := //p' /src/Makefile 2>/dev/null)
-[ -n "$ver" ] || ver=0.6.4
+[ -n "$ver" ] || ver=0.6.5
 mkdir -p "$S/bin" "$state" /etc/pacman.d/hooks /usr/local/bin /tmp/build
 : >/var/log/gs-calls
 awk '

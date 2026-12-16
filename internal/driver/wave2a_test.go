@@ -171,11 +171,11 @@ func TestWave2A_ExtractNVKMSTarballRejectsTarXZTraversal(t *testing.T) {
 	}
 }
 
-// P1-13 & P1-14: PatchSpecVersion bumped to v0.6.4-r1, empty PatchSpecHash
+// P1-13 & P1-14: PatchSpecVersion bumped to v0.6.5-r1, empty PatchSpecHash
 // invalidates cache, deriveHostRunVersion extracts version, and superseded DKMS versions are pruned.
 func TestWave2A_P1_13_And_P1_14_PatchSpecVersionAndDKMSPruning(t *testing.T) {
-	if PatchSpecVersion != "v0.6.4-r4" {
-		t.Fatalf("PatchSpecVersion = %q, want v0.6.4-r4", PatchSpecVersion)
+	if PatchSpecVersion != "v0.6.5-r1" {
+		t.Fatalf("PatchSpecVersion = %q, want v0.6.5-r1", PatchSpecVersion)
 	}
 
 	fh := sys.NewFakeHost()

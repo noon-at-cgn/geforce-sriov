@@ -184,24 +184,23 @@ What `install.cmd` handles:
 
 ## Hardware-accelerated GPU scheduling
 
-On a **Blackwell vGPU running NVIDIA vGPU 21.x (Windows driver 62x.xx)**, `geforce-sriov 0.6.4+` applies a host-side open-C fix (`nvidia.gs_gb20x_gfxp_wfi=1` by default in `nvidia.ko`) that provides real hardware pixel-level `GFXP` preemption on `GB202..GB207` via `PE_FIRO` tail-slicing across both standard time-sliced and MIG-backed profiles without modifying guest binaries or adding preemption registry keys. This prevents both null `PE_FIRO` `Xid 31` faults and `WFI`-mode `Xid 109` (`CTX SWITCH TIMEOUT`) timeouts on heavy UE5/DX12 workloads (falling back to `WFI` automatically only if a VM started unpadded; `gs_gb20x_gfxp_wfi=2` forces legacy `WFI` mode for A/B testing). For all Blackwell 21.x Windows guests (standard and MIG), `install.cmd` sets:
+On a **Blackwell vGPU running NVIDIA vGPU 21.x (Windows driver 62x.xx)**, `geforce-sriov 0.6.4+` applies a host-side open-C fix (`nvidia.gs_gb20x_gfxp_wfi=1` by default in `nvidia.ko`) that provides real hardware pixel-level `GFXP` preemption on `GB202..GB207` via `PE_FIRO` tail-slicing across both standard time-sliced and MIG-backed profiles without modifying guest binaries or adding preemption registry keys. This prevents both null `PE_FIRO` `Xid 31` faults and `WFI`-mode `Xid 109` (`CTX SWITCH TIMEOUT`) timeouts on heavy UE5/DX12 workloads (falling back to `WFI` automatically if a VM started unpadded or `0x20801211` returns non-`NV_OK`; `gs_gb20x_gfxp_wfi=2` forces legacy `WFI` mode for A/B testing). For all Blackwell 21.x Windows guests (standard and MIG), `install.cmd` sets:
 
 | Registry value | Key | Data |
 |---|---|---|
 | `HwSchMode` | `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` | `2` (enabled, supports DLSS Frame Generation / Multi Frame Generation) |
-| `RmDisableVgpuHwsBypass` | `HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters` | `1` |
 
 - **Windows 11 24H2+ requirement for Blackwell HAGS and DLSS 4 Frame Generation:** NVIDIA's signed Windows guest kernel driver (`nvlddmkm.sys` `621.40`+) gates vGPU HAGS and DLSS Frame Generation strictly on Blackwell architecture (`GB20x`) and Windows 11 24H2 or newer (OS build `26100`+). Windows 10, Windows 11 23H2 and earlier builds, and Ada (`AD10x`) or Ampere (`GA10x`) Windows vGPU guests do not expose HAGS in the guest driver.
-- **Zero-regkey host VF BAR0 HWS compatibility responder (R620+ CPU-RM):** On R620+ CPU-RM hosts, `nvidia-vgpu-vfio.ko` includes a host-side VF BAR0 HWS compatibility responder (`vf_hws_bar0_compat=1`, default) that completes the guest VF BAR0 HWS doorbell handshake (`0x2110`/`0x2114`/`0x2200=4`) directly so stock unmodified Windows 11 24H2+ `621.x` Blackwell guests run HAGS, CUDA, and DLSS 4 Frame Generation cleanly without requiring `RmDisableVgpuHwsBypass=1` or other guest registry overrides (`install.cmd` still writes both values as reversible compatibility defaults).
-- `install.cmd` backs up prior values to `%ProgramData%\geforce-sriov\hags.xml`, writes both DWORDs, and reads them back. **Restart Windows** for both values to take effect.
-- Upgrading a standard or MIG Blackwell guest from `0.6.0` (`HwSchMode=1`) to `0.6.1+` (`HwSchMode=2`) updates `HwSchMode` cleanly while preserving the original pre-install backup for uninstall.
+- **Zero-regkey host VF BAR0 HWS compatibility responder (R620+ CPU-RM):** On R620+ CPU-RM hosts, `nvidia-vgpu-vfio.ko` includes a host-side VF BAR0 HWS compatibility responder (`vf_hws_bar0_compat=1`, default) that completes the guest VF BAR0 HWS doorbell handshake (`0x2110`/`0x2114`/`0x2200=4`) directly so stock unmodified Windows 11 24H2+ `621.x` Blackwell guests run HAGS, CUDA, and DLSS 4 Frame Generation cleanly without `RmDisableVgpuHwsBypass=1` or other guest registry overrides. Starting in `0.6.5`, `install.cmd` writes only `HwSchMode=2` and automatically restores any legacy tool-managed `RmDisableVgpuHwsBypass=1` value from `0.6.0`-`0.6.4` installs on upgrade or uninstall (leaving user-edited values untouched).
+- `install.cmd` backs up the prior value to `%ProgramData%\geforce-sriov\hags.xml`, writes `HwSchMode=2`, and reads it back. **Restart Windows** for the value to take effect.
+- Upgrading a standard or MIG Blackwell guest from `0.6.0` (`HwSchMode=1`) to `0.6.5+` (`HwSchMode=2`) updates `HwSchMode` cleanly while preserving the original pre-install backup for uninstall and cleaning up any legacy tool-managed `RmDisableVgpuHwsBypass=1` entry.
 - `HwSchMode` is guest-wide (applies to every display adapter in the VM). Ada, Ampere, and 19.x guests are not modified.
 - **Check from host (Proxmox VE or libvirt):** if the VM runs the QEMU guest agent, run:
   ```sh
   sudo geforce-sriov status --windows-vm <ID|NAME>
   sudo geforce-sriov report --windows-vm <ID|NAME>
   ```
-  `status --windows-vm` works on both Proxmox VE (via `qm guest exec`) and libvirt (via `virsh qemu-agent-command`). It accepts `HwSchMode=2` across both standard and MIG Blackwell guests when host `gs_gb20x_gfxp_wfi` (`1` or `2`) is active (as well as `HwSchMode=1`), and warns if `RmDisableVgpuHwsBypass=1` is missing or if `HwSchMode=2` is used without the host preemption fix active.
+  `status --windows-vm` works on both Proxmox VE (via `qm guest exec`) and libvirt (via `virsh qemu-agent-command`). It accepts `HwSchMode=2` across both standard and MIG Blackwell guests when host `gs_gb20x_gfxp_wfi` (`1` or `2`) is active (as well as `HwSchMode=1`), warns if `HwSchMode=2` is used without the host preemption fix active, and warns about a missing `RmDisableVgpuHwsBypass=1` only when host `vf_hws_bar0_compat` is inactive or absent.
 - **Revert:** run `uninstall.cmd /keepdriver` and accept the scheduling restore step (values you manually changed later are left untouched).
 
 ## Guest tools ISO

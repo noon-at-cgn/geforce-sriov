@@ -522,6 +522,23 @@ const fakeHostNVC = "" +
 	"    return IRQ_HANDLED;\n" +
 	"}\n" +
 	"\n" +
+	"static void\n" +
+	"nvidia_isr_bh_unlocked(\n" +
+	"    void * args\n" +
+	")\n" +
+	"{\n" +
+	"    status = os_acquire_mutex(nvl->isr_bh_unlocked_mutex);\n" +
+	"    if (status != NV_OK)\n" +
+	"    {\n" +
+	"        nv_printf(NV_DBG_ERRORS, \"NVRM: %s: Unable to take bottom_half mutex!\\n\",\n" +
+	"                  __FUNCTION__);\n" +
+	"        WARN_ON(1);\n" +
+	"    }\n" +
+	"\n" +
+	"    sp = nvl->sp[NV_DEV_STACK_ISR_BH_UNLOCKED];\n" +
+	"    os_release_mutex(nvl->isr_bh_unlocked_mutex);\n" +
+	"}\n" +
+	"\n" +
 	"static void nvidia_rc_timer_callback(void)\n" +
 	"{\n" +
 	"\n" +
@@ -4301,5 +4318,27 @@ func TestAuditFix2_SELinuxSemanageErrorNotMaskedAndEscaped(t *testing.T) {
 	}
 	if !sawChcon {
 		t.Fatalf("expected fallback to chcon when semanage fails; calls=%v", calls)
+	}
+}
+
+func TestSetupDryRunPreviewsPerDeviceRegistryAndWarnings(t *testing.T) {
+	h := sys.NewFakeHost()
+	h.UID = 0
+	addFakeGPU(h, "0000:04:00.0", 0x2d04, false, 4)
+	h.AddFile("/etc/modprobe.d/99-custom.conf", "options nvidia NVreg_RegistryDwordsPerDevice=\"pci=0000:04:00.0;SomeKey=1\"\n")
+
+	var out, errOut bytes.Buffer
+	rc := Run(context.Background(), h, &fakePatcher{}, []string{
+		"--yes", "--dry-run", "--skip-driver", "--host-display", "off", "--guest-tools", "off",
+	}, strings.NewReader(""), &out, &errOut)
+	if rc != ExitOK {
+		t.Fatalf("dry-run rc=%d out=%s err=%s", rc, out.String(), errOut.String())
+	}
+	txt := out.String()
+	if !strings.Contains(txt, "NVreg_RegistryDwordsPerDevice=\"pci=0000:04:00.0;RmRcWatchdog=0;RMDisableScrubOnFree=1\"") {
+		t.Fatalf("setup --dry-run must preview NVreg_RegistryDwordsPerDevice, got:\n%s", txt)
+	}
+	if !strings.Contains(txt, "[dry-run] Warning:") || !strings.Contains(txt, "99-custom.conf") {
+		t.Fatalf("setup --dry-run must surface per-device modprobe warnings, got:\n%s", txt)
 	}
 }

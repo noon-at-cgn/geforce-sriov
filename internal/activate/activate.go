@@ -371,14 +371,14 @@ func Run(ctx context.Context, host sys.Host, cfg config.Config, opts Options) (r
 }
 
 // syncPreLoadModprobe updates /etc/modprobe.d/geforce-sriov-registry.conf right
-// before modprobe nvidia runs when multi-GPU P2P is active and post-resize PF BAR1
-// plus live BAR0 VRAM now require RMIncreaseRsvdMemorySizeMB.
+// before modprobe nvidia runs so stale registry options (such as per-device
+// headless PF CHID suppression on upgrade or post-resize PF BAR1 P2P settings)
+// self-heal before the driver probes.
 func syncPreLoadModprobe(host sys.Host, cfg config.Config, cards []CardInfo, opts Options) {
-	if opts.DryRun || !cfg.P2PEnabled() || len(cfg.BDFs) < 2 || moduleLoaded(host, "nvidia") {
+	if opts.DryRun || len(cfg.BDFs) == 0 || moduleLoaded(host, "nvidia") {
 		return
 	}
-	regPath := rootRel(host, driver.ModprobeRegistryPath)
-	if _, err := host.Stat(regPath); err != nil {
+	if fi, err := host.Stat(rootRel(host, driver.ModprobeDir)); err != nil || !fi.IsDir() {
 		return
 	}
 	drvCards := make([]driver.CardInfo, 0, len(cards))
@@ -398,8 +398,13 @@ func syncPreLoadModprobe(host sys.Host, cfg config.Config, cards []CardInfo, opt
 		opts.warnf("pre-load registry modprobe sync failed: %v", err)
 		return
 	}
-	if res != nil && len(res.Changed) > 0 {
-		opts.logf("updated %s with post-resize static BAR1 P2P settings before loading nvidia", strings.Join(res.Changed, ", "))
+	if res != nil {
+		for _, w := range res.Warnings {
+			opts.warnf("pre-load registry modprobe sync: %s", w)
+		}
+		if len(res.Changed) > 0 {
+			opts.logf("updated %s before loading nvidia", strings.Join(res.Changed, ", "))
+		}
 	}
 }
 

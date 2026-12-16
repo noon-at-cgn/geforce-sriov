@@ -1825,6 +1825,10 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 	}
 	osFreeMemGuardApplied = true
 
+	if err := applyNamedPatch("isr-bh-mutex-guard.patch", nil); err != nil {
+		return nil, fmt.Errorf("apply isr-bh-mutex-guard.patch: %w", err)
+	}
+
 	if err := ApplyVirtfnPMShutdownGuard(h, scratchDir); err != nil {
 		return nil, fmt.Errorf("apply virtfn PM/shutdown guard: %w", err)
 	}
@@ -2213,7 +2217,7 @@ func wantedKernelModules(cfg config.Config) []string {
 // PatchSpecVersion is bumped whenever the tool adds or modifies ELF binary
 // patch rows or replacement bytes so existing driver-build caches automatically rebuild
 // on upgrade.
-const PatchSpecVersion = "v0.6.4-r4"
+const PatchSpecVersion = "v0.6.5-r1"
 
 // PlannedPatchSpecRows returns the exact ordered list of ELF binary patch row
 // names covered by ComputePatchSpecHash for plan (mirroring elfpatch.PlanRows
@@ -2252,7 +2256,25 @@ func PlannedPatchSpecRows(plan PatchPlan) []string {
 		"vgx-timeout-restore",
 		"pf-nonsriov-raw-cbc",
 		"pf-profiling-admin-policy",
+		"kchannel-cleanup-lock",
+		"kchannel-changrp-remove-lock",
+		"vbar2-cachedmaplist-guard",
+		"vbar2-cpu-invis-eheap-leak",
+		"kgmmu-shadow-fault-lock-leak",
+		"vrrmgr-spinlock-leak-1",
+		"vrrmgr-spinlock-leak-2",
+		"swrl-submit-offset-units",
+		"swrl-chan-remove-null-guard",
+		"memscrub-wait-yield",
 	)
+	if plan.Major >= 620 {
+		rows = append(rows,
+			"vidmem-copy-lock-leak",
+			"kbus-rusd-bar1-lock-leak",
+		)
+	} else {
+		rows = append(rows, "eventbuf-enable-lock-leak")
+	}
 	if plan.KeepBootDisplay {
 		rows = append(rows,
 			"display-idx39",
@@ -2319,6 +2341,56 @@ func ComputePatchSpecHash(plan PatchPlan) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "spec=%s\nmajor=%d\nrows=%s\n", PatchSpecVersion, plan.Major, strings.Join(rows, ","))
 	return sha256Hex([]byte(b.String()))
+}
+
+// CheckBuildRecordPatchStaleness reports whether rec's recorded PatchSpecHash
+// or SourcePatchesSHA256 was produced by an older patch set than the running
+// binary. Gated on rec.PatchSpecHash != "" and a parseable DriverVersion major
+// so minimal or legacy build records without PatchSpecHash do not false-positive.
+func CheckBuildRecordPatchStaleness(rec config.BuildRecord) (bool, string) {
+	major := devices.VersionMajor(rec.DriverVersion)
+	if rec.PatchSpecHash == "" || major <= 0 {
+		return false, ""
+	}
+	recP2P := rec.P2P
+	if recP2P == "" {
+		recP2P = config.P2POff
+	}
+	recPlan := PatchPlan{
+		Major:               major,
+		NeedVFCount:         rec.VFCount,
+		VFCountCfg:          rec.VFCountCfg,
+		KeepBootDisplay:     rec.DisplayIdx39,
+		LiveMigration:       rec.LiveMigration,
+		DCUnlocks:           rec.DCUnlocks,
+		BlackwellMIG:        rec.BlackwellMIG,
+		HetShortfall:        rec.HetShortfall,
+		SkipBinaryScheduler: rec.OpenCScheduler,
+		P2P:                 recP2P,
+	}
+	if rec.PatchSpecHash != ComputePatchSpecHash(recPlan) {
+		return true, fmt.Sprintf("installed nvidia.ko uses an older binary patch spec (current %s for v%s); rebuild to apply current fixes", PatchSpecVersion, devices.Version)
+	}
+	if rec.SourcePatchesSHA256 != "" {
+		wantHags := major >= 595
+		wantClientAccept := rec.ClientAccept && rec.LinuxPkgVersion != "" && rec.LinuxPkgVersion != rec.DriverVersion
+		candNoUVM := computeSourcePatchesHashFor(
+			rec.DisplayIdx39, wantClientAccept, rec.OpenCScheduler, wantHags,
+			true, true, false, false, rec.LinuxPkgVersion, nil,
+		)
+		matched := rec.SourcePatchesSHA256 == candNoUVM
+		if !matched && recP2P != config.P2POff && major >= 580 {
+			candWithUVM := computeSourcePatchesHashFor(
+				rec.DisplayIdx39, wantClientAccept, rec.OpenCScheduler, wantHags,
+				true, true, true, major < 600, rec.LinuxPkgVersion, nil,
+			)
+			matched = rec.SourcePatchesSHA256 == candWithUVM
+		}
+		if !matched {
+			return true, fmt.Sprintf("installed nvidia.ko uses older kernel source patches (current v%s); rebuild to apply current fixes", devices.Version)
+		}
+	}
+	return false, ""
 }
 
 type buildMatchParams struct {

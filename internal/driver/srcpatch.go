@@ -106,6 +106,9 @@ func computeSourcePatchesHashFor(wantGPUAllow, wantClientAccept, wantOpenCSched,
 		if raw, err := reader("os-free-mem-vmalloc-guard.patch"); err == nil {
 			parts = append(parts, "os-free-mem-vmalloc-guard.patch="+sha256Hex(raw))
 		}
+		if raw, err := reader("isr-bh-mutex-guard.patch"); err == nil {
+			parts = append(parts, "isr-bh-mutex-guard.patch="+sha256Hex(raw))
+		}
 		if raw, err := reader("sriov-suspend-guard.patch"); err == nil {
 			parts = append(parts, "sriov-suspend-guard.patch="+sha256Hex(raw))
 		}

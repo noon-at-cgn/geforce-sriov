@@ -14,8 +14,8 @@
 #  2. Every driver file is checked against driver-rows.tsv before anything changes: when one does not match, nothing changes.
 #  3. The driver setting (registry; every NVIDIA display class key, present or not, and the nvlddmkm service key). Before it,
 #     on a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver (standard and MIG-backed profiles alike): hardware-accelerated
-#     GPU scheduling on (HwSchMode=2) and the CPU-serviced scheduling flag (RmDisableVgpuHwsBypass=1); the values found are
-#     saved once, then both are read back.
+#     GPU scheduling on (HwSchMode=2); the value found is saved once, then read back. Any legacy tool-managed
+#     RmDisableVgpuHwsBypass=1 from 0.6.0-0.6.4 is restored on upgrade or uninstall.
 #     On an Ampere-only guest (unless -ForcePatch is set), NVIDIA's stock driver needs no guest patches, so steps 3 and 4 are
 #     skipped while Fast Startup disable and the Windows Update driver-install block still run.
 #  4. The driver files, one question for the set (skipped on Ampere-only unless -ForcePatch).
@@ -363,7 +363,7 @@ function Select-ExistingAction($cur, $src, $plan) {   # r, p or s for an install
 		}
 	}
 }
-function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and one record, however many adapters qualify
+function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one value and one record, however many adapters qualify
 	$devs = @(Get-NvDisplayDevices -IncludeUnbound:$script:setupRebootPending)
 	$expectedVer = if ($script:setupRebootPending -and $script:installedVersion) { $script:installedVersion } else { '' }
 	$hagsCache = @{}
@@ -372,33 +372,44 @@ function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and
 		$bwDevs = @($devs | Where-Object { Test-BlackwellDevice $_ })
 		if ($bwDevs.Count -gt 0) {
 			$reason = Get-HagsSkipReason $bwDevs -ExpectedVersion $expectedVer -Cache $hagsCache
-			Write-Host "WARNING: Skipping Blackwell HAGS settings (HwSchMode=2, RmDisableVgpuHwsBypass=1): $reason."
-			$script:skipped += "Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1): $reason"
+			Write-Host "WARNING: Skipping Blackwell HAGS setting (HwSchMode=2): $reason."
+			$script:skipped += "Blackwell GPU scheduling setting (HwSchMode=2): $reason"
 		}
 		return
 	}
 	$record = Get-HagsRecord
 	$recorded = Test-Path -LiteralPath $record
-	$action = Get-HagsAction $needed $Undo $recorded $(if ($needed) { Get-HagsCurrent }) $HAGS_VALUES
-	$on = 'Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)'
+	$legacyRecorded = $recorded -and (Test-HagsLegacyRecorded $record)
+	$initialCurrent = if ($needed) { Get-HagsCurrent } else { $null }
+	$action = Get-HagsAction $needed $Undo $recorded $initialCurrent $HAGS_VALUES $record
+	$on = 'Blackwell GPU scheduling setting (HwSchMode=2)'
 	if (-not $action) {
 		if ($needed) {
 			$script:kept += $on
 			Add-AppliedSetting 'HwSchMode=2'
-			Add-AppliedSetting 'RmDisableVgpuHwsBypass=1'
 		}
 		return
 	}
 	Write-Host ''
 	Write-Host 'Step: GPU scheduling for the Blackwell vGPU'
 	if ($action -eq 'apply') {
-		Write-Host 'Changes: sets HwSchMode=2 (hardware-accelerated GPU scheduling on) in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and RmDisableVgpuHwsBypass=1 in HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters, after saving the values found.'
-		Write-Host 'Solves: on a Blackwell vGPU with the 21.x driver (standard or MIG) and a host with the GB20x GFXP-to-WFI guard, keeping hardware-accelerated GPU scheduling on enables DLSS Frame Generation and stable Windows 11 desktop rendering while RmDisableVgpuHwsBypass=1 routes compute scheduling through the host''s CPU vGPU plugin.'
-		Write-Host 'HwSchMode applies to the whole guest, every adapter included. Restart Windows to apply it. Uninstall puts the previous values back.'
-		$lost = 'Scheduling is left as it is. 3D workloads, DLSS Frame Generation, or CUDA may fail on this Blackwell vGPU.'
+		if ($legacyRecorded -and (Test-HagsSet $initialCurrent $HAGS_VALUES)) {
+			Write-Host 'Changes: keeps HwSchMode=2 (hardware-accelerated GPU scheduling on) in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and restores the legacy RmDisableVgpuHwsBypass setting from an earlier install (unless changed since).'
+		} elseif ($legacyRecorded) {
+			Write-Host 'Changes: sets HwSchMode=2 (hardware-accelerated GPU scheduling on) in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers, and restores the legacy RmDisableVgpuHwsBypass setting from an earlier install (unless changed since).'
+		} else {
+			Write-Host 'Changes: sets HwSchMode=2 (hardware-accelerated GPU scheduling on) in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers, after saving the value found.'
+		}
+		Write-Host 'Solves: on a Blackwell vGPU with the 21.x driver (standard or MIG) and a 0.6.4+ host, keeping hardware-accelerated GPU scheduling on enables DLSS Frame Generation and stable Windows 11 desktop rendering; the host VF BAR0 HWS responder handles compute scheduling without guest registry overrides.'
+		Write-Host 'HwSchMode applies to the whole guest, every adapter included. Restart Windows to apply it. Uninstall puts the previous value back.'
+		$lost = 'Scheduling is left as it is. 3D workloads or DLSS Frame Generation may fail on this Blackwell vGPU.'
 	} else {
-		Write-Host 'Changes: puts back the HwSchMode and RmDisableVgpuHwsBypass values found before install (removes a value that was absent), each unless it has been changed since.'
-		$lost = 'The previous scheduling values are not restored.'
+		if ($legacyRecorded) {
+			Write-Host 'Changes: puts back the HwSchMode and legacy RmDisableVgpuHwsBypass values found before install (removes a value that was absent), each unless it has been changed since.'
+		} else {
+			Write-Host 'Changes: puts back the HwSchMode value found before install (removes it if it was absent), unless it has been changed since.'
+		}
+		$lost = 'The previous scheduling value is not restored.'
 	}
 	if (-not (Confirm-Step $lost)) { $script:skipped += $lost; return }
 	if ($action -eq 'restore') {
@@ -414,10 +425,11 @@ function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and
 	}
 	# Read again after the prompt, so the saved originals are what the registry holds now.
 	$current = Get-HagsCurrent
-	if (Test-HagsSet $current $HAGS_VALUES) {
+	$legacyRecorded = $recorded -and (Test-HagsLegacyRecorded $record)
+	$wasSet = Test-HagsSet $current $HAGS_VALUES
+	if ($wasSet -and -not $legacyRecorded) {
 		$script:kept += $on
 		Add-AppliedSetting 'HwSchMode=2'
-		Add-AppliedSetting 'RmDisableVgpuHwsBypass=1'
 		return
 	}
 	$failed = @(Invoke-HagsApply $record $recorded $current $HAGS_VALUES)
@@ -426,12 +438,21 @@ function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and
 		$script:rc = 1; $script:skipped += "GPU scheduling ($($failed -join ', ') did not read back, see above)"
 		return
 	}
-	Write-Host $HAGS_SENTENCE
-	Write-Host 'Restart Windows to apply it.'
-	$script:restart = $true
-	$script:done += $on
+	foreach ($n in $script:hagsLegacyRestored) { $script:done += "legacy $n value restored" }
+	foreach ($n in $script:hagsLegacyKept) { $script:kept += "legacy $n as it is (changed since install)" }
+	if (-not $wasSet) {
+		Write-Host $HAGS_SENTENCE
+		Write-Host 'Restart Windows to apply it.'
+		$script:restart = $true
+		$script:done += $on
+	} else {
+		$script:kept += $on
+		if ($script:hagsLegacyRestored.Count) {
+			Write-Host "Restored legacy $($script:hagsLegacyRestored -join ', '). Restart Windows to apply."
+			$script:restart = $true
+		}
+	}
 	Add-AppliedSetting 'HwSchMode=2'
-	Add-AppliedSetting 'RmDisableVgpuHwsBypass=1'
 }
 function Invoke-SettingStep {
 	$devs = @(Get-NvDisplayDevices -IncludeUnbound:$script:setupRebootPending)

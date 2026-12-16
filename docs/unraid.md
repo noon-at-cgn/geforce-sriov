@@ -9,6 +9,7 @@ Run `geforce-sriov` natively on Unraid OS 6.12, 7.0, and 7.1 (`6.12.x-Unraid`) w
 - [Install and build modules](#install-and-build-modules)
 - [Configure and activate](#configure-and-activate)
 - [Attach Unraid VMs](#attach-unraid-vms)
+- [Upgrading geforce-sriov on Unraid](#upgrading-geforce-sriov-on-unraid)
 - [Unraid OS kernel upgrades](#unraid-os-kernel-upgrades)
 - [Rescue boot and troubleshooting](#rescue-boot-and-troubleshooting)
 - [Uninstall](#uninstall)
@@ -129,6 +130,22 @@ geforce-sriov vm check "<VM Name>"
 ```
 
 When the Unraid array starts and `libvirt.img` mounts `/etc/libvirt`, the emhttp `disks_mounted` and `started` hooks install the managed libvirt QEMU `prepare` hook automatically (preserving any custom `/etc/libvirt/hooks/qemu` script). See [VMs and guests](vms.md#libvirt) for libvirt XML details, Windows localtime, and OVMF 64-bit MMIO notes.
+
+## Upgrading geforce-sriov on Unraid
+
+To upgrade `geforce-sriov` within `0.6.x` on Unraid:
+
+1. Stop all VMs using vGPU VFs.
+2. Unpack the new release tarball and update the installed binary on RAM and USB flash:
+   ```sh
+   tar xzf geforce-sriov-<version>.tar.gz && cd geforce-sriov-<version>
+   geforce-sriov unraid install --src .
+   ```
+3. Rebuild and sync the kernel bundle (this refreshes the patched `nvidia.ko` and `/boot/config/modprobe.d/geforce-sriov-registry.conf`):
+   ```sh
+   geforce-sriov unraid build --bundle /mnt/user/isos/NVIDIA-GRID-Linux-KVM-*.zip
+   ```
+4. Reboot Unraid so the updated kernel modules and modprobe settings take effect.
 
 ## Unraid OS kernel upgrades
 

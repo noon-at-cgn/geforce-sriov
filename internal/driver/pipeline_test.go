@@ -301,6 +301,9 @@ func TestWaveB_PipelineAppliesSuspendLifecycleAndHWSResponder(t *testing.T) {
 			if !strings.Contains(gotNVC, "gs_sriov_any_pf_has_active_vfs") {
 				t.Fatalf("%s: nv.c missing sriov-suspend-guard.patch", tc.ver)
 			}
+			if !strings.Contains(gotNVC, "WARN_ON(1);\n        return;") {
+				t.Fatalf("%s: nv.c missing isr-bh-mutex-guard.patch", tc.ver)
+			}
 			if !strings.Contains(gotVFIOC, "nv_wait_for_plugin_completion") || !strings.Contains(gotDevicesC, "vgpu_dev_temp->qemu_pid == vgpu_dev->qemu_pid") {
 				t.Fatalf("%s: vgpu-vfio missing lifecycle safety patch", tc.ver)
 			}

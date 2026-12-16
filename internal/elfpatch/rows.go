@@ -77,6 +77,19 @@ var adaRevisions = []adaRevision{
 	{"display-nvfbc-host", "nvidia host kernel object (Closed CPU-RM R580/R620, display-gated); fall back to stock host PF session initialization in nvfbcsessionConstruct_IMPL when caller PID is not a vGPU VM"},
 	{"pf-nonsriov-raw-cbc", "nvidia host kernel object (Closed CPU-RM R580/R620); NOP the hypervisorIsVgxHyper 1:1 comptagline override in memsysInitComptaglineAllocationMode so non-SR-IOV secondary GPUs keep 1:4 raw-mode CBC"},
 	{"pf-profiling-admin-policy", "nvidia host kernel object (Closed CPU-RM R580/R620); skip the VGX+SR-IOV forced CAP_PERFMON gate on host PF profiling RMCTRLs (0x20801230/0x20801237) so NVreg_RestrictProfilingToAdminUsers=0 works like stock desktop drivers"},
+	{"kchannel-cleanup-lock", "nvidia host kernel object (Closed CPU-RM R580/R620); re-acquire and release rmDeviceGpuLocks around _kchannelFreeHalData on the error path of kchannelConstruct_IMPL so BAR2 cachedMapList teardown is locked"},
+	{"kchannel-changrp-remove-lock", "nvidia host kernel object (Closed CPU-RM R580/R620); re-acquire and release rmDeviceGpuLocks around kchangrpRemoveChannel on the error path of kchannelConstruct_IMPL so channel group list removal is locked"},
+	{"vbar2-cachedmaplist-guard", "nvidia host kernel object (Closed CPU-RM R580/R620); add NULL guards to listHead (:651 with count=0 heal) and listTail (:683 with eheapFree and NULL return) in kbusMapBar2ApertureCached_VBAR2"},
+	{"vbar2-cpu-invis-eheap-leak", "nvidia host kernel object (Closed CPU-RM R580/R620); redirect VF map failure in kbusMapCpuInvisibleBar2Aperture_VBAR2 through eheapFree cleanup"},
+	{"vidmem-copy-lock-leak", "nvidia host kernel object (Closed CPU-RM R620); release rmDeviceGpuLocks on all three error paths of _vidmemCopyConstruct in vidmemConstruct_IMPL"},
+	{"kbus-rusd-bar1-lock-leak", "nvidia host kernel object (Closed CPU-RM R620); release pRusdBar1Lock on pBar1VAS==NULL while preserving NV_ERR_INVALID_STATE and add NULL guards to acquire and release in kbusUpdateRusdStatistics_IMPL"},
+	{"kgmmu-shadow-fault-lock-leak", "nvidia host kernel object (Closed CPU-RM R580/R620); redirect the !bRmServiceable error path in kgmmuCopyMmuFaults_GV100 through done: so pShadowFaultBufLock is released"},
+	{"eventbuf-enable-lock-leak", "nvidia host kernel object (Closed CPU-RM R580); redirect the subdeviceGetByHandle error branch in eventbuffertBufferCtrlCmdEnableEvent_IMPL through rmGpuGroupLockRelease"},
+	{"vrrmgr-spinlock-leak-1", "nvidia host kernel object (Closed CPU-RM R580/R620); redirect three error paths in OBJVRRMGR fn1 through pVrrMgr->pSpinlock release"},
+	{"vrrmgr-spinlock-leak-2", "nvidia host kernel object (Closed CPU-RM R580/R620); release pVrrMgr->pSpinlock before returning NV_ERR_INVALID_STATE in OBJVRRMGR fn2"},
+	{"swrl-submit-offset-units", "nvidia host kernel object (Closed CPU-RM R580/R620); compare submitOffset against numEntries rather than numEntries*16 in schedRunlistCommit"},
+	{"swrl-chan-remove-null-guard", "nvidia host kernel object (Closed CPU-RM R580 and R620<=620.70.06); guard pVmsets and pVmset[i].pRunlist against NULL in schedSwChannelRemove"},
+	{"memscrub-wait-yield", "nvidia host kernel object (Closed CPU-RM R580/R620); route lockless wait iterations in scrubWaitPages through os_schedule instead of busy-spinning"},
 }
 
 const adaChainCount = 3
@@ -981,6 +994,32 @@ func locateObjectRowRaw(obj *relocObj, rowName string) (*PatchSite, error) {
 		return locatePFNonSriovRawCBC(obj)
 	case "pf-profiling-admin-policy":
 		return locatePfProfilingAdminPolicy(obj)
+	case "kchannel-cleanup-lock":
+		return locateKchannelCleanupLock(obj)
+	case "kchannel-changrp-remove-lock":
+		return locateKchannelChangrpRemoveLock(obj)
+	case "vbar2-cachedmaplist-guard":
+		return locateVbar2CachedMapListGuard(obj)
+	case "vbar2-cpu-invis-eheap-leak":
+		return locateVbar2CpuInvisEheapLeak(obj)
+	case "vidmem-copy-lock-leak":
+		return locateVidmemCopyLockLeak(obj)
+	case "kbus-rusd-bar1-lock-leak":
+		return locateKbusRusdBar1LockLeak(obj)
+	case "kgmmu-shadow-fault-lock-leak":
+		return locateKgmmuShadowFaultLockLeak(obj)
+	case "eventbuf-enable-lock-leak":
+		return locateEventbufEnableLockLeak(obj)
+	case "vrrmgr-spinlock-leak-1":
+		return locateVrrmgrSpinlockLeak1(obj)
+	case "vrrmgr-spinlock-leak-2":
+		return locateVrrmgrSpinlockLeak2(obj)
+	case "swrl-submit-offset-units":
+		return locateSwrlSubmitOffsetUnits(obj)
+	case "swrl-chan-remove-null-guard":
+		return locateSwrlChanRemoveNullGuard(obj)
+	case "memscrub-wait-yield":
+		return locateMemscrubWaitYield(obj)
 	default:
 		return nil, fmt.Errorf("no revision named %s", rowName)
 	}
@@ -1001,6 +1040,13 @@ func isObjectRowName(name string) bool {
 		"vgx-force-p2p-restore", "vgx-timeout-restore",
 		"vgx-primary-device-restore", "display-deferred-vblank", "display-nvfbc-host",
 		"pf-nonsriov-raw-cbc", "pf-profiling-admin-policy",
+		"kchannel-cleanup-lock", "kchannel-changrp-remove-lock",
+		"vbar2-cachedmaplist-guard", "vbar2-cpu-invis-eheap-leak",
+		"vidmem-copy-lock-leak", "kbus-rusd-bar1-lock-leak",
+		"kgmmu-shadow-fault-lock-leak", "eventbuf-enable-lock-leak",
+		"vrrmgr-spinlock-leak-1", "vrrmgr-spinlock-leak-2",
+		"swrl-submit-offset-units", "swrl-chan-remove-null-guard",
+		"memscrub-wait-yield",
 		"p2p-kbus-mask", "p2p-kbus-disp", "p2p-vma-mask", "p2p-vgx-bar1",
 		"p2p-status-clean", "p2p-cap-allow", "p2p-cross-gen",
 		"p2p-cpu-allow", "p2p-hshub-ada", "p2p-sriov-gfid":
@@ -1120,13 +1166,21 @@ func admitAdaRows(rows []adaRevision, data []byte, forward bool) (*PatchSite, er
 	return nil, fmt.Errorf("anchor ada.unknown: this file is neither a NVIDIA host object nor a vGPU plugin")
 }
 
-// zeroSiteRelas rewrites every Elf64_Rela entry referenced by s to R_X86_64_NONE
-// while preserving the relocation's symbol index.
+// zeroSiteRelas rewrites every Elf64_Rela entry referenced by s to R_X86_64_NONE.
+// When s.zeroRelaFull is set, r_info (both symbol index and type) and r_addend
+// are cleared to 0 while preserving r_offset so Linux objtool does not treat a
+// stale symbol+addend as a branch destination for rewritten jmp/call sites.
+// Otherwise the symbol index and addend are preserved for legacy NOP/XOR sites.
 func zeroSiteRelas(dst []byte, s *PatchSite) error {
 	le := binary.LittleEndian
 	for _, roff := range s.allRelaOffsets() {
 		if !inBounds(uint64(len(dst)), roff, 24) {
 			return fmt.Errorf("%s: missing or out-of-range Elf64_Rela offset", s.Name)
+		}
+		if s.zeroRelaFull {
+			le.PutUint64(dst[roff+8:roff+16], 0)
+			le.PutUint64(dst[roff+16:roff+24], 0)
+			continue
 		}
 		rInfo := le.Uint64(dst[roff+8 : roff+16])
 		sym := elf.R_SYM64(rInfo)
@@ -1248,6 +1302,7 @@ func PlanRows(plan PatchPlan) ([]string, error) {
 		planned = append(planned, "config-accept")
 	}
 	planned = append(planned, ConsumerPFBaselineRows()...)
+	planned = append(planned, V065CPURMRows(plan.Major)...)
 	if plan.KeepBootDisplay {
 		planned = append(planned, "display-idx39")
 		planned = append(planned, ConsumerPFDisplayRows()...)
@@ -1316,6 +1371,19 @@ func applyPlannedRows(data []byte, obj *relocObj, plan PatchPlan, planned []stri
 			if name == "p2p-vgx-bar1" && plan.Major < 620 && errors.Is(err, errNotFound) && hasR580StaticBar1WithoutVGX(obj) {
 				// Early R580.65.05 predates NVIDIA's hypervisorIsVgxHyper() refusal inside
 				// kbusIsStaticBar1Supported_TU102; skip cleanly when that exact stock shape is verified.
+				continue
+			}
+			if name == "swrl-chan-remove-null-guard" && plan.Major >= 620 && errors.Is(err, errNotFound) && hasR620SwrlChanRemoveNullGuard(obj) {
+				// Upstream added the pVmsets and pRunlist NULL guards in R620.73.04+;
+				// skip cleanly only when that upstream-guarded shape is positively verified.
+				continue
+			}
+			if (name == "vidmem-copy-lock-leak" || name == "kbus-rusd-bar1-lock-leak") && plan.Major < 620 && errors.Is(err, errNotFound) {
+				// R620-only regressions absent from R580 builds.
+				continue
+			}
+			if name == "eventbuf-enable-lock-leak" && plan.Major >= 620 && errors.Is(err, errNotFound) {
+				// R580-only bug fixed upstream in R620+.
 				continue
 			}
 			return nil, fmt.Errorf("row %s: %w", name, err)

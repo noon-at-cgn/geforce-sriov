@@ -43,8 +43,12 @@ func TestAudit064_P0_1_SyncModprobeFallbackPreservesStaticBar1Rsvd(t *testing.T)
 	if !strings.Contains(string(reg), wantClause) {
 		t.Fatalf("expected %q via catalog VRAM fallback, got:\n%s", wantClause, string(reg))
 	}
-	if strings.Contains(string(reg), "pci=0000:03:00.0") {
-		t.Fatalf("12G Ada with 16G BAR1 should not get static BAR1 bump, got:\n%s", string(reg))
+	wantAdaClause := `pci=0000:03:00.0;RmRcWatchdog=0;RMDisableScrubOnFree=1`
+	if !strings.Contains(string(reg), wantAdaClause) {
+		t.Fatalf("expected headless Ada clause %q without static BAR1 bump, got:\n%s", wantAdaClause, string(reg))
+	}
+	if strings.Count(string(reg), "RMIncreaseRsvdMemorySizeMB") != 1 {
+		t.Fatalf("12G Ada with 16G BAR1 should not get static BAR1 bump (want exactly 1 RMIncreaseRsvdMemorySizeMB), got:\n%s", string(reg))
 	}
 
 	// 2. Unlisted GPU with persisted type-table / vgpud.env record and FBTotalMiB=0:

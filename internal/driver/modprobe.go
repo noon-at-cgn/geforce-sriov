@@ -33,6 +33,9 @@ const (
 	BlackwellRegistryDword          = "Rm4598628=0xbf5ae9c6"
 	P2PRegistryDwords               = "RMPcieP2PType=1;RMForceStaticBar1=1"
 	LiveMigrationDisableDword       = "RmEnableKvmVgpuMigration=0"
+	HeadlessVGPUPFRegistryDwords    = "RmRcWatchdog=0;RMDisableScrubOnFree=1"
+
+	maxModprobeCharpBytes = 1024
 )
 
 const autoloadBlockContent = "" +
@@ -155,17 +158,49 @@ func PopulateCardsFBTotalMiB(ctx context.Context, h sys.Host, cards []CardInfo) 
 	}
 }
 
+// ShouldSuppressHostPFChannels reports whether permanent RM host PF channels
+// (RC watchdog on GR0 and VRAM scrub-on-free on async CE) should be disabled
+// per-device on bdf so all CHIDs stay free for full-capacity exact-divisor
+// profiles and mixed-size placementId=0 layouts (Issue #18).
+//
+// Host-display GPUs (including hybrid iGPU+dGPU PRIME offload), host-CUDA GPUs,
+// and unselected non-SR-IOV secondary GPUs keep both features enabled.
+func ShouldSuppressHostPFChannels(bdf devices.BDF, cfg config.Config, displayAllowed map[devices.BDF]bool) bool {
+	if !cfg.HasCard(bdf) {
+		return false
+	}
+	if len(cfg.VFTypesFor(bdf)) > 0 {
+		return true
+	}
+	if cfg.HostCUDA {
+		return false
+	}
+	if displayAllowed[bdf] {
+		return false
+	}
+	return cfg.VFsFor(bdf) > 0
+}
+
 // FormatPerDeviceRegistryOption builds the merged NVreg_RegistryDwordsPerDevice
-// line combining per-device scheduler (RmPVMRL) and P2P static-BAR1 reservation
-// keys on a single `pci=<bdf>;...` clause per GPU, or "" if none apply.
+// line combining per-device scheduler (RmPVMRL), P2P static-BAR1 reservation,
+// and headless vGPU PF CHID suppression keys on a single `pci=<bdf>;...` clause
+// per GPU, or "" if none apply.
 // Per-device P2P keys are emitted only when P2P is enabled on a multi-GPU host
 // (len(cfg.BDFs) >= 2) so single-GPU hosts never reserve 113 MiB unnecessarily.
 func FormatPerDeviceRegistryOption(cfg config.Config, cards ...CardInfo) string {
+	line, _ := formatPerDeviceRegistryOption(nil, cfg, cards, nil, false)
+	return line
+}
+
+func formatPerDeviceRegistryOption(h sys.Host, cfg config.Config, cards []CardInfo, displayAllowed map[devices.BDF]bool, omitHeadless bool) (string, int) {
 	cardsByBDF := make(map[devices.BDF]CardInfo, len(cards))
 	for _, c := range cards {
 		cardsByBDF[c.BDF] = c
 	}
 	p2pOn := EffectiveP2PMode(0, cfg) != config.P2POff
+	if displayAllowed == nil {
+		displayAllowed = ResolveDisplayAllowedGPUs(h, cfg, cards)
+	}
 
 	var clauses []string
 	for _, bdf := range cfg.BDFs {
@@ -184,15 +219,48 @@ func FormatPerDeviceRegistryOption(cfg config.Config, cards ...CardInfo) string 
 				}
 			}
 		}
+		if !omitHeadless && ShouldSuppressHostPFChannels(bdf, cfg, displayAllowed) {
+			kvs = append(kvs, HeadlessVGPUPFRegistryDwords)
+		}
 		if len(kvs) == 0 {
 			continue
 		}
 		clauses = append(clauses, fmt.Sprintf("pci=%s;%s", bdf.String(), strings.Join(kvs, ";")))
 	}
 	if len(clauses) == 0 {
-		return ""
+		return "", 0
 	}
-	return fmt.Sprintf("options nvidia NVreg_RegistryDwordsPerDevice=\"%s\"\n", strings.Join(clauses, ";"))
+	val := strings.Join(clauses, ";")
+	return fmt.Sprintf("options nvidia NVreg_RegistryDwordsPerDevice=\"%s\"\n", val), len(val)
+}
+
+func canHoistHeadlessDwords(h sys.Host, cfg config.Config, cards []CardInfo, displayAllowed map[devices.BDF]bool) bool {
+	if len(cfg.BDFs) == 0 {
+		return false
+	}
+	for _, bdf := range cfg.BDFs {
+		if !ShouldSuppressHostPFChannels(bdf, cfg, displayAllowed) {
+			return false
+		}
+	}
+	for _, c := range cards {
+		if !cfg.HasCard(c.BDF) {
+			return false
+		}
+	}
+	sysfsGPUs, sysfsOK := probeSysfsDisplayGPUs(h)
+	if !sysfsOK {
+		// Fail closed when /sys/bus/pci/devices cannot be read (for example
+		// inside an offline container or chroot) so global hoisting never
+		// affects an undetected unmanaged non-SR-IOV GPU.
+		return false
+	}
+	for _, g := range sysfsGPUs {
+		if !cfg.HasCard(g.bdf) {
+			return false
+		}
+	}
+	return true
 }
 
 // FormatSchedulerRegistryOption builds the NVreg_RegistryDwordsPerDevice line
@@ -214,14 +282,14 @@ type modprobeDisplayGPU struct {
 	driver        string
 }
 
-func probeSysfsDisplayGPUs(h sys.Host) []modprobeDisplayGPU {
+func probeSysfsDisplayGPUs(h sys.Host) ([]modprobeDisplayGPU, bool) {
 	if h == nil {
-		return nil
+		return nil, false
 	}
 	pciDevs := h.SysfsPath("bus", "pci", "devices")
 	entries, err := h.ReadDir(pciDevs)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	names := make([]string, 0, len(entries))
 	for _, de := range entries {
@@ -284,7 +352,7 @@ func probeSysfsDisplayGPUs(h sys.Host) []modprobeDisplayGPU {
 		}
 		out = append(out, g)
 	}
-	return out
+	return out, true
 }
 
 var migTypeLabelRe = regexp.MustCompile(`(?i)(?:-\d+-\d+[A-Za-z]\b|\b\d+g\.\d+gb\b|\bmig\b|gpu_instance)`)
@@ -403,11 +471,12 @@ func ParsePersistedGPUAllow(h sys.Host) map[uint32]bool {
 	return out
 }
 
-// FormatDisplayModprobeContent renders the persistent nvidia_modeset and
-// nvidia_drm options for /etc/modprobe.d/geforce-sriov.conf so early module
-// autoload never opens headless vGPU GPUs with an empty gpu_allow list.
-// Returns "" when no display GPU allowlist applies.
-func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInfo) string {
+// resolveDisplayAllowedGPUs resolves which GPUs are allowed to serve host
+// console or desktop display using the single source of truth shared by
+// FormatDisplayModprobeContent, FormatPerDeviceRegistryOption, and status checks.
+// Returns the ordered RMGPUID-deduplicated BDF list, the BDF membership map,
+// and whether any GPU metadata was available from cards or sysfs.
+func resolveDisplayAllowedGPUs(h sys.Host, cfg config.Config, cards []CardInfo) ([]devices.BDF, map[devices.BDF]bool, bool) {
 	merged := make(map[devices.BDF]modprobeDisplayGPU, len(cards))
 	var order []devices.BDF
 	upsert := func(g modprobeDisplayGPU) {
@@ -429,7 +498,8 @@ func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInf
 			bootVGA: c.IsBootGPU,
 		})
 	}
-	for _, g := range probeSysfsDisplayGPUs(h) {
+	sysfsGPUs, _ := probeSysfsDisplayGPUs(h)
+	for _, g := range sysfsGPUs {
 		upsert(g)
 	}
 
@@ -462,14 +532,16 @@ func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInf
 	}
 
 	seen := make(map[uint32]bool, len(order)+len(cfg.HostDisplayGPU))
-	var ids []string
+	allowedSet := make(map[devices.BDF]bool, len(order)+len(cfg.HostDisplayGPU))
+	var allowedOrder []devices.BDF
 	add := func(bdf devices.BDF) {
+		allowedSet[bdf] = true
 		rmID := RMGPUID(bdf)
 		if seen[rmID] {
 			return
 		}
 		seen[rmID] = true
-		ids = append(ids, fmt.Sprintf("0x%x", rmID))
+		allowedOrder = append(allowedOrder, bdf)
 	}
 
 	if !cfg.KeepBootDisplay() {
@@ -497,7 +569,7 @@ func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInf
 	} else if cfg.HostDisplay == config.HostDisplayConsole {
 		for _, bdf := range order {
 			g := merged[bdf]
-			if (g.bootVGA && cfg.HasCard(bdf)) || isUnselectedDisplay(g) {
+			if (g.bootVGA && cfg.HasCard(bdf) && len(cfg.VFTypesFor(bdf)) == 0) || isUnselectedDisplay(g) {
 				add(bdf)
 			}
 		}
@@ -505,13 +577,13 @@ func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInf
 		// host_display=desktop with host_display_gpu=auto:
 		for _, bdf := range order {
 			g := merged[bdf]
-			if cfg.HasCard(bdf) && (g.bootVGA || g.connectedDisp) {
+			if cfg.HasCard(bdf) && len(cfg.VFTypesFor(bdf)) == 0 && (g.bootVGA || g.connectedDisp) {
 				add(bdf)
 			} else if isUnselectedDisplay(g) {
 				add(bdf)
 			}
 		}
-		if len(ids) == 0 {
+		if len(allowedOrder) == 0 {
 			// Hybrid iGPU (boot_vga=1 Intel/AMD) + NVIDIA dGPU (boot_vga=0) PRIME offload.
 			for _, bdf := range order {
 				if (len(cfg.BDFs) == 0 || cfg.HasCard(bdf)) && len(cfg.VFTypesFor(bdf)) == 0 {
@@ -521,8 +593,38 @@ func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInf
 		}
 	}
 
-	if len(ids) == 0 {
+	return allowedOrder, allowedSet, len(order) > 0
+}
+
+// ResolveDisplayAllowedGPUs returns the set of GPUs allowed to serve host
+// console or desktop display under cfg, matching FormatDisplayModprobeContent.
+// When no GPU metadata is available (no cards and no sysfs PCI devices) and
+// host_display is active in auto mode, all non-mixed-size selected GPUs are
+// treated conservatively as display-active.
+func ResolveDisplayAllowedGPUs(h sys.Host, cfg config.Config, cards []CardInfo) map[devices.BDF]bool {
+	_, allowedSet, knownAnyGPU := resolveDisplayAllowedGPUs(h, cfg, cards)
+	if !knownAnyGPU && cfg.KeepBootDisplay() && len(cfg.HostDisplayGPU) == 0 {
+		for _, bdf := range cfg.BDFs {
+			if len(cfg.VFTypesFor(bdf)) == 0 {
+				allowedSet[bdf] = true
+			}
+		}
+	}
+	return allowedSet
+}
+
+// FormatDisplayModprobeContent renders the persistent nvidia_modeset and
+// nvidia_drm options for /etc/modprobe.d/geforce-sriov.conf so early module
+// autoload never opens headless vGPU GPUs with an empty gpu_allow list.
+// Returns "" when no display GPU allowlist applies.
+func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInfo) string {
+	allowedOrder, _, _ := resolveDisplayAllowedGPUs(h, cfg, cards)
+	if len(allowedOrder) == 0 {
 		return ""
+	}
+	ids := make([]string, 0, len(allowedOrder))
+	for _, bdf := range allowedOrder {
+		ids = append(ids, fmt.Sprintf("0x%x", RMGPUID(bdf)))
 	}
 	allow := strings.Join(ids, ",")
 	fbdev := 0
@@ -538,17 +640,50 @@ func FormatDisplayModprobeContent(h sys.Host, cfg config.Config, cards []CardInf
 // nvidia.ko / nvidia-vgpud are active (e.g. after PF BAR1 resize) so persisted
 // unselected-GPU gpu_allow entries and MIG default_vgpu_params are never clobbered.
 func SyncRegistryModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeResult, error) {
+	return syncRegistryModprobe(h, cfg, cards, true)
+}
+
+// SyncRegistryModprobeLocal updates ONLY /etc/modprobe.d/geforce-sriov-registry.conf
+// without mirroring to Unraid USB flash (/boot/config/modprobe.d/). Used by
+// `unraid import --no-sync`.
+func SyncRegistryModprobeLocal(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeResult, error) {
+	return syncRegistryModprobe(h, cfg, cards, false)
+}
+
+func syncRegistryModprobe(h sys.Host, cfg config.Config, cards []CardInfo, allowUnraidMirror bool) (*ModprobeResult, error) {
 	modprobeDir := h.RootPath(strings.TrimPrefix(ModprobeDir, "/"))
 	if err := h.MkdirAll(modprobeDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create %s: %w", modprobeDir, err)
 	}
 	res := &ModprobeResult{}
 	p2pActive := isModprobeP2PActive(h, cfg)
-	otherDwordsCovered, mirrorUnraid := scanOtherModprobeConfigs(h, modprobeDir, cfg, p2pActive, res)
-	if err := syncRegistryModprobeFile(h, cfg, cards, p2pActive, otherDwordsCovered, mirrorUnraid, res); err != nil {
+	otherDwordsCovered, mirrorUnraid, externalPerDevFiles, externalGlobalNoHeadless := scanOtherModprobeConfigs(h, modprobeDir, cfg, p2pActive, res)
+	if !allowUnraidMirror {
+		mirrorUnraid = false
+	}
+	if err := syncRegistryModprobeFile(h, cfg, cards, p2pActive, otherDwordsCovered, mirrorUnraid, externalPerDevFiles, externalGlobalNoHeadless, res); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+// PreviewRegistryModprobe computes the planned geforce-sriov-registry.conf
+// content and any warnings without modifying any files on disk.
+func PreviewRegistryModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (string, []string) {
+	modprobeDir := ""
+	if h != nil {
+		modprobeDir = h.RootPath(strings.TrimPrefix(ModprobeDir, "/"))
+	}
+	res := &ModprobeResult{}
+	p2pActive := isModprobeP2PActive(h, cfg)
+	var otherDwordsCovered bool
+	var externalPerDevFiles, externalGlobalNoHeadless []string
+	if h != nil && modprobeDir != "" {
+		otherDwordsCovered, _, externalPerDevFiles, externalGlobalNoHeadless = scanOtherModprobeConfigs(h, modprobeDir, cfg, p2pActive, res)
+	}
+	content, extraWarns := buildRegistryModprobeContent(h, cfg, cards, p2pActive, otherDwordsCovered, externalPerDevFiles, externalGlobalNoHeadless)
+	res.Warnings = append(res.Warnings, extraWarns...)
+	return content, res.Warnings
 }
 
 func isModprobeP2PActive(h sys.Host, cfg config.Config) bool {
@@ -564,7 +699,7 @@ func isModprobeP2PActive(h sys.Host, cfg config.Config) bool {
 	return effP2P != config.P2POff && (major == 0 || major >= 580)
 }
 
-func scanOtherModprobeConfigs(h sys.Host, modprobeDir string, cfg config.Config, p2pActive bool, res *ModprobeResult) (otherDwordsCovered, mirrorUnraid bool) {
+func scanOtherModprobeConfigs(h sys.Host, modprobeDir string, cfg config.Config, p2pActive bool, res *ModprobeResult) (otherDwordsCovered, mirrorUnraid bool, externalPerDevFiles, externalGlobalNoHeadless []string) {
 	scanDirs := []string{modprobeDir}
 	if sys.IsUnraid(h) {
 		if fi, err := h.Stat(h.RootPath(strings.TrimPrefix(UnraidBootConfigDir, "/"))); err == nil && fi.IsDir() {
@@ -572,6 +707,8 @@ func scanOtherModprobeConfigs(h sys.Host, modprobeDir string, cfg config.Config,
 			scanDirs = append(scanDirs, h.RootPath(strings.TrimPrefix(UnraidModprobeDir, "/")))
 		}
 	}
+	seenPerDevFile := make(map[string]bool)
+	seenGlobalNoHeadless := make(map[string]bool)
 	for _, scanDir := range scanDirs {
 		entries, err := h.ReadDir(scanDir)
 		if err != nil {
@@ -608,10 +745,19 @@ func scanOtherModprobeConfigs(h sys.Host, modprobeDir string, cfg config.Config,
 						full,
 					))
 				}
+				if lineHasOptionKey(line, "NVreg_RegistryDwordsPerDevice") && !seenPerDevFile[full] {
+					seenPerDevFile[full] = true
+					externalPerDevFiles = append(externalPerDevFiles, full)
+				}
 				if lineHasOptionKey(line, "NVreg_RegistryDwords") {
 					hasBW := strings.Contains(line, BlackwellRegistryDword)
 					hasP2P := !p2pActive || strings.Contains(line, "RMPcieP2PType=1")
 					hasLiveMig := cfg.LiveMigration || strings.Contains(line, LiveMigrationDisableDword)
+					hasHeadless := strings.Contains(line, "RmRcWatchdog=0") && strings.Contains(line, "RMDisableScrubOnFree=1")
+					if !hasHeadless && !seenGlobalNoHeadless[full] {
+						seenGlobalNoHeadless[full] = true
+						externalGlobalNoHeadless = append(externalGlobalNoHeadless, full)
+					}
 					if hasBW && hasP2P && hasLiveMig {
 						otherDwordsCovered = true
 					} else {
@@ -644,10 +790,70 @@ func scanOtherModprobeConfigs(h sys.Host, modprobeDir string, cfg config.Config,
 			}
 		}
 	}
-	return otherDwordsCovered, mirrorUnraid
+	return otherDwordsCovered, mirrorUnraid, externalPerDevFiles, externalGlobalNoHeadless
 }
 
-func syncRegistryModprobeFile(h sys.Host, cfg config.Config, cards []CardInfo, p2pActive, otherDwordsCovered, mirrorUnraid bool, res *ModprobeResult) error {
+func buildRegistryModprobeContent(h sys.Host, cfg config.Config, cards []CardInfo, p2pActive, otherDwordsCovered bool, externalPerDevFiles, externalGlobalNoHeadless []string) (string, []string) {
+	var warns []string
+	perDevCfg := cfg
+	if !p2pActive {
+		perDevCfg.P2P = config.P2POff
+	}
+	resolvedCards := make([]CardInfo, len(cards))
+	copy(resolvedCards, cards)
+	PopulateCardsFBTotalMiB(nil, h, resolvedCards)
+
+	displayAllowed := ResolveDisplayAllowedGPUs(h, perDevCfg, resolvedCards)
+	perDevLine, perDevValLen := formatPerDeviceRegistryOption(h, perDevCfg, resolvedCards, displayAllowed, false)
+	hoistHeadless := false
+	if perDevValLen >= maxModprobeCharpBytes && !otherDwordsCovered && canHoistHeadlessDwords(h, perDevCfg, resolvedCards, displayAllowed) {
+		hoistHeadless = true
+		perDevLine, perDevValLen = formatPerDeviceRegistryOption(h, perDevCfg, resolvedCards, displayAllowed, true)
+	}
+	if hoistHeadless {
+		for _, full := range externalGlobalNoHeadless {
+			warns = append(warns, fmt.Sprintf(
+				"%s sets NVreg_RegistryDwords without %s; add ;%s there so hoisted headless CHID suppression takes effect",
+				full, HeadlessVGPUPFRegistryDwords, HeadlessVGPUPFRegistryDwords,
+			))
+		}
+	}
+	if perDevValLen >= maxModprobeCharpBytes {
+		warns = append(warns, fmt.Sprintf(
+			"%s NVreg_RegistryDwordsPerDevice value is %d bytes (exceeds Linux's %d-byte charp module parameter limit; modprobe nvidia may fail with ENOSPC)",
+			ModprobeRegistryPath, perDevValLen, maxModprobeCharpBytes,
+		))
+	}
+	if perDevLine != "" {
+		for _, full := range externalPerDevFiles {
+			warns = append(warns, fmt.Sprintf(
+				"%s sets NVreg_RegistryDwordsPerDevice and can override %s; merge per-device keys or remove the duplicate option",
+				full, ModprobeRegistryPath,
+			))
+		}
+	}
+
+	var regBuf strings.Builder
+	if !otherDwordsCovered {
+		globalDwords := BlackwellRegistryDword
+		if p2pActive {
+			globalDwords += ";" + P2PRegistryDwords
+		}
+		if !cfg.LiveMigration {
+			globalDwords += ";" + LiveMigrationDisableDword
+		}
+		if hoistHeadless {
+			globalDwords += ";" + HeadlessVGPUPFRegistryDwords
+		}
+		regBuf.WriteString("options nvidia NVreg_RegistryDwords=\"" + globalDwords + "\"\n")
+	}
+	if perDevLine != "" {
+		regBuf.WriteString(perDevLine)
+	}
+	return regBuf.String(), warns
+}
+
+func syncRegistryModprobeFile(h sys.Host, cfg config.Config, cards []CardInfo, p2pActive, otherDwordsCovered, mirrorUnraid bool, externalPerDevFiles, externalGlobalNoHeadless []string, res *ModprobeResult) error {
 	unraidMirrorDir := h.RootPath(strings.TrimPrefix(UnraidModprobeDir, "/"))
 	mirrorWrite := func(base string, data []byte) error {
 		if !mirrorUnraid {
@@ -675,37 +881,19 @@ func syncRegistryModprobeFile(h sys.Host, cfg config.Config, cards []CardInfo, p
 		return nil
 	}
 
-	var regBuf strings.Builder
-	if !otherDwordsCovered {
-		globalDwords := BlackwellRegistryDword
-		if p2pActive {
-			globalDwords += ";" + P2PRegistryDwords
-		}
-		if !cfg.LiveMigration {
-			globalDwords += ";" + LiveMigrationDisableDword
-		}
-		regBuf.WriteString("options nvidia NVreg_RegistryDwords=\"" + globalDwords + "\"\n")
-	}
-	perDevCfg := cfg
-	if !p2pActive {
-		perDevCfg.P2P = config.P2POff
-	}
-	resolvedCards := make([]CardInfo, len(cards))
-	copy(resolvedCards, cards)
-	PopulateCardsFBTotalMiB(nil, h, resolvedCards)
-	if perDevLine := FormatPerDeviceRegistryOption(perDevCfg, resolvedCards...); perDevLine != "" {
-		regBuf.WriteString(perDevLine)
-	}
+	content, extraWarns := buildRegistryModprobeContent(h, cfg, cards, p2pActive, otherDwordsCovered, externalPerDevFiles, externalGlobalNoHeadless)
+	res.Warnings = append(res.Warnings, extraWarns...)
+
 	registryConf := h.RootPath(strings.TrimPrefix(ModprobeRegistryPath, "/"))
-	if regBuf.Len() > 0 {
-		changed, err := writeIfDifferent(h, registryConf, []byte(regBuf.String()), 0o644)
+	if content != "" {
+		changed, err := writeIfDifferent(h, registryConf, []byte(content), 0o644)
 		if err != nil {
 			return fmt.Errorf("write %s: %w", registryConf, err)
 		}
 		if changed {
 			res.Changed = append(res.Changed, ModprobeRegistryPath)
 		}
-		if err := mirrorWrite(filepath.Base(ModprobeRegistryPath), []byte(regBuf.String())); err != nil {
+		if err := mirrorWrite(filepath.Base(ModprobeRegistryPath), []byte(content)); err != nil {
 			return err
 		}
 	} else {
@@ -738,7 +926,7 @@ func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeRe
 
 	p2pActive := isModprobeP2PActive(h, cfg)
 	res := &ModprobeResult{}
-	otherDwordsCovered, mirrorUnraid := scanOtherModprobeConfigs(h, modprobeDir, cfg, p2pActive, res)
+	otherDwordsCovered, mirrorUnraid, externalPerDevFiles, externalGlobalNoHeadless := scanOtherModprobeConfigs(h, modprobeDir, cfg, p2pActive, res)
 
 	unraidMirrorDir := h.RootPath(strings.TrimPrefix(UnraidModprobeDir, "/"))
 	mirrorWrite := func(base string, data []byte) error {
@@ -826,7 +1014,7 @@ func SyncModprobe(h sys.Host, cfg config.Config, cards ...CardInfo) (*ModprobeRe
 	}
 
 	// 2. geforce-sriov-registry.conf (always sets Rm4598628=0xbf5ae9c6 + optional P2P/live-migration dwords + merged per-device dwords).
-	if err := syncRegistryModprobeFile(h, cfg, cards, p2pActive, otherDwordsCovered, mirrorUnraid, res); err != nil {
+	if err := syncRegistryModprobeFile(h, cfg, cards, p2pActive, otherDwordsCovered, mirrorUnraid, externalPerDevFiles, externalGlobalNoHeadless, res); err != nil {
 		return nil, err
 	}
 

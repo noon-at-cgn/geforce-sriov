@@ -40,8 +40,8 @@ const (
 
 // Guest-wide HAGS explanation sentences reported by status --windows-vm.
 const (
-	windowsHAGSOnGuestWideSentence  = "The tools turned hardware-accelerated GPU scheduling on (HwSchMode=2) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter."
-	windowsHAGSOffGuestWideSentence = "The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter."
+	windowsHAGSOnGuestWideSentence  = "The tools turned hardware-accelerated GPU scheduling on (HwSchMode=2) because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter."
+	windowsHAGSOffGuestWideSentence = "The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter."
 )
 
 var reBlackwellMIGProfile = regexp.MustCompile(`(?i)(?:-\d+-\d+[A-Za-z]\b|\b\d+g\.\d+gb\b|\bMIG\b)`)
@@ -211,6 +211,11 @@ func RunStatus(ctx context.Context, h sys.Host, opts StatusOptions, stdout, stde
 	if drifted, driftReason := detectModuleDrift(h, kver, rec, hasRec); drifted {
 		warnings = append(warnings, driftReason)
 		setNext("sudo geforce-sriov rebuild")
+	} else if hasRec {
+		if stale, staleReason := driver.CheckBuildRecordPatchStaleness(rec); stale {
+			warnings = append(warnings, staleReason)
+			setNext("sudo geforce-sriov rebuild")
+		}
 	}
 	if nvidiaLoaded && hasRec && rec.ModuleBuildID != "" {
 		if liveID := driver.ReadLiveModuleBuildID(h, "nvidia"); liveID != "" && !strings.EqualFold(liveID, rec.ModuleBuildID) {
@@ -768,8 +773,19 @@ func printVerboseDetails(
 	fmt.Fprintln(stdout, "Modprobe:")
 	for _, p := range []string{driver.ModprobeNvidiaPath, driver.ModprobeRegistryPath, driver.ModprobeAutoloadPath, driver.ModprobeDisplayPath} {
 		if data, err := h.ReadFile(rootRel(h, p)); err == nil {
-			first := firstNonEmptyLine(string(data))
-			fmt.Fprintf(stdout, "  %s: present (%s)\n", p, first)
+			lines := nonEmptyModprobeLines(string(data))
+			if len(lines) <= 1 {
+				first := ""
+				if len(lines) == 1 {
+					first = lines[0]
+				}
+				fmt.Fprintf(stdout, "  %s: present (%s)\n", p, first)
+			} else {
+				fmt.Fprintf(stdout, "  %s: present\n", p)
+				for _, ln := range lines {
+					fmt.Fprintf(stdout, "    %s\n", ln)
+				}
+			}
 		} else {
 			fmt.Fprintf(stdout, "  %s: absent\n", p)
 		}
@@ -906,10 +922,15 @@ func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID, displayLabel, d
 		}
 	}
 	hostGuardActive, hostGuardExplicitOff := readHostGB20xGFXPWFIState(h)
+	hostHWSCompatActive, hostHWSCompatExplicitOff := readHostVFHWSBar0CompatState(h)
 	hwState := formatWindowsValueState(hwVal, hwTarget, hwManaged)
 	fmt.Fprintf(stdout, "  HwSchMode:               %s (%s)\n", hwVal, hwState)
-	fmt.Fprintf(stdout, "  RmDisableVgpuHwsBypass:  %s (%s)\n", byVal, formatWindowsValueState(byVal, "1", byManaged))
-	if (hwManaged || byManaged) && byVal == "1" {
+	if byVal == "absent" && !byManaged && hostHWSCompatActive {
+		fmt.Fprintf(stdout, "  RmDisableVgpuHwsBypass:  %s (not needed; host vf_hws_bar0_compat active)\n", byVal)
+	} else {
+		fmt.Fprintf(stdout, "  RmDisableVgpuHwsBypass:  %s (%s)\n", byVal, formatWindowsValueState(byVal, "1", byManaged))
+	}
+	if hwManaged && hwVal == hwTarget && (hostHWSCompatActive || byVal == "1" || !byManaged) {
 		switch hwVal {
 		case "2":
 			fmt.Fprintf(stdout, "  %s\n", windowsHAGSOnGuestWideSentence)
@@ -935,11 +956,38 @@ func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID, displayLabel, d
 		default:
 			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s has HwSchMode=%s (expected 2 with host gs_gb20x_gfxp_wfi=1 active, or 1) on Blackwell; run install.cmd and restart Windows", displayLabel, hwVal))
 		}
-		if byVal != "1" {
-			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s does not have RmDisableVgpuHwsBypass=1 (CUDA error 999 risk); run install.cmd and restart Windows", displayLabel))
+		if byVal != "1" && !hostHWSCompatActive {
+			if hostHWSCompatExplicitOff {
+				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s does not have RmDisableVgpuHwsBypass=1 (CUDA error 999 risk); enable nvidia_vgpu_vfio.vf_hws_bar0_compat=1 on the host or set RmDisableVgpuHwsBypass=1 manually in the guest", displayLabel))
+			} else {
+				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows %s does not have RmDisableVgpuHwsBypass=1 (CUDA error 999 risk); upgrade/rebuild the host driver to 0.6.4+ ('sudo geforce-sriov rebuild') and reboot so vf_hws_bar0_compat=1 is active", displayLabel))
+			}
 		}
 	}
 	return vmWarnings
+}
+
+func readHostVFHWSBar0CompatState(h sys.Host) (active bool, explicitOff bool) {
+	val, err := sys.ReadTrimmed(h, h.SysfsPath("module", "nvidia_vgpu_vfio", "parameters", "vf_hws_bar0_compat"))
+	if err != nil || val == "" {
+		return false, false
+	}
+	if val == "0" || strings.EqualFold(val, "N") || strings.EqualFold(val, "false") {
+		return false, true
+	}
+	return val == "1" || strings.EqualFold(val, "Y") || strings.EqualFold(val, "true"), false
+}
+
+func nonEmptyModprobeLines(s string) []string {
+	var out []string
+	for _, raw := range strings.Split(s, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 func readHostGB20xGFXPWFIState(h sys.Host) (active bool, explicitOff bool) {

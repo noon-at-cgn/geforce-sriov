@@ -58,12 +58,12 @@ The steps:
     install.ps1 and driver-setting.ps1) to apply them anyway.
     On a Blackwell vGPU whose driver is NVIDIA's 21.x vGPU driver (62x.xx, nvgridsw.inf) the tools also keep
     hardware-accelerated GPU scheduling enabled for the whole guest (enabling DLSS Frame Generation and stable Windows 11
-    desktop rendering when paired with the host GB20x GFXP-to-WFI guard) and have the vGPU driver serve compute through
-    NVIDIA's vGPU plugin on the host CPU: HwSchMode=2 in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and
-    RmDisableVgpuHwsBypass=1 in HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters (for both standard and
-    MIG-backed profiles). The values found are saved first (%ProgramData%\geforce-sriov\hags.xml) and both are read
-    back. HwSchMode applies to every adapter. Restart Windows after the change. Uninstall puts each value back unless
-    you changed it since.
+    desktop rendering when paired with a 0.6.4+ host's GB20x GFXP preemption fix and VF BAR0 HWS responder):
+    HwSchMode=2 in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers (for both standard and MIG-backed profiles).
+    The value found is saved first (%ProgramData%\geforce-sriov\hags.xml) and read back. HwSchMode applies to every
+    adapter. Restart Windows after the change. Uninstall puts the previous value back unless you changed it since.
+    Upgrading from 0.6.0-0.6.4 guest tools also restores any previously tool-managed RmDisableVgpuHwsBypass=1 value
+    (leaving user-edited values untouched).
  4. The driver files listed for your driver version in driver-rows.tsv (nvxdapix.dll), one question for the set
     (skipped on Ampere-only guests unless /forcepatch or -ForcePatch is given):
     a few bytes of each file are patched so that the guest's NVIDIA components work with this host's configuration
@@ -110,7 +110,8 @@ hibernation on again when the tools turned it off, and then removes NVIDIA's dri
 To check, run in an administrator PowerShell from this disc:
     powershell -NoProfile -ExecutionPolicy Bypass -File windows\driver-setting.ps1 status
 Every NVIDIA adapter must show status=OK and class=0, and the service line must show nvlddmkm=0.
-The HwSchMode and RmDisableVgpuHwsBypass lines show the scheduling values and whether the tools set them.
+The HwSchMode line shows the scheduling value and whether the tools set it (any present or legacy-recorded
+RmDisableVgpuHwsBypass value is also shown).
 "driver-files.ps1 -Status" shows original or replaced per driver file.
 
 Linux

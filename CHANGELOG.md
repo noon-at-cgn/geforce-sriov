@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.6.5] - 2026-12-15
+
+Fixes the CPU-RM host VBAR2 `cachedMapList` kernel Oops during concurrent VM startup and channel teardown (Issue #14), fixes full-capacity power-of-2 and mixed-size `NV_ERR_NO_MEMORY (0x51)` CHID exhaustion on headless vGPU PFs (Issue #18), lands an exhaustive sweep of closed CPU-RM lock-leak, SWRL, memscrub, and ISR bottom-half stability fixes across R580 and R620, hardens `PE_FIRO` `GFXP` preemption fallback on Blackwell, and removes legacy `RmDisableVgpuHwsBypass=1` writes from Windows guest tools; existing `0.6.x` hosts upgrade in place (`sudo make install && sudo geforce-sriov setup`).
+
+### Highlights
+
+- **Per-GPU headless vGPU PF CHID suppression for full-capacity and mixed-size layouts (Issue #18, thanks to @not-important-vr):** Emits per-device `RmRcWatchdog=0;RMDisableScrubOnFree=1` via `NVreg_RegistryDwordsPerDevice` in `/etc/modprobe.d/geforce-sriov-registry.conf` (merged into a single `pci=<BDF>;...` stanza alongside `RmPVMRL` and P2P static-BAR1 keys) for managed headless SR-IOV vGPU PFs and mixed-size cards across R580 and R620. Freeing both permanent host RM channels allows full-capacity exact-divisor profiles (such as `1x16Q`, `2x8Q`, `4x4Q`, and `8x2Q`) and mixed-size `placementId=0` VMs to start without `NV_ERR_NO_MEMORY (0x51)`, while keeping RC watchdog and VRAM scrub-on-free active on host-display GPUs (including hybrid iGPU+dGPU PRIME offload), host-CUDA GPUs, and unselected non-SR-IOV secondary GPUs (preserving Issue #15).
+
+- **CPU-RM VBAR2 `cachedMapList` Oops fix (Issue #14):** Closes the unlocked BAR2 teardown race in `kchannelConstruct_IMPL` (`kchannel-cleanup-lock`, `kchannel-changrp-remove-lock`) that could corrupt `cachedMapList` under concurrent multi-VM channel creation and teardown, adds a unified NULL dereference guard and `count = 0` self-heal on both `listHead` and `listTail` eviction loops (`vbar2-cachedmaplist-guard`), and fixes a CPU-invisible VBAR2 `eheap` leak (`vbar2-cpu-invis-eheap-leak`).
+- **Closed CPU-RM lock-leak, SWRL, memscrub, and ISR stability hardening:** Eliminates RM GPU-lock, spinlock, and mutex leak and fault paths across R580 and R620 (`vidmem-copy-lock-leak`, `kbus-rusd-bar1-lock-leak`, `kgmmu-shadow-fault-lock-leak`, `eventbuf-enable-lock-leak`, `vrrmgr-spinlock-leak-1`, `vrrmgr-spinlock-leak-2`), fixes SWRL submit offset units (`swrl-submit-offset-units`), guards NULL channel removal in SWRL (`swrl-chan-remove-null-guard`, skipped automatically on `620.73.04+` where fixed upstream), yields during long memscrub waits (`memscrub-wait-yield`), and returns early in `nvidia_isr_bh_unlocked()` when `os_acquire_mutex()` fails (`isr-bh-mutex-guard.patch`).
+- **Hardened Blackwell `GFXP` `PE_FIRO` preemption and automatic `WFI` fallback:** Handles the `0xFFFFFFFF` sentinel and integer underflow/overflow edge cases in `hags-gb20x-gfxp-wfi.patch` during `0x20800a32` / `PE_FIRO` buffer sizing (covering 0-GPC MIG profiles, R580, and `RMEnablePeFiroBuffer=0`), and adds an automatic `WFI` fallback retry whenever Real-GFXP `0x20801211` returns a non-`NV_OK` status.
+
+### Fixes and polish
+
+- **Windows guest tools (`HwSchMode=2` only) and legacy cleanup:** Stops writing `RmDisableVgpuHwsBypass=1` in `guest-tools/windows` (`install.ps1` / `driver-setting.ps1`) because `0.6.4+` hosts complete VF BAR0 HWS doorbells natively via `vf_hws_bar0_compat=1`, reducing host RM lock contention during multi-VM bursts. Upgrading from `0.6.0`-`0.6.4` guest tools (or running `uninstall.cmd` directly against a legacy `hags.xml`) cleanly restores and drops previously tool-managed `RmDisableVgpuHwsBypass=1` entries while preserving user-modified values.
+- **`status --windows-vm` `vf_hws_bar0_compat` gate:** Suppresses the missing-`RmDisableVgpuHwsBypass=1` (`CUDA error 999 risk`) warning when host `/sys/module/nvidia_vgpu_vfio/parameters/vf_hws_bar0_compat` is active (`Y`/`1`), keeping the warning only on older or disabled hosts where the guest key is still required.
+- **Upgrade self-healing and CHID diagnostics across Linux, Proxmox VE, and Unraid:** Broadens pre-load `geforce-sriov-registry.conf` sync in `activate` to all configured GPUs, syncs `geforce-sriov-registry.conf` before flash mirroring in `unraid import`, warns on external `NVreg_RegistryDwordsPerDevice` overrides or values exceeding the Linux 1024-byte `charp` parameter limit, and adds non-blocking `geforce-sriov check` warnings when a headless vGPU PF lacks live CHID suppression or when host display or host CUDA is combined with a full-capacity power-of-2 profile.
+
+---
+
 ## [0.6.4] - 2026-12-13
 
 Adds native Unraid OS (6.12 / 7.0 / 7.1+) support and closed R580 Type-2 BAR1 P2P, upgrades R620+ Blackwell HAGS to real hardware pixel-level `GFXP` preemption via `PE_FIRO` tail-slicing (fixing Issue #14), adds RHEL 9 / openSUSE / SELinux Enforcing / AppArmor / container CDI and Flatpak parity, fixes `.ko.xz` CRC32 compression (Issue #17) and single-GPU R620 initialization (Issue #15), and hardens consumer host stability; existing `0.6.x` hosts upgrade in place (`sudo make install && sudo geforce-sriov setup`).

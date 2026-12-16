@@ -940,8 +940,10 @@ func buildFullSyntheticV060Opts(major int, includeD2b bool) []byte {
 	if major >= 620 {
 		addSyntheticP2P(b)
 		addSyntheticConsumerPF(b, layoutR62070, false)
+		addSyntheticV065CPURM(b, layoutR62070)
 	} else {
 		addSyntheticConsumerPF(b, layoutR580, true)
+		addSyntheticV065CPURM(b, layoutR580)
 	}
 	return b.build()
 }

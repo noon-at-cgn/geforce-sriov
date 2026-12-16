@@ -557,14 +557,14 @@ func TestAudit064_Audit7_P2_FindPrebuiltGuestISOPrefersExactVersionAndSemverFall
 	t.Run("fallback-uses-semver-order-0.6.10-over-0.6.4", func(t *testing.T) {
 		h := sys.NewFakeHost()
 		dir := "/usr/local/share/geforce-sriov"
-		// Ensure exact devices.Version is absent by using 0.6.3, 0.6.5, and 0.6.10,
+		// Ensure exact devices.Version is absent by using 0.5.3, 0.5.9, and 0.5.10,
 		// plus verify compareGuestISONames directly on 0.6.10 vs 0.6.4!
-		h.AddFile(dir+"/geforce-sriov-guest-tools-0.6.3.iso", "iso-063")
-		h.AddFile(dir+"/geforce-sriov-guest-tools-0.6.5.iso", "iso-065")
-		h.AddFile(dir+"/geforce-sriov-guest-tools-0.6.10.iso", "iso-0610")
+		h.AddFile(dir+"/geforce-sriov-guest-tools-0.5.3.iso", "iso-053")
+		h.AddFile(dir+"/geforce-sriov-guest-tools-0.5.9.iso", "iso-059")
+		h.AddFile(dir+"/geforce-sriov-guest-tools-0.5.10.iso", "iso-0510")
 
 		got := FindPrebuiltGuestISO(h)
-		want := dir + "/geforce-sriov-guest-tools-0.6.10.iso"
+		want := dir + "/geforce-sriov-guest-tools-0.5.10.iso"
 		if got != want {
 			t.Fatalf("FindPrebuiltGuestISO() fallback = %q, want %q", got, want)
 		}

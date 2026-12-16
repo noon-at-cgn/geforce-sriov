@@ -1179,6 +1179,23 @@ const sampleNVC = "" +
 	"    return IRQ_HANDLED;\n" +
 	"}\n" +
 	"\n" +
+	"static void\n" +
+	"nvidia_isr_bh_unlocked(\n" +
+	"    void * args\n" +
+	")\n" +
+	"{\n" +
+	"    status = os_acquire_mutex(nvl->isr_bh_unlocked_mutex);\n" +
+	"    if (status != NV_OK)\n" +
+	"    {\n" +
+	"        nv_printf(NV_DBG_ERRORS, \"NVRM: %s: Unable to take bottom_half mutex!\\n\",\n" +
+	"                  __FUNCTION__);\n" +
+	"        WARN_ON(1);\n" +
+	"    }\n" +
+	"\n" +
+	"    sp = nvl->sp[NV_DEV_STACK_ISR_BH_UNLOCKED];\n" +
+	"    os_release_mutex(nvl->isr_bh_unlocked_mutex);\n" +
+	"}\n" +
+	"\n" +
 	"static void nvidia_rc_timer_callback(void)\n" +
 	"{\n" +
 	"\n" +
@@ -1809,6 +1826,10 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded os-free-mem-vmalloc-guard.patch: %v", err)
 	}
+	isrBhMutexV1, err := defaultSourcePatchReader("isr-bh-mutex-guard.patch")
+	if err != nil {
+		t.Fatalf("read embedded isr-bh-mutex-guard.patch: %v", err)
+	}
 	vgpuVFIOPatchV1, err := defaultSourcePatchReader("vgpu-vfio-default-params.patch")
 	if err != nil {
 		t.Fatalf("read embedded vgpu-vfio-default-params.patch: %v", err)
@@ -1840,6 +1861,7 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 		"cprm-nostall-nvc.patch":          openCPatchV1,
 		"hags-gb20x-gfxp-wfi.patch":       hagsGFXPWFIPatchV1,
 		"os-free-mem-vmalloc-guard.patch": osFreeMemPatchV1,
+		"isr-bh-mutex-guard.patch":        isrBhMutexV1,
 		"vgpu-vfio-default-params.patch":  vgpuVFIOPatchV1,
 		"vgpu-vfio-mig-state.patch":       vgpuVFIOMigStateV1,
 		"sriov-suspend-guard.patch":       sriovSuspendV1,
@@ -2124,12 +2146,12 @@ func TestP2PModprobeMergeAndPrepareGating(t *testing.T) {
 	if strings.Contains(regCross, "ForceP2P=") {
 		t.Fatalf("geforce-sriov-registry.conf must NEVER emit ForceP2P=, got:\n%s", regCross)
 	}
-	wantPerDev := `options nvidia NVreg_RegistryDwordsPerDevice="pci=0000:04:00.0;RmPVMRL=0x00000001;RMForceStaticBar1=1;RMIncreaseRsvdMemorySizeMB=113;RMPcieP2PType=1"`
+	wantPerDev := `options nvidia NVreg_RegistryDwordsPerDevice="pci=0000:03:00.0;RmRcWatchdog=0;RMDisableScrubOnFree=1;pci=0000:04:00.0;RmPVMRL=0x00000001;RMForceStaticBar1=1;RMIncreaseRsvdMemorySizeMB=113;RMPcieP2PType=1;RmRcWatchdog=0;RMDisableScrubOnFree=1"`
 	if !strings.Contains(regCross, wantPerDev) {
 		t.Fatalf("expected merged per-device line %q, got:\n%s", wantPerDev, regCross)
 	}
-	if strings.Count(regCross, "pci=0000:04:00.0") != 1 {
-		t.Fatalf("duplicate pci=0000:04:00.0 clause in:\n%s", regCross)
+	if strings.Count(regCross, "pci=0000:03:00.0") != 1 || strings.Count(regCross, "pci=0000:04:00.0") != 1 {
+		t.Fatalf("duplicate pci= clause in:\n%s", regCross)
 	}
 	foundForceWarn := false
 	for _, w := range mpRes.Warnings {

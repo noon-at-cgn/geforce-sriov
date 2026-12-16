@@ -155,9 +155,17 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 		return CheckResult{Ready: false, ExitCode: ExitRefused, Items: items}
 	}
 	bootBDFs := make(map[devices.BDF]bool)
+	drvCards := make([]driver.CardInfo, 0, len(cfg.BDFs))
 	for _, pf := range cfg.BDFs {
-		if card := activate.InspectCard(h, pf); card.Present && card.BootVGA {
-			bootBDFs[pf] = true
+		if card := activate.InspectCard(h, pf); card.Present {
+			if card.BootVGA {
+				bootBDFs[pf] = true
+			}
+			drvCards = append(drvCards, driver.CardInfo{
+				BDF:       pf,
+				Device:    card.Device,
+				IsBootGPU: card.BootVGA,
+			})
 		}
 	}
 	if err := cfg.ValidateForHost(bootBDFs); err != nil {
@@ -220,16 +228,39 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 	kver, _ := h.KernelRelease()
 	rec, hasRec := loadBuildRecord(h, kver)
 	drifted, reason := detectModuleDrift(h, kver, rec, hasRec)
+	stalePatches := false
+	staleReason := ""
+	if !drifted && hasRec && !opts.DaemonReady {
+		stalePatches, staleReason = driver.CheckBuildRecordPatchStaleness(rec)
+	}
 	if drifted {
 		fail("driver-module", reason, "sudo geforce-sriov rebuild")
 	} else if nvidiaLoaded && hasRec && rec.ModuleBuildID != "" {
 		if liveID := driver.ReadLiveModuleBuildID(h, "nvidia"); liveID != "" && !strings.EqualFold(liveID, rec.ModuleBuildID) {
 			fail("driver-module", "loaded nvidia.ko build-id differs from the installed patched driver (reboot required)", "sudo reboot")
+		} else if stalePatches {
+			items = append(items, CheckItem{
+				OK:      false,
+				Warn:    true,
+				Subject: "driver-module",
+				Detail:  staleReason,
+				Fix:     "sudo geforce-sriov rebuild",
+			})
 		} else {
 			add(true, "driver-module", fmt.Sprintf("nvidia.ko matches build record for %s", kver), "")
 		}
 	} else if hasRec {
-		add(true, "driver-module", fmt.Sprintf("nvidia.ko matches build record for %s", kver), "")
+		if stalePatches {
+			items = append(items, CheckItem{
+				OK:      false,
+				Warn:    true,
+				Subject: "driver-module",
+				Detail:  staleReason,
+				Fix:     "sudo geforce-sriov rebuild",
+			})
+		} else {
+			add(true, "driver-module", fmt.Sprintf("nvidia.ko matches build record for %s", kver), "")
+		}
 	} else {
 		add(true, "driver-module", "no build record present", "")
 	}
@@ -288,9 +319,14 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 		targetBDFs = []devices.BDF{*filterBDF}
 	}
 
+	var displayAllowed map[devices.BDF]bool
 	if !opts.DaemonReady {
+		displayAllowed = driver.ResolveDisplayAllowedGPUs(h, cfg, drvCards)
 		checkIOMMUAndACS(h, targetBDFs, &items, &failed)
 		checkSingleGPUReBAR(h, cfg, targetBDFs, &items)
+		if nvidiaLoaded {
+			checkHeadlessCHIDSuppression(h, cfg, targetBDFs, displayAllowed, &items)
+		}
 	}
 
 	for _, pf := range targetBDFs {
@@ -359,6 +395,10 @@ func EvaluateCheck(ctx context.Context, h sys.Host, opts CheckOptions) CheckResu
 
 		mixedTypes := cfg.VFTypesFor(pf)
 		cardType := cfg.TypeFor(pf)
+
+		if !opts.DaemonReady {
+			checkHostUseCHIDContention(h, cfg, pf, card.Device, vfs, wantVFs, mixedTypes, cardType, displayAllowed, &items)
+		}
 
 		// Verify vGPU heterogeneous mixed-size mode (via nvidia-smi -q first) is active when vf_types is configured.
 		if !opts.DaemonReady && len(mixedTypes) > 0 && nvidiaLoaded {
@@ -937,4 +977,261 @@ func checkLegacyVGPUDDropIns(h sys.Host, items *[]CheckItem) {
 			}
 		}
 	}
+}
+
+func checkHeadlessCHIDSuppression(h sys.Host, cfg config.Config, targetBDFs []devices.BDF, displayAllowed map[devices.BDF]bool, items *[]CheckItem) {
+	globalRaw, perDevRaw, available := readLiveNvidiaRegistryDwords(h)
+	if !available {
+		return
+	}
+	globalDwords := parseRegistryDwordMap(globalRaw)
+	perDevDwords := parsePerDeviceRegistryDwords(perDevRaw)
+
+	fix := "run 'sudo geforce-sriov setup --skip-driver' and reboot"
+	if sys.IsUnraid(h) {
+		fix = "run 'geforce-sriov setup --skip-driver && geforce-sriov unraid sync' and reboot"
+	}
+
+	effectiveDword := func(pf devices.BDF, key string) (uint64, bool) {
+		lk := strings.ToLower(key)
+		if m, ok := perDevDwords[pf]; ok {
+			if v, ok := m[lk]; ok {
+				return v, true
+			}
+		}
+		v, ok := globalDwords[lk]
+		return v, ok
+	}
+
+	for _, pf := range targetBDFs {
+		if !driver.ShouldSuppressHostPFChannels(pf, cfg, displayAllowed) {
+			continue
+		}
+		rcVal, rcSet := effectiveDword(pf, "RmRcWatchdog")
+		scrubVal, scrubSet := effectiveDword(pf, "RMDisableScrubOnFree")
+		if rcSet && rcVal == 0 && scrubSet && scrubVal != 0 {
+			continue
+		}
+		*items = append(*items, CheckItem{
+			OK:      false,
+			Warn:    true,
+			Subject: pf.String() + "-chid",
+			Detail:  "headless vGPU PF is missing live RmRcWatchdog=0 and/or RMDisableScrubOnFree=1 in /proc/driver/nvidia/params (host RM channels can exhaust CHIDs with NV_ERR_NO_MEMORY 0x51 on full-capacity or mixed-size layouts)",
+			Fix:     fix,
+		})
+	}
+}
+
+func readLiveNvidiaRegistryDwords(h sys.Host) (globalRaw, perDevRaw string, available bool) {
+	sawPerDev := false
+	if raw, err := h.ReadFile(h.ProcPath("driver", "nvidia", "params")); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if val, ok := strings.CutPrefix(trimmed, "RegistryDwordsPerDevice:"); ok {
+				available = true
+				sawPerDev = true
+				perDevRaw = unquoteNvidiaParamValue(val)
+			} else if val, ok := strings.CutPrefix(trimmed, "RegistryDwords:"); ok {
+				available = true
+				globalRaw = unquoteNvidiaParamValue(val)
+			}
+		}
+	}
+	if !sawPerDev {
+		if val, err := sys.ReadTrimmed(h, h.SysfsPath("module", "nvidia", "parameters", "NVreg_RegistryDwordsPerDevice")); err == nil {
+			available = true
+			perDevRaw = unquoteNvidiaParamValue(val)
+		}
+	}
+	if globalRaw == "" {
+		if val, err := sys.ReadTrimmed(h, h.SysfsPath("module", "nvidia", "parameters", "NVreg_RegistryDwords")); err == nil {
+			available = true
+			globalRaw = unquoteNvidiaParamValue(val)
+		}
+	}
+	return globalRaw, perDevRaw, available
+}
+
+func unquoteNvidiaParamValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+func stripRegistrySpaces(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
+func parseRegistryDwordMap(raw string) map[string]uint64 {
+	clean := stripRegistrySpaces(raw)
+	if clean == "" {
+		return nil
+	}
+	out := make(map[string]uint64)
+	for _, tok := range strings.Split(clean, ";") {
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok || k == "" || v == "" || strings.Contains(v, "=") {
+			continue
+		}
+		if n, err := strconv.ParseUint(v, 0, 64); err == nil {
+			out[strings.ToLower(k)] = n
+		}
+	}
+	return out
+}
+
+func parsePerDeviceRegistryDwords(raw string) map[devices.BDF]map[string]uint64 {
+	clean := stripRegistrySpaces(raw)
+	if clean == "" {
+		return nil
+	}
+	out := make(map[devices.BDF]map[string]uint64)
+	var curBDF *devices.BDF
+	for _, tok := range strings.Split(clean, ";") {
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok || k == "" || v == "" || strings.Contains(v, "=") {
+			continue
+		}
+		if strings.EqualFold(k, "pci") {
+			if bdf, valid := parseNvidiaPerDevicePCI(v); valid {
+				b := bdf
+				curBDF = &b
+			} else {
+				curBDF = nil
+			}
+			continue
+		}
+		if curBDF == nil {
+			continue
+		}
+		if n, err := strconv.ParseUint(v, 0, 64); err == nil {
+			m := out[*curBDF]
+			if m == nil {
+				m = make(map[string]uint64)
+				out[*curBDF] = m
+			}
+			m[strings.ToLower(k)] = n
+		}
+	}
+	return out
+}
+
+func parseNvidiaPerDevicePCI(s string) (devices.BDF, bool) {
+	parts := strings.Split(s, ":")
+	var domStr, busStr, slotFunc string
+	switch len(parts) {
+	case 2:
+		domStr = "0"
+		busStr = parts[0]
+		slotFunc = parts[1]
+	case 3:
+		domStr = parts[0]
+		busStr = parts[1]
+		slotFunc = parts[2]
+	default:
+		return devices.BDF{}, false
+	}
+	slotStr := slotFunc
+	funcStr := "0"
+	if sl, fn, hasDot := strings.Cut(slotFunc, "."); hasDot {
+		slotStr = sl
+		funcStr = fn
+	}
+	dom, err := strconv.ParseUint(domStr, 16, 32)
+	if err != nil || dom > 0xffff {
+		return devices.BDF{}, false
+	}
+	bus, err := strconv.ParseUint(busStr, 16, 8)
+	if err != nil {
+		return devices.BDF{}, false
+	}
+	slot, err := strconv.ParseUint(slotStr, 16, 8)
+	if err != nil || slot > 0x1f {
+		return devices.BDF{}, false
+	}
+	fn, err := strconv.ParseUint(funcStr, 16, 8)
+	if err != nil || fn > 0x7 {
+		return devices.BDF{}, false
+	}
+	return devices.BDF{
+		Domain: uint32(dom),
+		Bus:    uint8(bus),
+		Slot:   uint8(slot),
+		Func:   uint8(fn),
+	}, true
+}
+
+func checkHostUseCHIDContention(h sys.Host, cfg config.Config, pf devices.BDF, dev devices.Device, vfs []devices.BDF, wantVFs int, mixedTypes []int, cardType int, displayAllowed map[devices.BDF]bool, items *[]CheckItem) {
+	if driver.ShouldSuppressHostPFChannels(pf, cfg, displayAllowed) || len(mixedTypes) > 0 || wantVFs <= 0 {
+		return
+	}
+	if cardType <= 0 {
+		cardType = firstActiveVFType(h, pf)
+	}
+	if cardType <= 0 {
+		return
+	}
+	maxInst := readVGPUMaxInstances(h, cfg, pf, dev, vfs, cardType)
+	if maxInst <= 0 || (maxInst&(maxInst-1)) != 0 || wantVFs < maxInst {
+		return
+	}
+	fix := "leave 1 VF unused, select a non-power-of-2 profile, or disable host display/CUDA on this GPU ('--host-display off --host-cuda off')"
+	if maxInst == 1 {
+		fix = "set host_display=off and host_cuda=off ('--host-display off --host-cuda off') on this GPU"
+	}
+	*items = append(*items, CheckItem{
+		OK:      false,
+		Warn:    true,
+		Subject: pf.String() + "-chid",
+		Detail:  fmt.Sprintf("host display/CUDA is active on %s with full-capacity power-of-2 profile type %d (%d/%d VFs); host channels occupy CHID 0 and can cause the last VM to fail with NV_ERR_NO_MEMORY (0x51)", pf, cardType, wantVFs, maxInst),
+		Fix:     fix,
+	})
+}
+
+func readVGPUMaxInstances(h sys.Host, cfg config.Config, pf devices.BDF, dev devices.Device, vfs []devices.BDF, typeID int) int {
+	typeDir := "nvidia-" + strconv.Itoa(typeID)
+	candidates := make([]devices.BDF, 0, 1+len(vfs))
+	candidates = append(candidates, pf)
+	candidates = append(candidates, vfs...)
+	for _, d := range candidates {
+		p := h.SysfsPath("bus", "pci", "devices", d.String(), "mdev_supported_types", typeDir, "description")
+		if raw, err := h.ReadFile(p); err == nil {
+			if n := parseMaxInstancesFromDesc(string(raw)); n > 0 {
+				return n
+			}
+		}
+	}
+	// Fallback for VFIO-v2 / R620 hosts without legacy mdev_supported_types:
+	// resolve max_instance from vgpuConfig.xml (with per-card subsystem matching).
+	if n := vm.LookupVGPUMaxInstancesFromXML(h, pf, dev, typeID); n > 0 {
+		return n
+	}
+	for _, offer := range vm.ListOfferedTypes(h, cfg, vm.CardVFs{PF: pf, Device: dev, VFs: vfs}) {
+		if offer.ID == typeID && offer.MaxPerCard > 0 {
+			return offer.MaxPerCard
+		}
+	}
+	return 0
+}
+
+func parseMaxInstancesFromDesc(desc string) int {
+	for _, tok := range strings.FieldsFunc(desc, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok || strings.ToLower(k) != "max_instance" {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return 0
 }

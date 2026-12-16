@@ -31,7 +31,7 @@ command -v kernel-install >/dev/null 2>&1 || { echo 'FAIL: kernel-install is not
 S=/opt/gs
 state=/var/lib/geforce-sriov
 ver=$(sed -n 's/^VERSION := //p' /src/Makefile 2>/dev/null)
-[ -n "$ver" ] || ver=0.6.4
+[ -n "$ver" ] || ver=0.6.5
 K=6.99.1-1.fc42.x86_64
 mkdir -p "$S/bin" "$state" /etc/kernel/install.d /usr/local/bin "/lib/modules/$K/build" /boot
 : >/var/log/gs-calls

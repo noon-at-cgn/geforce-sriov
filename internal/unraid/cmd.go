@@ -192,6 +192,9 @@ func cmdBuild(ctx context.Context, h sys.Host, patcher driver.Patcher, args []st
 	if !opts.DryRun {
 		fmt.Fprintf(stdout, "Unraid build complete (%s, kernel %s, bundle %s, sha256=%s, synced=%t).\n",
 			res.Mode, res.Kernel, res.BundlePath, res.BundleSHA256, res.Synced)
+		if isKernelModuleLoaded(h, "nvidia") {
+			fmt.Fprintln(stdout, "Note: nvidia is currently loaded; reboot Unraid to activate the updated kernel modules and modprobe settings.")
+		}
 	}
 	return exitOK
 }
@@ -305,8 +308,29 @@ func cmdImport(ctx context.Context, h sys.Host, args []string, stdout, stderr io
 	if !opts.DryRun {
 		fmt.Fprintf(stdout, "Imported %d file(s) for kernel %s (sha256=%s, flash synced=%t).\n",
 			res.Extracted, res.Kernel, res.SHA256, res.Synced)
+		if isKernelModuleLoaded(h, "nvidia") {
+			fmt.Fprintln(stdout, "Note: nvidia is currently loaded; reboot Unraid to activate the updated kernel modules and modprobe settings.")
+		}
 	}
 	return exitOK
+}
+
+func isKernelModuleLoaded(h sys.Host, name string) bool {
+	if h == nil {
+		return false
+	}
+	data, err := h.ReadFile(h.ProcPath("modules"))
+	if err != nil {
+		return false
+	}
+	alt := strings.ReplaceAll(name, "-", "_")
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && (fields[0] == name || fields[0] == alt) {
+			return true
+		}
+	}
+	return false
 }
 
 func cmdStatus(h sys.Host, args []string, stdout, stderr io.Writer) int {

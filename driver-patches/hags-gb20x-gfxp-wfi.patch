@@ -34,7 +34,7 @@
 #   2=force WFI fallback for A/B testing, 0=off; writable 0644 in /sys/module/nvidia/parameters/)
 --- a/nvidia/nv.c
 +++ b/nvidia/nv.c
-@@ -2562,7 +2562,659 @@
+@@ -2562,7 +2562,675 @@
  
 +/* geforce-sriov: Blackwell GB20x PE_FIRO Real-GFXP tail-slice + WFI fallback. */
 +static int gs_gb20x_gfxp_wfi = 1;
@@ -67,6 +67,7 @@
 +#define GS_GFXP_ROUTE_TYPE_CHANNEL             0x2U
 +#define GS_GFXP_VA_LIMIT                       0x0003FFFFFFFFFFFFULL
 +#define GS_GFXP_CACHE_SLOTS                    32U
++#define GS_GFXP_CTX_BUF_INVALID_SIZE           0xFFFFFFFFU
 +
 +typedef struct {
 +    NvU32 hClient;
@@ -364,11 +365,12 @@
 +        {
 +            NvU32 p_sz = info->gr[idx].engine[GS_GFXP_ENG_ID_PREEMPT].size;
 +            NvU32 s_sz = info->gr[idx].engine[GS_GFXP_ENG_ID_SETUP].size;
-+            if (p_sz > 0U && s_sz > 0U)
++            if (p_sz > 0U && p_sz != GS_GFXP_CTX_BUF_INVALID_SIZE &&
++                s_sz > 0U && s_sz != GS_GFXP_CTX_BUF_INVALID_SIZE)
 +            {
 +                NvU32 al = gs_sanitize_setup_align(info->gr[idx].engine[GS_GFXP_ENG_ID_SETUP].alignment);
 +                NvU64 o64 = gs_align_up_u64((NvU64)p_sz, (NvU64)al);
-+                if (o64 >= p_sz && o64 <= 0xFFFFFFFFULL)
++                if (o64 >= p_sz && o64 < 0xFFFFFFFFULL)
 +                {
 +                    *out_off   = (NvU32)o64;
 +                    *out_align = al;
@@ -386,11 +388,12 @@
 +            NvU32 s_sz = info->gr[g].engine[GS_GFXP_ENG_ID_SETUP].size;
 +            NvU32 al, off32;
 +            NvU64 o64;
-+            if (p_sz == 0U || s_sz == 0U)
++            if (p_sz == 0U || p_sz == GS_GFXP_CTX_BUF_INVALID_SIZE ||
++                s_sz == 0U || s_sz == GS_GFXP_CTX_BUF_INVALID_SIZE)
 +                continue;
 +            al = gs_sanitize_setup_align(info->gr[g].engine[GS_GFXP_ENG_ID_SETUP].alignment);
 +            o64 = gs_align_up_u64((NvU64)p_sz, (NvU64)al);
-+            if (o64 < p_sz || o64 > 0xFFFFFFFFULL)
++            if (o64 < p_sz || o64 >= 0xFFFFFFFFULL)
 +            {
 +                found = NV_FALSE;
 +                break;
@@ -475,13 +478,16 @@
 +        NvU32 s_al;
 +        NvU64 off64, pad64, s_sz_aligned;
 +
-+        if (orig_p == 0U || s_sz == 0U)
++        if (orig_p == 0U || orig_p == GS_GFXP_CTX_BUF_INVALID_SIZE ||
++            s_sz == 0U || s_sz == GS_GFXP_CTX_BUF_INVALID_SIZE)
 +            continue;
 +
 +        s_al         = gs_sanitize_setup_align(info->gr[g].engine[GS_GFXP_ENG_ID_SETUP].alignment);
 +        off64        = gs_align_up_u64((NvU64)orig_p, (NvU64)s_al);
 +        s_sz_aligned = gs_align_up_u64((NvU64)s_sz, 0x1000ULL);
-+        if (off64 < orig_p || s_sz_aligned < s_sz || off64 > (0xFFFFFFFFULL - s_sz_aligned))
++        if (off64 < orig_p || s_sz_aligned < s_sz ||
++            s_sz_aligned >= 0xFFFFFFFFULL ||
++            off64 >= (0xFFFFFFFFULL - s_sz_aligned))
 +            continue;
 +        pad64 = off64 + s_sz_aligned;
 +
@@ -640,20 +646,30 @@
 +                rmapi_op.control.paramsSize = sizeof(mod);
 +                rm_kernel_rmapi_op(sp, &rmapi_op);
 +
-+                ctl->status = rmapi_op.control.status;
-+                *out_status = 0;
++                if (rmapi_op.control.status == NV_OK)
 +                {
-+                    long hits = atomic_long_inc_return(&gs_gb20x_gfxp_slice_hits);
-+                    printk_ratelimited(KERN_INFO
-+                        "NVRM: gs_gb20x_gfxp_wfi: real_gfxp tail-sliced PE_FIRO vMemPtrs[8]=0x%llx "
-+                        "(vMemPtrs[0]=0x%llx + 0x%x) keeping GFXP mode=1 "
-+                        "(real_gfxp=%ld, wfi_fallback=%ld, gpuId=0x%x, hClient=0x%x, hChannel=0x%x, status=0x%x)\n",
-+                        (unsigned long long)setup_va,
-+                        (unsigned long long)orig.vMemPtrs[GS_GFXP_BUF_MAIN], pe_off,
-+                        hits, atomic_long_read(&gs_gb20x_gfxp_wfi_hits),
-+                        gpu_id, orig.hClient, orig.hChannel, ctl->status);
++                    ctl->status = NV_OK;
++                    *out_status = 0;
++                    {
++                        long hits = atomic_long_inc_return(&gs_gb20x_gfxp_slice_hits);
++                        printk_ratelimited(KERN_INFO
++                            "NVRM: gs_gb20x_gfxp_wfi: real_gfxp tail-sliced PE_FIRO vMemPtrs[8]=0x%llx "
++                            "(vMemPtrs[0]=0x%llx + 0x%x) keeping GFXP mode=1 "
++                            "(real_gfxp=%ld, wfi_fallback=%ld, gpuId=0x%x, hClient=0x%x, hChannel=0x%x, status=0x%x)\n",
++                            (unsigned long long)setup_va,
++                            (unsigned long long)orig.vMemPtrs[GS_GFXP_BUF_MAIN], pe_off,
++                            hits, atomic_long_read(&gs_gb20x_gfxp_wfi_hits),
++                            gpu_id, orig.hClient, orig.hChannel, ctl->status);
++                    }
++                    return NV_TRUE;
 +                }
-+                return NV_TRUE;
++
++                printk_ratelimited(KERN_WARNING
++                    "NVRM: gs_gb20x_gfxp_wfi: real_gfxp 0x20801211 failed (status=0x%x, vMemPtrs[8]=0x%llx, "
++                    "gpuId=0x%x, hClient=0x%x, hChannel=0x%x) - retrying with WFI fallback\n",
++                    rmapi_op.control.status, (unsigned long long)setup_va,
++                    gpu_id, orig.hClient, orig.hChannel);
++                /* Fall through to WFI downgrade (orig is unmodified). */
 +            }
 +        }
 +    }
@@ -694,7 +710,7 @@
      struct file *file,
      unsigned int cmd,
      unsigned long i_arg)
-@@ -2684,6 +3336,12 @@
+@@ -2684,6 +3352,12 @@
          goto done;
      }
  

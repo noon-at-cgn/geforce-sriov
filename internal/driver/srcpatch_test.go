@@ -933,6 +933,7 @@ func TestSrcPatch_ComputeSourcePatchesHashTracksWaveB(t *testing.T) {
 
 	for _, patchName := range []string{
 		"sriov-suspend-guard.patch",
+		"isr-bh-mutex-guard.patch",
 		"drm-vblank-irqsave.patch",
 		"drm-dumb-sysmem-fallback.patch",
 	} {
@@ -1053,6 +1054,9 @@ func TestSrcPatch_OptionalKbuildCompile(t *testing.T) {
 			}
 			if err := ApplyEmbeddedPatch(h, workDir, "os-free-mem-vmalloc-guard.patch", nil); err != nil {
 				t.Fatalf("os-free-mem-vmalloc-guard.patch: %v", err)
+			}
+			if err := ApplyEmbeddedPatch(h, workDir, "isr-bh-mutex-guard.patch", nil); err != nil {
+				t.Fatalf("isr-bh-mutex-guard.patch: %v", err)
 			}
 			if err := ApplyVirtfnPMShutdownGuard(h, workDir); err != nil {
 				t.Fatalf("ApplyVirtfnPMShutdownGuard: %v", err)

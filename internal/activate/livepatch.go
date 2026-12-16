@@ -158,6 +158,7 @@ func RunLivepatch(ctx context.Context, host sys.Host, cfg config.Config, opts Op
 	}
 
 	if opts.LoadDriver {
+		syncPreLoadModprobe(host, cfg, cards, opts)
 		if err := loadKernelModule(ctx, host, "nvidia", nil, opts); err != nil {
 			return err
 		}

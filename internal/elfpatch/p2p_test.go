@@ -173,6 +173,7 @@ func buildFullSynthetic620WithP2P() []byte {
 	addSyntheticBaseline620(b)
 	addSyntheticP2P(b)
 	addSyntheticConsumerPF(b, layoutR62070, false)
+	addSyntheticV065CPURM(b, layoutR62070)
 	return b.build()
 }
 

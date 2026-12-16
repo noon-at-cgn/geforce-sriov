@@ -52,6 +52,7 @@ type PatchSite struct {
 	site2FuncOffset    uint64
 	site2HasFuncOffset bool
 	site2OldBytes      []byte
+	zeroRelaFull       bool // zero r_info (sym=0, R_X86_64_NONE) and r_addend=0 so objtool ignores rewritten jmp/call sites
 	extraSites         []PatchSite
 }
 

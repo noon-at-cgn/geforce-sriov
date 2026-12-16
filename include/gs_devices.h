@@ -49,7 +49,7 @@
 #ifndef GS_DEVICES_H
 #define GS_DEVICES_H
 
-#define GS_VERSION		"0.6.4"
+#define GS_VERSION		"0.6.5"
 #define GS_VENDOR_NVIDIA	0x10deu
 
 /*

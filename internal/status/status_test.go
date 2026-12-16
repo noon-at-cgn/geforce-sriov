@@ -2955,6 +2955,102 @@ func TestStatusOneGPUP2PInactiveAndR580BlackwellWindowsVMNoFalseWarnings(t *test
 			}
 		}
 	})
+
+	t.Run("r620-blackwell-windows-vm-vf-hws-bar0-compat-gates-warning", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			param     string
+			present   bool
+			wantWarn  bool
+			wantLabel string
+		}{
+			{
+				name:      "compat-Y-no-warning",
+				param:     "Y\n",
+				present:   true,
+				wantWarn:  false,
+				wantLabel: "absent (not needed; host vf_hws_bar0_compat active)",
+			},
+			{
+				name:      "compat-1-no-warning",
+				param:     "1\n",
+				present:   true,
+				wantWarn:  false,
+				wantLabel: "absent (not needed; host vf_hws_bar0_compat active)",
+			},
+			{
+				name:      "compat-N-warns",
+				param:     "N\n",
+				present:   true,
+				wantWarn:  true,
+				wantLabel: "absent (not managed)",
+			},
+			{
+				name:      "compat-0-warns",
+				param:     "0\n",
+				present:   true,
+				wantWarn:  true,
+				wantLabel: "absent (not managed)",
+			},
+			{
+				name:      "compat-absent-warns",
+				present:   false,
+				wantWarn:  true,
+				wantLabel: "absent (not managed)",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHealthyTwoGPUHost()
+				h.AddFile("/sys/module/nvidia/version", "620.70.04\n")
+				if tc.present {
+					h.AddFile("/sys/module/nvidia_vgpu_vfio/parameters/vf_hws_bar0_compat", tc.param)
+				}
+				h.LookPaths["qm"] = "/usr/sbin/qm"
+				h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+					if name == "qm" && len(args) >= 3 && args[0] == "guest" && args[1] == "exec" {
+						return sys.ExecResult{
+							ExitCode: 0,
+							Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=1\nHwSchModeTarget=2\nRmDisableVgpuHwsBypass=absent\nRmDisableVgpuHwsBypassManaged=0\nBlackwell=1\nBlackwellMig=0\nAdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4Q\n"}`,
+						}, nil
+					}
+					return sys.ExecResult{ExitCode: 1}, nil
+				}
+
+				var out, errBuf bytes.Buffer
+				rc := RunStatusArgs(ctx, h, "0.6.5", []string{"--windows-vm", "210"}, &out, &errBuf)
+				if rc != ExitOK {
+					t.Fatalf("status --windows-vm rc=%d err=%s", rc, errBuf.String())
+				}
+				txt := out.String()
+				if !strings.Contains(txt, "RmDisableVgpuHwsBypass:  "+tc.wantLabel) {
+					t.Errorf("missing expected RmDisableVgpuHwsBypass line %q:\n%s", tc.wantLabel, txt)
+				}
+				hasWarn := strings.Contains(txt, "does not have RmDisableVgpuHwsBypass=1 (CUDA error 999 risk)")
+				if hasWarn != tc.wantWarn {
+					t.Errorf("CUDA error 999 warning=%v, want %v:\n%s", hasWarn, tc.wantWarn, txt)
+				}
+				if tc.wantWarn {
+					if strings.Contains(txt, "run install.cmd") {
+						t.Errorf("stale 'run install.cmd' hint must not appear for RmDisableVgpuHwsBypass:\n%s", txt)
+					}
+					if tc.present {
+						if !strings.Contains(txt, "enable nvidia_vgpu_vfio.vf_hws_bar0_compat=1") {
+							t.Errorf("expected explicit-off hint to mention vf_hws_bar0_compat=1:\n%s", txt)
+						}
+					} else {
+						if !strings.Contains(txt, "sudo geforce-sriov rebuild") {
+							t.Errorf("expected absent-param hint to mention host rebuild:\n%s", txt)
+						}
+					}
+				}
+				if !tc.wantWarn && !strings.Contains(txt, windowsHAGSOnGuestWideSentence) {
+					t.Errorf("expected guest-wide HAGS sentence when vf_hws_bar0_compat active:\n%s", txt)
+				}
+			})
+		}
+	})
 }
 
 func TestStatusVerbose_AdaARIActiveMaxVFsAndVFCount(t *testing.T) {

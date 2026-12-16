@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov 0.6.4 top-level build (static Go CLI + minimal C hook/livepatch).
+# geforce-sriov 0.6.5 top-level build (static Go CLI + minimal C hook/livepatch).
 
-VERSION := 0.6.4
+VERSION := 0.6.5
 
 GO      ?= go
 GOOS    ?= linux

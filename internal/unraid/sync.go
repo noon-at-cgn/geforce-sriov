@@ -1635,6 +1635,32 @@ func Import(ctx context.Context, h sys.Host, bundlePath string, opts ImportOptio
 		_, _ = h.Run(ctx, "ldconfig")
 	}
 
+	// Refresh /etc/modprobe.d/geforce-sriov-registry.conf (and its USB flash
+	// mirror unless --no-sync is set) when /etc/geforce-sriov/config is present
+	// so Unraid Docker upgrades pick up updated per-device registry dwords before Sync().
+	if cfgData, cerr := h.ReadFile(rootRel(h, config.DefaultConfigPath)); cerr == nil {
+		parsed, perr := config.Parse(cfgData)
+		if perr != nil {
+			fmt.Fprintf(opts.ErrOut, "geforce-sriov unraid import: warning: parse %s: %v\n", config.DefaultConfigPath, perr)
+		} else if len(parsed.Config.BDFs) > 0 {
+			scannedCards := loadBuildCards(h, "")
+			var mpRes *driver.ModprobeResult
+			var serr error
+			if opts.NoSync {
+				mpRes, serr = driver.SyncRegistryModprobeLocal(h, parsed.Config, scannedCards...)
+			} else {
+				mpRes, serr = driver.SyncRegistryModprobe(h, parsed.Config, scannedCards...)
+			}
+			if serr != nil {
+				fmt.Fprintf(opts.ErrOut, "geforce-sriov unraid import: warning: sync %s: %v\n", driver.ModprobeRegistryPath, serr)
+			} else if mpRes != nil {
+				for _, w := range mpRes.Warnings {
+					fmt.Fprintf(opts.ErrOut, "geforce-sriov unraid import: warning: %s\n", w)
+				}
+			}
+		}
+	}
+
 	if !opts.NoSync {
 		if fi, err := h.Stat(rootRel(h, "/boot/config")); err == nil && fi.IsDir() {
 			if _, serr := Sync(ctx, h, SyncOptions{

@@ -71,6 +71,7 @@ To move from R580 (19.x) to R620 (21.x), or to a newer minor release:
   sudo make install
   sudo geforce-sriov setup
   ```
+- **Within 0.6.x on Unraid:** unpack the release tarball, update the binary with `geforce-sriov unraid install --src .`, rebuild the bundle with `geforce-sriov unraid build`, and reboot Unraid. See [Upgrading geforce-sriov on Unraid](unraid.md#upgrading-geforce-sriov-on-unraid).
 - **From 0.5.x to 0.6.x:** `0.6.x` replaces the 0.5.x C binaries and shell scripts (`geforce-sriov-driver`, `geforce-sriov-patch`) with a single Go binary. Uninstall 0.5.x first:
   ```sh
   # Stop all vGPU VMs, then:

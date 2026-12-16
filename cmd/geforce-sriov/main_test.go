@@ -949,6 +949,23 @@ const fakeMainNVC = "" +
 	"    }\n" +
 	"}\n" +
 	"\n" +
+	"static void\n" +
+	"nvidia_isr_bh_unlocked(\n" +
+	"    void * args\n" +
+	")\n" +
+	"{\n" +
+	"    status = os_acquire_mutex(nvl->isr_bh_unlocked_mutex);\n" +
+	"    if (status != NV_OK)\n" +
+	"    {\n" +
+	"        nv_printf(NV_DBG_ERRORS, \"NVRM: %s: Unable to take bottom_half mutex!\\n\",\n" +
+	"                  __FUNCTION__);\n" +
+	"        WARN_ON(1);\n" +
+	"    }\n" +
+	"\n" +
+	"    sp = nvl->sp[NV_DEV_STACK_ISR_BH_UNLOCKED];\n" +
+	"    os_release_mutex(nvl->isr_bh_unlocked_mutex);\n" +
+	"}\n" +
+	"\n" +
 	"static NV_STATUS\n" +
 	"nv_pm_helper(void)\n" +
 	"{\n" +

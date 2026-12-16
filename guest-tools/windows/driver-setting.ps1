@@ -9,9 +9,9 @@
 # restarted. apply works while the device shows Code 43. uninstall.cmd offers to remove the value (Invoke-GspRemove); without
 # it the adapter shows Code 43 again.
 # On a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver (standard time-sliced and MIG-backed profiles alike),
-# install.ps1 also enables hardware-accelerated GPU scheduling (HwSchMode=2) and sets the CPU-serviced
-# scheduling flag (RmDisableVgpuHwsBypass=1) via Invoke-HagsApply. The previous values are saved once;
-# uninstall puts them back (Invoke-HagsRestore).
+# install.ps1 also enables hardware-accelerated GPU scheduling (HwSchMode=2) via Invoke-HagsApply. The previous
+# value is saved once; uninstall puts it back (Invoke-HagsRestore). Older 0.6.0-0.6.4 installs also set
+# RmDisableVgpuHwsBypass=1; upgrading to 0.6.5+ or uninstalling restores any tool-managed legacy entry.
 param(
 	[ValidateSet('apply', 'status')][string]$Action,
 	[switch]$ForcePatch,
@@ -23,15 +23,18 @@ $SVC = 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm'
 $CLASS = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'   # the display adapter class
 # GPU scheduling on a Blackwell vGPU with a 21.x driver (both standard time-sliced and MIG-backed profiles):
 # Keep hardware-accelerated GPU scheduling on (HwSchMode=2), enabling DLSS Frame Generation and Windows 11
-# desktop stability when paired with the host's GB20x GFXP-to-WFI guard, alongside RmDisableVgpuHwsBypass=1
-# so compute scheduling routes through the host's CPU vGPU plugin.
-# Windows and the driver read both at boot, so a change needs a restart.
+# desktop stability when paired with the host's GB20x GFXP preemption fix and VF BAR0 HWS responder.
+# Windows reads HwSchMode at boot, so a change needs a restart.
 $HAGS_VALUES = @(
 	[pscustomobject]@{ Key = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Value = 2 }
+)
+# Legacy scheduling values written by 0.6.0-0.6.4 guest tools. Retained here so upgrading to 0.6.5+ or
+# uninstalling a 0.6.0-0.6.4 hags.xml restores any tool-managed value cleanly instead of orphaning it.
+$HAGS_LEGACY_VALUES = @(
 	[pscustomobject]@{ Key = "$SVC\Parameters"; Name = 'RmDisableVgpuHwsBypass'; Value = 1 }
 )
-$HAGS_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling on (HwSchMode=2) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
-$HAGS_OFF_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
+$HAGS_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling on (HwSchMode=2) because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
+$HAGS_OFF_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
 function Get-RegVal($path, $name) { (Get-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue).$name }
 function Set-RegVal($path, $name, $value, $type) {
 	if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }   # only for a missing key: -Force on an existing key clears its subkeys
@@ -332,13 +335,21 @@ function Get-RegTyped($path, $name) {   # Kind and raw Value, or nothing when th
 		}
 	} finally { $key.Dispose() }
 }
-function Get-HagsCurrent { $c = @{}; foreach ($v in $HAGS_VALUES) { $c[$v.Name] = Get-RegTyped $v.Key $v.Name }; $c }
+function Get-HagsCurrent($values = $HAGS_VALUES) { $c = @{}; foreach ($v in $values) { $c[$v.Name] = Get-RegTyped $v.Key $v.Name }; $c }
 function Test-HagsValue($v, $cur) { $null -ne $cur -and $cur.Kind -eq 'DWord' -and $cur.Value -eq $v.Value }
 function Test-HagsSet($current, $values = $HAGS_VALUES) { -not @($values | Where-Object { -not (Test-HagsValue $_ $current[$_.Name]) }).Count }
-function Get-HagsAction($needed, $undo, $recorded, $current, $values = $HAGS_VALUES) {
+function Test-HagsLegacyRecorded($record = (Get-HagsRecord)) {
+	if (-not $record -or -not (Test-Path -LiteralPath $record)) { return $false }
+	$legacyNames = @($HAGS_LEGACY_VALUES | ForEach-Object { $_.Name })
+	foreach ($p in @(Import-Clixml -LiteralPath $record)) {
+		if ($legacyNames -contains $p.Name) { return $true }
+	}
+	$false
+}
+function Get-HagsAction($needed, $undo, $recorded, $current, $values = $HAGS_VALUES, $record = (Get-HagsRecord)) {
 	if ($undo) {
 		if ($recorded) { return 'restore' }
-	} elseif ($needed -and -not (Test-HagsSet $current $values)) { return 'apply' }
+	} elseif ($needed -and (-not (Test-HagsSet $current $values) -or ($recorded -and (Test-HagsLegacyRecorded $record)))) { return 'apply' }
 }
 function Get-HagsExpectedValue($v, $savedEntry) {
 	$target = Get-ObjProp $savedEntry 'Target'
@@ -363,56 +374,98 @@ function Save-HagsRecord($record, $current, $values = $HAGS_VALUES) {
 		Move-Item -LiteralPath $part -Destination $record -Force
 	} finally { Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue }
 }
-function Update-HagsRecordTargets($record, $values) {   # preserve saved originals while updating Target when upgrading an older hags.xml record
+function Test-HagsPrevious($p, $cur) {   # the value reads as the saved one (Absent: no value)
+	if ($p.Kind -eq 'Absent') { return $null -eq $cur }
+	$null -ne $cur -and $cur.Kind -eq $p.Kind -and (@($cur.Value) -join "`n") -ceq (@($p.Value) -join "`n")
+}
+function Restore-HagsEntry($v, $p) {   # unchanged, kept (user-edited), restored, or failed
+	$expected = Get-HagsExpectedValue $v $p
+	$cur = Get-RegTyped $v.Key $v.Name
+	# Already equal to the saved previous value: skip writing and do not report as restored.
+	if (Test-HagsPrevious $p $cur) { return 'unchanged' }
+	# Read again: a value the user changed after the tools set it is the user's.
+	if (-not (Test-HagsValue $expected $cur)) { return 'kept' }
+	switch ($p.Kind) {
+		'Absent' { Remove-RegVal $v.Key $v.Name }
+		'Binary' { Set-RegVal $v.Key $v.Name ([byte[]]$p.Value) Binary }
+		'MultiString' { Set-RegVal $v.Key $v.Name ([string[]]$p.Value) MultiString }
+		default { Set-RegVal $v.Key $v.Name $p.Value $p.Kind }
+	}
+	if (Test-HagsPrevious $p (Get-RegTyped $v.Key $v.Name)) { 'restored' } else { 'failed' }
+}
+function Update-HagsRecordTargets($record, $values, $current = $null) {   # preserve saved originals while updating Target and retiring legacy entries on upgrade
+	$script:hagsLegacyRestored = @()
+	$script:hagsLegacyKept = @()
+	$script:hagsLegacyFailed = @()
 	$entries = @(Import-Clixml -LiteralPath $record)
+	$allValues = @($HAGS_VALUES) + @($HAGS_LEGACY_VALUES)
 	$changed = $false
-	$updated = foreach ($p in $entries) {
-		$v = $values | Where-Object Name -eq $p.Name
-		if (-not $v) { $p; continue }
-		$base = $HAGS_VALUES | Where-Object Name -eq $p.Name
+	$updated = @()
+	$seenNames = @{}
+	foreach ($p in $entries) {
+		if ($p.Name) { $seenNames[$p.Name] = $true }
+		$v = $values | Where-Object Name -eq $p.Name | Select-Object -First 1
+		if (-not $v) {
+			$lv = $HAGS_LEGACY_VALUES | Where-Object Name -eq $p.Name | Select-Object -First 1
+			if ($lv) {
+				switch (Restore-HagsEntry $lv $p) {
+					'restored' { $script:hagsLegacyRestored += $p.Name; $changed = $true }
+					'kept' { $script:hagsLegacyKept += $p.Name; $changed = $true }
+					'unchanged' { $changed = $true }
+					'failed' { $script:hagsLegacyFailed += $p.Name; $updated += $p }
+				}
+				continue
+			}
+			$updated += $p
+			continue
+		}
+		$base = $allValues | Where-Object Name -eq $p.Name | Select-Object -First 1
+		if (-not $base) { $base = $v }
 		$oldTarget = (Get-HagsExpectedValue $base $p).Value
 		if ($oldTarget -ne $v.Value -or $null -eq (Get-ObjProp $p 'Target')) {
 			$changed = $true
-			if ($p.Kind -eq 'Absent') { [pscustomobject]@{ Name = $p.Name; Kind = 'Absent'; Target = $v.Value } }
-			else { [pscustomobject]@{ Name = $p.Name; Kind = $p.Kind; Value = $p.Value; Target = $v.Value } }
-		} else { $p }
+			if ($p.Kind -eq 'Absent') { $updated += [pscustomobject]@{ Name = $p.Name; Kind = 'Absent'; Target = $v.Value } }
+			else { $updated += [pscustomobject]@{ Name = $p.Name; Kind = $p.Kind; Value = $p.Value; Target = $v.Value } }
+		} else { $updated += $p }
+	}
+	foreach ($v in $values) {
+		if (-not $seenNames.ContainsKey($v.Name)) {
+			$c = if ($null -ne $current) { $current[$v.Name] } else { Get-RegTyped $v.Key $v.Name }
+			$changed = $true
+			if (-not $c) { $updated += [pscustomobject]@{ Name = $v.Name; Kind = 'Absent'; Target = $v.Value } }
+			else { $updated += [pscustomobject]@{ Name = $v.Name; Kind = $c.Kind; Value = $c.Value; Target = $v.Value } }
+		}
 	}
 	if (-not $changed) { return }
+	if (-not $updated.Count) { Remove-Item -LiteralPath $record -ErrorAction SilentlyContinue; return }
 	$part = "$record.$([guid]::NewGuid().ToString('N')).part"
 	try {
 		$updated | Export-Clixml -LiteralPath $part
 		Move-Item -LiteralPath $part -Destination $record -Force
 	} finally { Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue }
 }
-function Invoke-HagsApply($record, $recorded, $current, $values = $HAGS_VALUES) {   # the names of the values that do not read back as set
+function Invoke-HagsApply($record, $recorded, $current, $values = $HAGS_VALUES) {   # the names of the values that do not read back as set (or legacy values that failed to restore)
+	$script:hagsLegacyRestored = @()
+	$script:hagsLegacyKept = @()
+	$script:hagsLegacyFailed = @()
 	# Save before writing, and only once: a second install must not save the tools' own values as the originals.
 	if (-not $recorded) { Save-HagsRecord $record $current $values }
-	else { Update-HagsRecordTargets $record $values }
+	else { Update-HagsRecordTargets $record $values $current }
 	foreach ($v in $values) { if (-not (Test-HagsValue $v $current[$v.Name])) { Set-RegVal $v.Key $v.Name $v.Value DWord } }
 	foreach ($v in $values) { if (-not (Test-HagsValue $v (Get-RegTyped $v.Key $v.Name))) { $v.Name } }
-}
-function Test-HagsPrevious($p, $cur) {   # the value reads as the saved one (Absent: no value)
-	if ($p.Kind -eq 'Absent') { return $null -eq $cur }
-	$null -ne $cur -and $cur.Kind -eq $p.Kind -and (@($cur.Value) -join "`n") -ceq (@($p.Value) -join "`n")
+	foreach ($n in $script:hagsLegacyFailed) { $n }
 }
 function Invoke-HagsRestore($record) {   # Restored, Kept (changed since the tools set it) and Failed (did not read back) value names
 	$r = [pscustomobject]@{ Restored = @(); Kept = @(); Failed = @() }
+	$allValues = @($HAGS_VALUES) + @($HAGS_LEGACY_VALUES)
 	foreach ($p in @(Import-Clixml -LiteralPath $record)) {
-		$v = $HAGS_VALUES | Where-Object Name -eq $p.Name
+		$v = $allValues | Where-Object Name -eq $p.Name | Select-Object -First 1
 		if (-not $v) { $r.Kept += $p.Name; continue }
-		$expected = Get-HagsExpectedValue $v $p
-		$cur = Get-RegTyped $v.Key $v.Name
-		# Already equal to the saved previous value: skip writing and do not report as restored.
-		if (Test-HagsPrevious $p $cur) { continue }
-		# Read again: a value the user changed after the tools set it is the user's.
-		if (-not (Test-HagsValue $expected $cur)) { $r.Kept += $p.Name; continue }
-		switch ($p.Kind) {
-			'Absent' { Remove-RegVal $v.Key $v.Name }
-			'Binary' { Set-RegVal $v.Key $v.Name ([byte[]]$p.Value) Binary }
-			'MultiString' { Set-RegVal $v.Key $v.Name ([string[]]$p.Value) MultiString }
-			default { Set-RegVal $v.Key $v.Name $p.Value $p.Kind }
+		switch (Restore-HagsEntry $v $p) {
+			'restored' { $r.Restored += $p.Name }
+			'kept' { $r.Kept += $p.Name }
+			'failed' { $r.Failed += $p.Name }
 		}
-		if (Test-HagsPrevious $p (Get-RegTyped $v.Key $v.Name)) { $r.Restored += $p.Name } else { $r.Failed += $p.Name }
 	}
 	if (-not $r.Failed.Count) { Remove-Item -LiteralPath $record }   # kept on a failure, so another uninstall can try again
 	$r
@@ -434,10 +487,20 @@ function Get-HagsStatus {
 	foreach ($v in $HAGS_VALUES) {
 		$exp = if ($saved -and $savedByName.ContainsKey($v.Name)) { Get-HagsExpectedValue $v $savedByName[$v.Name] } else { $v }
 		$expectedValues += $exp
-		$owner = if (-not $saved) { 'not managed by the tools' }
+		$owner = if (-not $saved -or -not $savedByName.ContainsKey($v.Name)) { 'not managed by the tools' }
 			elseif (Test-HagsValue $exp $current[$v.Name]) { 'set by the tools, previous value saved' }
 			else { 'changed since install, previous value saved' }
 		"$($v.Name)`: $(Format-HagsValue $current[$v.Name]); $owner"
+	}
+	foreach ($lv in $HAGS_LEGACY_VALUES) {
+		$cur = Get-RegTyped $lv.Key $lv.Name
+		$inRecord = $saved -and $savedByName.ContainsKey($lv.Name)
+		if ($null -eq $cur -and -not $inRecord) { continue }
+		$exp = if ($inRecord) { Get-HagsExpectedValue $lv $savedByName[$lv.Name] } else { $lv }
+		$owner = if (-not $inRecord) { 'not managed by the tools' }
+			elseif (Test-HagsValue $exp $cur) { 'set by the tools, previous value saved' }
+			else { 'changed since install, previous value saved' }
+		"$($lv.Name)`: $(Format-HagsValue $cur); $owner"
 	}
 	if ($saved -and (Test-HagsSet $current $expectedValues)) { Get-HagsSentenceForValues $expectedValues }
 }
@@ -467,15 +530,23 @@ function Invoke-GspApply([switch]$ForcePatch, [switch]$SkipHags, [switch]$Includ
 		$record = Get-HagsRecord
 		$recorded = Test-Path -LiteralPath $record
 		$current = Get-HagsCurrent
-		$hagsAction = Get-HagsAction $true $false $recorded $current $HAGS_VALUES
+		$hagsAction = Get-HagsAction $true $false $recorded $current $HAGS_VALUES $record
 		if ($hagsAction -eq 'apply') {
+			$wasSet = Test-HagsSet $current $HAGS_VALUES
 			$failed = @(Invoke-HagsApply $record $recorded $current $HAGS_VALUES)
 			if ($failed.Count) {
 				Write-Host "$($failed -join ' and ') did not read back as set, so Blackwell GPU scheduling is not configured. Run driver-setting.ps1 apply again."
 				return 1
 			}
-			Write-Host $HAGS_SENTENCE
-			Write-Host 'Restart Windows to apply HwSchMode=2 and RmDisableVgpuHwsBypass=1.'
+			if (-not $wasSet) {
+				Write-Host $HAGS_SENTENCE
+				if ($script:hagsLegacyRestored.Count) {
+					Write-Host "Restored legacy $($script:hagsLegacyRestored -join ', ')."
+				}
+				Write-Host 'Restart Windows to apply HwSchMode=2.'
+			} elseif ($script:hagsLegacyRestored.Count) {
+				Write-Host "Restored legacy $($script:hagsLegacyRestored -join ', '). Restart Windows to apply."
+			}
 		}
 	}
 	# a present device is restarted when its key or the service key changed, or it is not OK; one that cannot be restarted is not a

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: return early on os_acquire_mutex failure in nvidia_isr_bh_unlocked().
+#
+# Stock nvidia/nv.c logs a warning and WARN_ON(1) when os_acquire_mutex()
+# fails on nvl->isr_bh_unlocked_mutex, then falls through into the shared
+# NV_DEV_STACK_ISR_BH_UNLOCKED alt-stack without holding the mutex and calls
+# os_release_mutex() on an unheld mutex. Return immediately on acquisition
+# failure to protect alt-stack integrity and mutex ownership.
+--- a/nvidia/nv.c
++++ b/nvidia/nv.c
+@@ -3004,6 +3004,7 @@
+         nv_printf(NV_DBG_ERRORS, "NVRM: %s: Unable to take bottom_half mutex!\n",
+                   __FUNCTION__);
+         WARN_ON(1);
++        return;
+     }
+ 
+     sp = nvl->sp[NV_DEV_STACK_ISR_BH_UNLOCKED];
