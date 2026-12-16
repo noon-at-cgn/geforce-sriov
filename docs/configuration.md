@@ -22,8 +22,8 @@ All host, VM, rebuild, and patch operations live in one static Go binary: `gefor
 | Command | Root? | What it does |
 |---|---|---|
 | `geforce-sriov setup [opts]` | Yes | Interactive wizard or non-interactive host configuration and driver build |
-| `geforce-sriov status [-v] [--windows-vm ID] [--gpu ADDR]` | Optional | Short host/GPU/VF status (`-v` adds patch rows, per-card mechanism states, full checks) |
-| `geforce-sriov check [--gpu ADDR] [--daemon-ready]` | Optional | Read-only readiness check before starting VMs |
+| `geforce-sriov status [-v] [--windows-vm ID] [--gpu ADDR]` | Optional | Short host/GPU/VF status (warns on stale `nvidia.ko` patch specs; `-v` adds patch rows, per-card mechanism states, multi-line modprobe files, full checks) |
+| `geforce-sriov check [--gpu ADDR] [--daemon-ready]` | Optional | Read-only readiness check before starting VMs (including stale patch-spec and CHID checks) |
 | `geforce-sriov activate [opts]` | Yes | Load PCI helper/driver, enable VFs, configure types, VF BAR1, FPS cap, scheduler, display |
 | `geforce-sriov rebuild [--all \| --kernel REL] [--force] [--dry-run]` | Yes | Rebuild patched `nvidia.ko` for the running kernel, a named kernel, or all installed kernels with headers |
 | `geforce-sriov vm <list\|check\|attach\|detach\|iso\|types\|prepare-libvirt>` | Varies | Manage VM VF attachments, vGPU types, libvirt prepare hook, and guest-tools ISOs ([VMs](vms.md)) |
@@ -36,7 +36,7 @@ All host, VM, rebuild, and patch operations live in one static Go binary: `gefor
 
 | Command | Root? | What it does |
 |---|---|---|
-| `geforce-sriov livepatch [--load-driver] [--dry-run]` | Yes | Load the `geforce_sriov` PCI bus-ops helper (`pci_bus_set_ops()`, no `CONFIG_LIVEPATCH`; with `--load-driver`, runs boot auto-rebuild guard first) |
+| `geforce-sriov livepatch [--load-driver] [--dry-run]` | Yes | Load the `geforce_sriov` PCI bus-ops helper (`pci_bus_set_ops()`, no `CONFIG_LIVEPATCH`; with `--load-driver`, syncs `geforce-sriov-registry.conf` and runs boot auto-rebuild guard first) |
 | `geforce-sriov retype [VF_ADDR]` (alias: `capkeeper`) | Yes | Reset one idle VF or run the Proxmox/libvirt FRL and VF-BAR1 `vgpu_params` capkeeper |
 | `geforce-sriov patch <inspect\|apply\|revert\|ada\|p2p\|abi-check>` | No | Standalone ELF binary patcher and module ABI verifier ([Technical reference](technical-reference.md)) |
 | `geforce-sriov version` (`--version`, `-V`) | No | Print installed version |
@@ -87,7 +87,7 @@ Run `sudo geforce-sriov setup` again at any time to change settings, switch driv
 | `--download on\|off` | `on` (default) or `off` | Allow downloading matching `open-gpu-kernel-modules` and pinned `610.43.03` booter firmware sources over HTTPS |
 | `--mechanisms ADDR=MECHS` | `livepatch,identity,vfcount` or `none` | Force per-card mechanisms even when hardware skips them |
 | `-y`, `--yes` | flag | Run non-interactively (required when stdin is not a terminal) |
-| `--dry-run` | flag | Print the plan without changing the host |
+| `--dry-run` | flag | Print the plan (including `/etc/modprobe.d/geforce-sriov-registry.conf` preview and warnings) without changing the host |
 | `--accept-nvidia-license` | flag | Accept NVIDIA's driver license non-interactively |
 | `--skip-driver` | flag | Update config, units, and activation without rebuilding the host driver |
 | `--stop-display-manager` | flag | Stop `display-manager.service` during driver install/activation |
@@ -158,6 +158,9 @@ Mixed-size mode is refused when combined with any of the following:
 - `host_display=console` or `desktop` on the same boot GPU (same CHID 0 collision; on a multi-GPU host, another VM-only GPU can still use `vf_types`).
 - `scheduler=fixed-share` (NVIDIA R580 and R620 forbid `fixed-share` in heterogeneous mode; use `best-effort` or `equal-share`).
 
+> [!NOTE]
+> **Full-capacity power-of-2 profiles and host CHID reservation (Ampere, Ada, and Blackwell):** Exact-divisor profiles that fill 100% of a card's runlist slots (such as `1x16Q`, `2x8Q`, `4x4Q`, or `8x2Q`) and mixed-size `placementId=0` layouts leave zero spare channel IDs (`CHID`) on `GR0` and async `CE` runlists. For managed headless vGPU PFs (`host_display=off` and `host_cuda=off`) and mixed-size cards across Ampere, Ada, and Blackwell, `geforce-sriov` writes per-device `RmRcWatchdog=0;RMDisableScrubOnFree=1` in `/etc/modprobe.d/geforce-sriov-registry.conf` so host RM does not occupy `CHID 0`. When `host_display!=off` or `host_cuda=on` shares the same GPU, RC watchdog and VRAM scrub-on-free stay enabled, so leave 1 VF unused or pick a non-power-of-2 profile if the final VM fails with `NV_ERR_NO_MEMORY (0x51)` (`Failed to reserve channel using placementID`).
+
 ## VF Resizable BAR, live migration, and datacenter features
 
 Workstation and datacenter features default ON with opt-out flags, while consumer host features (`--host-display`, `--host-cuda`) default OFF:
@@ -219,4 +222,4 @@ Run `geforce-sriov status --verbose` to see each mechanism (`active`, `not neede
 | `nvidia-vgpu-mgr.service.d/geforce-sriov.conf` & `nvidia-xid-logd.service.d/geforce-sriov.conf` | Rescue-boot `ConditionKernelCommandLine=!geforce_sriov.skip` guards keeping NVIDIA daemons stopped on `geforce_sriov.skip` boots |
 | `display-manager.service.d/geforce-sriov.conf` (and non-alias greeter drop-ins) | Orders `display-manager.service` and enabled non-alias greeters (`sddm`, `gdm`, `gdm3`, `lightdm`, `greetd`, `ly`, `cosmic-greeter`, `lemurs`) after activation, skips startup when `prepare-attempt` is set, and rate-limits restarts |
 | `pve-guests.service.d/` & `libvirt-guests.service.d/` | Orders VM autostart after activation finishes (never blocks boot on failure) |
-| `/etc/modprobe.d/geforce-sriov.conf` & `/etc/modprobe.d/geforce-sriov-*.conf` | Persists `nvidia_modeset` and `nvidia_drm` `gpu_allow`/`modeset`/`fbdev` options when host display is enabled (`geforce-sriov.conf`), sets `NVreg_EnableGpuFirmware=0` (CPU-RM), `options nvidia_vgpu_vfio default_vgpu_params=...` (per-PF `override_bar1_size=1`, `frame_rate_limiter=0`, `linux_interrupt_optimization=1`, and `enable_p2p_on_fractional_profile=1` on multi-GPU P2P hosts for non-MIG VFs, applied automatically at VF creation), `NVreg_EnableResizableBar=1` when `dc_unlocks=on` or multi-GPU P2P is active, `NVreg_RestrictProfilingToAdminUsers=0` when `host_cuda=on` or `dc_unlocks=on`, `uvm_disable_hmm=1` when `nvidia_uvm` is active, blocks early udev auto-load of `nvidia`, sets `Rm4598628=0xbf5ae9c6`, sets `RMPcieP2PType=1;RMForceStaticBar1=1` (and per-device static-BAR1 reservation when BAR1 <= VRAM) on multi-GPU R580+/R620+ P2P hosts, sets `RmEnableKvmVgpuMigration=0` when `live_migration=off`, and sets `RmPVMRL` (schedulers) |
+| `/etc/modprobe.d/geforce-sriov.conf` & `/etc/modprobe.d/geforce-sriov-*.conf` | Persists `nvidia_modeset` and `nvidia_drm` `gpu_allow`/`modeset`/`fbdev` options when host display is enabled (`geforce-sriov.conf`), sets `NVreg_EnableGpuFirmware=0` (CPU-RM), `options nvidia_vgpu_vfio default_vgpu_params=...` (per-PF `override_bar1_size=1`, `frame_rate_limiter=0`, `linux_interrupt_optimization=1`, and `enable_p2p_on_fractional_profile=1` on multi-GPU P2P hosts for non-MIG VFs, applied automatically at VF creation), `NVreg_EnableResizableBar=1` when `dc_unlocks=on` or multi-GPU P2P is active, `NVreg_RestrictProfilingToAdminUsers=0` when `host_cuda=on` or `dc_unlocks=on`, `uvm_disable_hmm=1` when `nvidia_uvm` is active, blocks early udev auto-load of `nvidia`, sets `Rm4598628=0xbf5ae9c6`, sets `RMPcieP2PType=1;RMForceStaticBar1=1` (and per-device static-BAR1 reservation when BAR1 <= VRAM) on multi-GPU R580+/R620+ P2P hosts, sets `RmEnableKvmVgpuMigration=0` when `live_migration=off`, sets `RmPVMRL` (schedulers), and sets per-device `RmRcWatchdog=0;RMDisableScrubOnFree=1` via `NVreg_RegistryDwordsPerDevice` (hoisted to global `NVreg_RegistryDwords` on all-headless rigs before reaching the Linux 1024-byte `charp` limit) for headless managed vGPU PFs and mixed-size cards |

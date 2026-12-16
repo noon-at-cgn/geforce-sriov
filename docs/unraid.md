@@ -139,7 +139,7 @@ To upgrade `geforce-sriov` within `0.6.x` on Unraid:
 2. Unpack the new release tarball and update the installed binary on RAM and USB flash:
    ```sh
    tar xzf geforce-sriov-<version>.tar.gz && cd geforce-sriov-<version>
-   geforce-sriov unraid install --src .
+   ./build/geforce-sriov unraid install --src .
    ```
 3. Rebuild and sync the kernel bundle (this refreshes the patched `nvidia.ko` and `/boot/config/modprobe.d/geforce-sriov-registry.conf`):
    ```sh
